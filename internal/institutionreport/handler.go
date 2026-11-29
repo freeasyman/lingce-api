@@ -31,6 +31,7 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux, jwtSecret string) {
 		{Method: "PUT", Path: "/api/v1/institution-reports/{id}/chapters/{chapter}", Handler: h.SaveChapter, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
 		{Method: "POST", Path: "/api/v1/institution-reports/{id}/approve", Handler: h.Approve, Auth: true, AllowedUserTypes: []string{"admin"}},
 		{Method: "POST", Path: "/api/v1/institution-reports/{id}/render", Handler: h.Render, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
+		{Method: "GET", Path: "/api/v1/institution-reports/{id}/progress", Handler: h.Progress, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
 		{Method: "GET", Path: "/api/v1/institution-reports/{id}/document", Handler: h.Document, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
 	}
 	router.Register(mux, routes, router.RouteDeps{JWTSecret: jwtSecret})
@@ -168,4 +169,19 @@ func (h *Handler) Document(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/pdf")
 	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", strings.TrimSpace(docNo)+".pdf"))
 	_, _ = w.Write(pdf)
+}
+
+// Progress 返回生成进度。
+func (h *Handler) Progress(w http.ResponseWriter, r *http.Request) {
+	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if _, err := h.service.Get(r.Context(), tenantOf(r), id); err != nil {
+		httputil.WriteError(w, 404, "not_found", err.Error(), nil)
+		return
+	}
+	p, err := h.service.Store().Progress(r.Context(), id)
+	if err != nil {
+		httputil.WriteError(w, 500, "internal_error", err.Error(), nil)
+		return
+	}
+	httputil.WriteSuccess(w, p)
 }

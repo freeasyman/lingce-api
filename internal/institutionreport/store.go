@@ -251,3 +251,31 @@ func marshalJSON(v any) []byte {
 }
 
 var _ = time.Now
+
+// Progress 生成进度（按章节任务统计）。
+type Progress struct {
+	Total   int    `json:"total"`
+	Done    int    `json:"done"`
+	Failed  int    `json:"failed"`
+	Current string `json:"current"`
+	Percent int    `json:"percent"`
+}
+
+// Progress 读取进度。
+func (s *Store) Progress(ctx context.Context, reportID int64) (*Progress, error) {
+	var p Progress
+	err := s.pool.QueryRow(ctx, `SELECT count(*),
+		count(*) FILTER (WHERE status='done'),
+		count(*) FILTER (WHERE status='failed')
+		FROM institution_report_jobs WHERE report_id=$1`, reportID).
+		Scan(&p.Total, &p.Done, &p.Failed)
+	if err != nil {
+		return nil, err
+	}
+	_ = s.pool.QueryRow(ctx, `SELECT chapter FROM institution_report_jobs
+		WHERE report_id=$1 AND status='running' ORDER BY id DESC LIMIT 1`, reportID).Scan(&p.Current)
+	if p.Total > 0 {
+		p.Percent = p.Done * 100 / p.Total
+	}
+	return &p, nil
+}
