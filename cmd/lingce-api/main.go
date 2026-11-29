@@ -34,6 +34,7 @@ import (
 	"github.com/freeasyman/lingce-api/internal/emrquality"
 	"github.com/freeasyman/lingce-api/internal/emrrealtime"
 	"github.com/freeasyman/lingce-api/internal/emrrecord"
+	"github.com/freeasyman/lingce-api/internal/institutionreport"
 	"github.com/freeasyman/lingce-api/internal/emrscore"
 	"github.com/freeasyman/lingce-api/internal/emrtemplate"
 	"github.com/freeasyman/lingce-api/internal/externaldata"
@@ -322,6 +323,10 @@ func main() {
 	emrInternalHandler.RegisterRoutes(mux, cfg.External.InternalWorkerToken)
 	emrRecordHandler := emrrecord.NewHandler(emrRecordService, emrPermissionService, emrInternalHandler)
 	emrRecordHandler.RegisterRoutes(mux, cfg.JWT.Secret)
+
+	// 经营体检报告（运营控制台：生成 / 审核 / 渲染 PDF）
+	institutionReportService := institutionreport.NewService(pool, llmClient, os.Getenv("CHROME_BIN"))
+	institutionreport.NewHandler(institutionReportService).RegisterRoutes(mux, cfg.JWT.Secret)
 
 	complianceGuardModule := complianceguard.NewModule(pool, llmClient)
 	compliancePermissionModule := compliancepermission.NewModule(pool)

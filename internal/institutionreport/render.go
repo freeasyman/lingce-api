@@ -1,0 +1,241 @@
+package institutionreport
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+// Renderer 生成 A4 PDF（HTML → Chrome headless）。
+type Renderer struct {
+	ChromePath string
+}
+
+// NewRenderer 创建 Renderer。
+func NewRenderer(chromePath string) *Renderer {
+	if strings.TrimSpace(chromePath) == "" {
+		if p := os.Getenv("CHROME_BIN"); p != "" {
+			chromePath = p
+		} else if _, err := os.Stat("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"); err == nil {
+			chromePath = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+		} else {
+			chromePath = "google-chrome"
+		}
+	}
+	return &Renderer{ChromePath: chromePath}
+}
+
+const renderCSS = `
+@page{size:A4;margin:18mm 16mm 20mm;
+ @bottom-right{content:"第 " counter(page) " 页 共 " counter(pages) " 页";font-family:'Alibaba PuHuiTi 3.0',sans-serif;font-size:7.6pt;color:#9A95B3}}
+@page cover{size:A4;margin:0;@bottom-right{content:none}}
+@page back{size:A4;margin:0;@bottom-right{content:none}}
+:root{--indigo:#4B4284;--deep:#2A2447;--magenta:#BC1F9D;--line:#D8D4E4;--muted:#6E6A87}
+*{box-sizing:border-box}
+body{font-family:'Alibaba PuHuiTi 3.0','PingFang SC',sans-serif;font-weight:400;font-size:10pt;line-height:1.95;color:#2A2447}
+h1{font-family:'Source Han Serif CN',serif;font-weight:700;font-size:17pt;color:#2A2447;margin:8mm 0 5mm;page-break-after:avoid}
+h2{font-family:'Source Han Serif CN',serif;font-weight:600;font-size:12.5pt;color:#4B4284;margin:6mm 0 2.5mm;page-break-after:avoid}
+p{margin:0 0 3mm;text-align:justify}
+b{font-weight:600}
+table{width:100%;border-collapse:collapse;margin:3mm 0;font-size:9pt;page-break-inside:avoid}
+th,td{border:0.4pt solid #D8D4E4;padding:1.6mm 2mm;text-align:left;vertical-align:top}
+th{background:#F7F5FC;font-weight:600}
+.cover{page:cover;width:210mm;height:297mm;position:relative;overflow:hidden;background:#fbfcfa;page-break-after:always}
+.cover .title{position:absolute;top:84mm;left:0;width:100%;text-align:center;font-family:'Source Han Serif CN',serif;font-weight:700;font-size:33pt;letter-spacing:.02em}
+.cover .org{position:absolute;top:106mm;left:0;width:100%;text-align:center;font-size:11pt;font-weight:600;letter-spacing:.14em}
+.cover .sub{position:absolute;top:116mm;left:0;width:100%;text-align:center;color:#6E6A87;font-size:10pt;letter-spacing:.08em}
+.cover .rule{position:absolute;top:134mm;left:calc(50% - 15mm);width:30mm;height:2px;background:#BC1F9D}
+.cover .meta{position:absolute;top:143mm;left:0;width:100%;text-align:center;font-size:11pt;letter-spacing:.14em}
+.cover .slab{position:absolute;inset:0;z-index:0}
+.cover .slab .fill{position:absolute;inset:0;background:#2A2447;clip-path:polygon(0 100%,0 77%,100% 31%,100% 100%)}
+.cover .slab .mag{position:absolute;inset:0;background:#BC1F9D;clip-path:polygon(0 77%,100% 31%,100% 33%,0 79%)}
+.cover .slab .ind{position:absolute;inset:0;background:#4B4284;clip-path:polygon(0 82%,100% 36%,100% 100%,0 100%);opacity:.55}
+.cover .sign{position:absolute;right:16mm;bottom:17mm;color:#fff;font-family:'Source Han Serif CN',serif;font-weight:600;font-size:13pt;letter-spacing:.1em;z-index:2}
+.back{page:back;width:210mm;height:297mm;background:#2A2447;color:#fff;position:relative;page-break-before:always}
+.back .name{position:absolute;top:120mm;left:0;width:100%;text-align:center;font-family:'Source Han Serif CN',serif;font-size:22pt;letter-spacing:.28em}
+.back .rule{position:absolute;top:150mm;left:calc(50% - 14mm);width:28mm;height:0.7pt;background:#BC1F9D}
+.back .advisor{position:absolute;top:170mm;left:0;width:100%;text-align:center;font-size:10pt;line-height:2}
+`
+
+// Render 渲染报告 PDF。
+func (r *Renderer) Render(ctx context.Context, tenantName, advisorName, advisorPhone string, dataSnapshot string, chapters map[string]string) ([]byte, error) {
+	html := r.buildHTML(tenantName, advisorName, advisorPhone, dataSnapshot, chapters)
+	dir, err := os.MkdirTemp("", "report-*")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(dir)
+	htmlPath := filepath.Join(dir, "report.html")
+	pdfPath := filepath.Join(dir, "report.pdf")
+	if err := os.WriteFile(htmlPath, []byte(html), 0o644); err != nil {
+		return nil, err
+	}
+	cmd := exec.CommandContext(ctx, r.ChromePath,
+		"--headless=new", "--disable-gpu", "--no-pdf-header-footer",
+		"--print-to-pdf="+pdfPath, "file://"+htmlPath)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("chrome render: %w %s", err, truncate(stderr.String(), 300))
+	}
+	return os.ReadFile(pdfPath)
+}
+
+func (r *Renderer) buildHTML(tenantName, advisorName, advisorPhone, snapshot string, chapters map[string]string) string {
+	var b strings.Builder
+	title := "你没看见的这几件事"
+	b.WriteString(`<html><head><meta charset="utf-8"><style>` + renderCSS + `</style></head><body>`)
+
+	// 封面
+	b.WriteString(`<div class="cover"><div class="slab"><div class="fill"></div><div class="mag"></div><div class="ind"></div></div>`)
+	fmt.Fprintf(&b, `<div class="title">%s</div>`, esc(title))
+	fmt.Fprintf(&b, `<div class="org">%s</div><div class="sub">灵策智能医疗 · 体验观察报告</div>`, esc(tenantName))
+	b.WriteString(`<div class="rule"></div>`)
+	fmt.Fprintf(&b, `<div class="meta">%s</div>`, esc(snapshot))
+	b.WriteString(`<div class="sign">灵策智能医疗</div></div>`)
+
+	// 正文
+	heads := map[string]string{
+		"basics": "", "finding_1": "一、关键经营发现", "finding_2": "", "finding_3": "",
+		"finding_4": "", "finding_5": "", "case_1": "二、真实场景分析", "case_2": "",
+		"holes": "三、这些发现，分别该怎么应对", "products": "四、我们建议你先做这几件事",
+		"closing": "五、应对之后，会发生什么",
+	}
+	for _, ch := range Chapters {
+		md := strings.TrimSpace(chapters[ch])
+		if md == "" {
+			continue
+		}
+		if h := heads[ch]; h != "" {
+			fmt.Fprintf(&b, "<h1>%s</h1>", esc(h))
+		}
+		b.WriteString(markdownToHTML(md))
+	}
+
+	// 封底
+	b.WriteString(`<div class="back"><div class="name">灵策智能医疗</div><div class="rule"></div>`)
+	advisor := strings.TrimSpace(strings.TrimSpace(advisorName) + "　" + strings.TrimSpace(advisorPhone))
+	if advisor != "" {
+		fmt.Fprintf(&b, `<div class="advisor">您的专属顾问　%s</div>`, esc(advisor))
+	}
+	b.WriteString(`</div></body></html>`)
+	return b.String()
+}
+
+func esc(s string) string {
+	repl := strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
+	return repl.Replace(s)
+}
+
+// markdownToHTML 极简转换：段落、加粗、表格、引用、列表、小标题。
+func markdownToHTML(md string) string {
+	var out strings.Builder
+	lines := strings.Split(md, "\n")
+	i := 0
+	for i < len(lines) {
+		line := strings.TrimRight(lines[i], " \t")
+		trimmed := strings.TrimSpace(line)
+		switch {
+		case trimmed == "" || strings.HasPrefix(trimmed, "<!--"):
+			i++
+		case strings.HasPrefix(trimmed, "### "):
+			fmt.Fprintf(&out, "<h2>%s</h2>", inlineMD(strings.TrimPrefix(trimmed, "### ")))
+			i++
+		case strings.HasPrefix(trimmed, "## "):
+			fmt.Fprintf(&out, "<h1>%s</h1>", inlineMD(strings.TrimPrefix(trimmed, "## ")))
+			i++
+		case strings.HasPrefix(trimmed, "# "):
+			fmt.Fprintf(&out, "<h1>%s</h1>", inlineMD(strings.TrimPrefix(trimmed, "# ")))
+			i++
+		case strings.HasPrefix(trimmed, "|"):
+			var rows [][]string
+			for i < len(lines) && strings.HasPrefix(strings.TrimSpace(lines[i]), "|") {
+				cells := strings.Split(strings.Trim(strings.TrimSpace(lines[i]), "|"), "|")
+				isSep := true
+				for _, c := range cells {
+					c = strings.TrimSpace(c)
+					if c == "" {
+						continue
+					}
+					if strings.Trim(c, ":- ") != "" {
+						isSep = false
+					}
+				}
+				if !isSep {
+					rows = append(rows, cells)
+				}
+				i++
+			}
+			if len(rows) > 0 {
+				out.WriteString("<table>")
+				for ri, row := range rows {
+					if ri == 0 {
+						out.WriteString("<tr>")
+						for _, c := range row {
+							fmt.Fprintf(&out, "<th>%s</th>", inlineMD(strings.TrimSpace(c)))
+						}
+						out.WriteString("</tr>")
+						continue
+					}
+					out.WriteString("<tr>")
+					for _, c := range row {
+						fmt.Fprintf(&out, "<td>%s</td>", inlineMD(strings.TrimSpace(c)))
+					}
+					out.WriteString("</tr>")
+				}
+				out.WriteString("</table>")
+			}
+		case strings.HasPrefix(trimmed, "- "):
+			out.WriteString("<ul>")
+			for i < len(lines) && strings.HasPrefix(strings.TrimSpace(lines[i]), "- ") {
+				fmt.Fprintf(&out, "<li>%s</li>", inlineMD(strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(lines[i]), "- "))))
+				i++
+			}
+			out.WriteString("</ul>")
+		default:
+			var para []string
+			for i < len(lines) && strings.TrimSpace(lines[i]) != "" &&
+				!strings.HasPrefix(strings.TrimSpace(lines[i]), "|") &&
+				!strings.HasPrefix(strings.TrimSpace(lines[i]), "- ") &&
+				!strings.HasPrefix(strings.TrimSpace(lines[i]), "#") &&
+				!strings.HasPrefix(strings.TrimSpace(lines[i]), "<!--") {
+				para = append(para, strings.TrimSpace(lines[i]))
+				i++
+			}
+			if len(para) > 0 {
+				fmt.Fprintf(&out, "<p>%s</p>", inlineMD(strings.Join(para, "")))
+			}
+		}
+	}
+	return out.String()
+}
+
+func inlineMD(s string) string {
+	s = esc(s)
+	var b strings.Builder
+	for {
+		i := strings.Index(s, "**")
+		if i < 0 {
+			b.WriteString(s)
+			break
+		}
+		j := strings.Index(s[i+2:], "**")
+		if j < 0 {
+			b.WriteString(s)
+			break
+		}
+		b.WriteString(s[:i])
+		b.WriteString("<b>")
+		b.WriteString(s[i+2 : i+2+j])
+		b.WriteString("</b>")
+		s = s[i+2+j+2:]
+	}
+	return b.String()
+}
+
+var _ = time.Now

@@ -1,0 +1,171 @@
+package institutionreport
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+
+	"github.com/freeasyman/lingce-api/internal/middleware"
+	"github.com/freeasyman/lingce-api/internal/router"
+	"github.com/freeasyman/lingce-api/pkg/httputil"
+)
+
+// Handler 报告 HTTP 入口。
+type Handler struct {
+	service *Service
+}
+
+// NewHandler 创建 Handler。
+func NewHandler(service *Service) *Handler { return &Handler{service: service} }
+
+// RegisterRoutes 注册接口。
+func (h *Handler) RegisterRoutes(mux *http.ServeMux, jwtSecret string) {
+	routes := []router.Route{
+		{Method: "POST", Path: "/api/v1/institution-reports", Handler: h.Create, Auth: true, AllowedUserTypes: []string{"admin", "employee"}, TenantMode: "required"},
+		{Method: "GET", Path: "/api/v1/institution-reports", Handler: h.List, Auth: true, AllowedUserTypes: []string{"admin", "employee"}, TenantMode: "required"},
+		{Method: "GET", Path: "/api/v1/institution-reports/{id}", Handler: h.Get, Auth: true, AllowedUserTypes: []string{"admin", "employee"}, TenantScoped: true},
+		{Method: "POST", Path: "/api/v1/institution-reports/{id}/generate", Handler: h.Generate, Auth: true, AllowedUserTypes: []string{"admin", "employee"}, TenantScoped: true},
+		{Method: "PUT", Path: "/api/v1/institution-reports/{id}/chapters/{chapter}", Handler: h.SaveChapter, Auth: true, AllowedUserTypes: []string{"admin", "employee"}, TenantScoped: true},
+		{Method: "POST", Path: "/api/v1/institution-reports/{id}/approve", Handler: h.Approve, Auth: true, AllowedUserTypes: []string{"admin"}, TenantScoped: true},
+		{Method: "POST", Path: "/api/v1/institution-reports/{id}/render", Handler: h.Render, Auth: true, AllowedUserTypes: []string{"admin", "employee"}, TenantScoped: true},
+		{Method: "GET", Path: "/api/v1/institution-reports/{id}/document", Handler: h.Document, Auth: true, AllowedUserTypes: []string{"admin", "employee"}, TenantScoped: true},
+	}
+	router.Register(mux, routes, router.RouteDeps{JWTSecret: jwtSecret})
+}
+
+func tenantOf(r *http.Request) int64 {
+	if tid := middleware.GetTenantID(r.Context()); tid != nil {
+		return *tid
+	}
+	if v := r.URL.Query().Get("tenant_id"); v != "" {
+		id, _ := strconv.ParseInt(v, 10, 64)
+		return id
+	}
+	return 0
+}
+
+// Create 创建报告。
+func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
+	var in CreateInput
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		httputil.WriteBadRequest(w, "请求格式错误")
+		return
+	}
+	if in.TenantID == 0 {
+		in.TenantID = tenantOf(r)
+	}
+	uid := middleware.GetUserID(r.Context())
+	if uid > 0 {
+		in.GeneratedBy = &uid
+	}
+	rep, err := h.service.Create(r.Context(), in)
+	if err != nil {
+		httputil.WriteBadRequest(w, err.Error())
+		return
+	}
+	httputil.WriteSuccess(w, rep)
+}
+
+// List 列表。
+func (h *Handler) List(w http.ResponseWriter, r *http.Request) {
+	tenantID := tenantOf(r)
+	if tenantID == 0 {
+		httputil.WriteBadRequest(w, "缺少 tenant_id")
+		return
+	}
+	list, err := h.service.List(r.Context(), tenantID, r.URL.Query().Get("status"))
+	if err != nil {
+		httputil.WriteError(w, 500, "internal_error", err.Error(), nil)
+		return
+	}
+	httputil.WriteSuccess(w, list)
+}
+
+// Get 详情。
+func (h *Handler) Get(w http.ResponseWriter, r *http.Request) {
+	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	rep, err := h.service.Get(r.Context(), tenantOf(r), id)
+	if err != nil {
+		httputil.WriteError(w, 404, "not_found", err.Error(), nil)
+		return
+	}
+	httputil.WriteSuccess(w, rep)
+}
+
+// Generate 触发生成。
+func (h *Handler) Generate(w http.ResponseWriter, r *http.Request) {
+	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err := h.service.Generate(r.Context(), tenantOf(r), id); err != nil {
+		httputil.WriteBadRequest(w, err.Error())
+		return
+	}
+	httputil.WriteSuccess(w, map[string]any{"status": "generating"})
+}
+
+// SaveChapter 保存章节。
+func (h *Handler) SaveChapter(w http.ResponseWriter, r *http.Request) {
+	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	chapter := r.PathValue("chapter")
+	body, err := io.ReadAll(io.LimitReader(r.Body, 2<<20))
+	if err != nil {
+		httputil.WriteBadRequest(w, "读取正文失败")
+		return
+	}
+	var payload struct {
+		Content string `json:"content"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		httputil.WriteBadRequest(w, "请求格式错误")
+		return
+	}
+	uid := middleware.GetUserID(r.Context())
+	if err := h.service.SaveChapter(r.Context(), tenantOf(r), id, chapter, payload.Content, &uid); err != nil {
+		httputil.WriteBadRequest(w, err.Error())
+		return
+	}
+	httputil.WriteSuccess(w, map[string]any{"saved": true})
+}
+
+// Approve 定稿。
+func (h *Handler) Approve(w http.ResponseWriter, r *http.Request) {
+	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	uid := middleware.GetUserID(r.Context())
+	if err := h.service.Approve(r.Context(), tenantOf(r), id, uid); err != nil {
+		httputil.WriteBadRequest(w, err.Error())
+		return
+	}
+	httputil.WriteSuccess(w, map[string]any{"status": "approved"})
+}
+
+// Render 生成 PDF。
+func (h *Handler) Render(w http.ResponseWriter, r *http.Request) {
+	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	uid := middleware.GetUserID(r.Context())
+	docID, err := h.service.Render(r.Context(), tenantOf(r), id, &uid)
+	if err != nil {
+		httputil.WriteBadRequest(w, err.Error())
+		return
+	}
+	httputil.WriteSuccess(w, map[string]any{"document_id": docID})
+}
+
+// Document 取 PDF。
+func (h *Handler) Document(w http.ResponseWriter, r *http.Request) {
+	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	rep, err := h.service.Get(r.Context(), tenantOf(r), id)
+	if err != nil || rep.DocumentID == nil {
+		httputil.WriteError(w, 404, "no_document", "该报告还没有 PDF", nil)
+		return
+	}
+	pdf, docNo, err := h.service.Document(r.Context(), tenantOf(r), *rep.DocumentID)
+	if err != nil {
+		httputil.WriteError(w, 404, "no_document", err.Error(), nil)
+		return
+	}
+	w.Header().Set("Content-Type", "application/pdf")
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", strings.TrimSpace(docNo)+".pdf"))
+	_, _ = w.Write(pdf)
+}
