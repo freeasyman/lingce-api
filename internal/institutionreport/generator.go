@@ -90,7 +90,7 @@ func (g *Generator) DataPackSections(ctx context.Context, tenantID int64, from, 
 	sections := map[int64]string{}
 	rows, err = g.pool.Query(ctx, `SELECT r.id, COALESCE(r.transcription_text,'')
 		FROM recordings r WHERE r.tenant_id=$1 AND r.deleted_at IS NULL AND r.recorded_at >= $2 AND r.recorded_at < $3
-		ORDER BY r.id`, tenantID, from, to)
+		ORDER BY r.recorded_at DESC, r.id DESC LIMIT 12`, tenantID, from, to)
 	if err == nil {
 		for rows.Next() {
 			var id int64

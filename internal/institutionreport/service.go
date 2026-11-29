@@ -27,6 +27,12 @@ type Service struct {
 
 // NewService 创建 Service。
 func NewService(pool *pgxpool.Pool, llm *llmgateway.Client, chromePath string) *Service {
+	// 启动恢复：上次进程中断时处于 generating 的报告标记为失败，避免永久卡住。
+	if _, err := pool.Exec(context.Background(), `UPDATE institution_reports
+		SET status='failed', error_message='服务重启导致生成中断，请重新生成', updated_at=now()
+		WHERE status='generating'`); err != nil {
+		slog.Warn("recover orphan reports failed", "error", err)
+	}
 	return &Service{
 		store:    NewStore(pool),
 		gen:      NewGenerator(pool, llm),
@@ -71,6 +77,9 @@ func (s *Service) Generate(ctx context.Context, tenantID, id int64) error {
 	if err := s.store.SetStatus(ctx, id, StatusGenerating, ""); err != nil {
 		return err
 	}
+	if err := s.store.ClearJobs(ctx, id); err != nil {
+		return err
+	}
 	go s.runGeneration(context.Background(), tenantID, rep)
 	return nil
 }
@@ -111,21 +120,34 @@ func (s *Service) runGeneration(ctx context.Context, tenantID int64, rep *Report
 	snapshot["issues"] = issues
 	_ = s.store.SetSnapshot(ctx, rep.ID, marshalJSON(snapshot))
 
+	expected := make([]string, 0, len(Chapters))
+	expected = append(expected, "basics")
+	for i := range issues {
+		expected = append(expected, fmt.Sprintf("finding_%d", i+1))
+	}
+	expected = append(expected, "case_1", "case_2", "holes", "products", "closing")
+	_ = s.store.PrepareJobs(ctx, rep.ID, expected)
+
 	chapters := map[string]string{}
 	for _, ch := range Chapters {
 		task := taskChapter
-		code := "institution_health_report_chapter"
-		version := chapterVersion
 		switch {
 		case strings.HasPrefix(ch, "finding_"):
-			task, code, version = taskFinding, "institution_health_report_r3", findingVersion
+			task = taskFinding
 		case strings.HasPrefix(ch, "case_"):
-			task, code, version = taskCase, "institution_health_report_r4", caseVersion
+			task = taskCase
 		}
 		if task == "" {
 			task = "按生成设计文档要求写本章。"
 		}
-		_ = s.store.InsertJob(ctx, rep.ID, ch, 3, code, version)
+		if strings.HasPrefix(ch, "finding_") {
+			idx := int(ch[len(ch)-1] - '1')
+			if idx >= len(issues) {
+				// 没有分配到这个发现：不生成，避免凑数重复（也不建任务，进度按实际章节算）
+				continue
+			}
+		}
+		_ = s.store.StartJob(ctx, rep.ID, ch)
 		chapterTask := task
 		chapterPack := pack
 		if (strings.HasPrefix(ch, "finding_") || strings.HasPrefix(ch, "case_")) && len(issues) > 0 {
@@ -144,13 +166,6 @@ func (s *Service) runGeneration(ctx context.Context, tenantID int64, rep *Report
 				}
 				rid := ids[(base+idx)%len(ids)]
 				chapterPack = pack[:strings.Index(pack, "### 录音")] + sections[rid]
-			}
-		}
-		if strings.HasPrefix(ch, "finding_") {
-			idx := int(ch[len(ch)-1] - '1')
-			if idx >= len(issues) {
-				// 没有分配到这个发现：不生成，避免凑数重复
-				continue
 			}
 		}
 		if strings.HasPrefix(ch, "finding_") && len(issues) > 0 {

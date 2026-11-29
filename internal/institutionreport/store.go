@@ -279,3 +279,28 @@ func (s *Store) Progress(ctx context.Context, reportID int64) (*Progress, error)
 	}
 	return &p, nil
 }
+
+// ClearJobs 重新生成前清掉旧任务，保证进度只统计本次。
+func (s *Store) ClearJobs(ctx context.Context, reportID int64) error {
+	_, err := s.pool.Exec(ctx, `DELETE FROM institution_report_jobs WHERE report_id=$1`, reportID)
+	return err
+}
+
+// PrepareJobs 生成前把所有章节登记为 pending，进度从 0 开始且总数稳定。
+func (s *Store) PrepareJobs(ctx context.Context, reportID int64, chapters []string) error {
+	for _, ch := range chapters {
+		if _, err := s.pool.Exec(ctx, `INSERT INTO institution_report_jobs (report_id, chapter, round, status)
+			VALUES ($1,$2,3,'pending')`, reportID, ch); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// StartJob 把章节任务置为 running。
+func (s *Store) StartJob(ctx context.Context, reportID int64, chapter string) error {
+	_, err := s.pool.Exec(ctx, `UPDATE institution_report_jobs SET status='running', started_at=now()
+		WHERE id = (SELECT id FROM institution_report_jobs WHERE report_id=$1 AND chapter=$2 ORDER BY id DESC LIMIT 1)`,
+		reportID, chapter)
+	return err
+}
