@@ -31,13 +31,25 @@ func (g *Generator) DataPack(ctx context.Context, tenantID int64, from, to time.
 func (g *Generator) DataPackSections(ctx context.Context, tenantID int64, from, to time.Time) (string, map[int64]string, error) {
 	var b strings.Builder
 	var n, dur, tasks, insights, questions, risks, customers, followups int
+	// 示范录音（file_name 以「示范录音」开头 / source=demo）是提供给机构的演示素材，不算患者数据
 	_ = g.pool.QueryRow(ctx, `SELECT count(*), COALESCE(sum(duration),0) FROM recordings
-		WHERE tenant_id=$1 AND deleted_at IS NULL AND recorded_at >= $2 AND recorded_at < $3`,
+		WHERE tenant_id=$1 AND deleted_at IS NULL AND recorded_at >= $2 AND recorded_at < $3
+		  AND COALESCE(file_name,'') NOT LIKE '示范录音%' AND COALESCE(source,'') <> 'demo'`,
 		tenantID, from, to).Scan(&n, &dur)
-	_ = g.pool.QueryRow(ctx, `SELECT count(*) FROM recording_tasks WHERE tenant_id=$1`, tenantID).Scan(&tasks)
-	_ = g.pool.QueryRow(ctx, `SELECT count(*) FROM content_insights WHERE tenant_id=$1`, tenantID).Scan(&insights)
+	_ = g.pool.QueryRow(ctx, `SELECT count(*) FROM recording_tasks t
+		LEFT JOIN recordings r ON r.id = t.recording_id
+		WHERE t.tenant_id=$1 AND COALESCE(r.file_name,'') NOT LIKE '示范录音%' AND COALESCE(r.source,'') <> 'demo'`,
+		tenantID).Scan(&tasks)
+	_ = g.pool.QueryRow(ctx, `SELECT count(*) FROM content_insights i
+		LEFT JOIN recordings r ON r.id = i.recording_id
+		WHERE i.tenant_id=$1 AND COALESCE(r.file_name,'') NOT LIKE '示范录音%' AND COALESCE(r.source,'') <> 'demo'`,
+		tenantID).Scan(&insights)
 	_ = g.pool.QueryRow(ctx, `SELECT count(*) FROM content_frequent_questions WHERE tenant_id=$1`, tenantID).Scan(&questions)
-	_ = g.pool.QueryRow(ctx, `SELECT count(*) FROM compliance_findings WHERE tenant_id=$1`, tenantID).Scan(&risks)
+	_ = g.pool.QueryRow(ctx, `SELECT count(*) FROM compliance_findings f
+		WHERE f.tenant_id=$1 AND NOT EXISTS (
+			SELECT 1 FROM recordings r WHERE r.id::text=f.source_id
+			  AND (COALESCE(r.file_name,'') LIKE '示范录音%' OR COALESCE(r.source,'')='demo'))`,
+		tenantID).Scan(&risks)
 	_ = g.pool.QueryRow(ctx, `SELECT count(*) FROM customers WHERE tenant_id=$1`, tenantID).Scan(&customers)
 	_ = g.pool.QueryRow(ctx, `SELECT count(*) FROM customer_follow_ups WHERE tenant_id=$1`, tenantID).Scan(&followups)
 
@@ -45,7 +57,11 @@ func (g *Generator) DataPackSections(ctx context.Context, tenantID int64, from, 
 		n, dur/60, tasks, insights, questions, risks, customers, followups)
 
 	b.WriteString("## 合规预警\n\n")
-	rows, err := g.pool.Query(ctx, `SELECT rule_code, evidence::text FROM compliance_findings WHERE tenant_id=$1 ORDER BY created_at DESC LIMIT 10`, tenantID)
+	rows, err := g.pool.Query(ctx, `SELECT rule_code, evidence::text FROM compliance_findings f
+		WHERE f.tenant_id=$1 AND NOT EXISTS (
+			SELECT 1 FROM recordings r WHERE r.id::text=f.source_id
+			  AND (COALESCE(r.file_name,'') LIKE '示范录音%' OR COALESCE(r.source,'')='demo'))
+		ORDER BY f.created_at DESC LIMIT 10`, tenantID)
 	if err == nil {
 		idx := 0
 		for rows.Next() {
@@ -90,6 +106,7 @@ func (g *Generator) DataPackSections(ctx context.Context, tenantID int64, from, 
 	sections := map[int64]string{}
 	rows, err = g.pool.Query(ctx, `SELECT r.id, COALESCE(r.transcription_text,'')
 		FROM recordings r WHERE r.tenant_id=$1 AND r.deleted_at IS NULL AND r.recorded_at >= $2 AND r.recorded_at < $3
+		  AND COALESCE(r.file_name,'') NOT LIKE '示范录音%' AND COALESCE(r.source,'') <> 'demo'
 		ORDER BY r.recorded_at DESC, r.id DESC LIMIT 12`, tenantID, from, to)
 	if err == nil {
 		for rows.Next() {
