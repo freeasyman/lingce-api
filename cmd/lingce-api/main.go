@@ -327,6 +327,10 @@ func main() {
 	// 经营体检报告（运营控制台：生成 / 审核 / 渲染 PDF）
 	institutionReportService := institutionreport.NewService(pool, llmClient, os.Getenv("CHROME_BIN"))
 	institutionreport.NewHandler(institutionReportService).RegisterRoutes(mux, cfg.JWT.Secret)
+	// 到期自动扫描：仅 dev 与 prod 的正式实例启用，每天 00:00 触发一次
+	if cfg.App.Env == "dev" || cfg.App.Env == "prod" {
+		institutionReportService.StartScheduler(ctx)
+	}
 
 	complianceGuardModule := complianceguard.NewModule(pool, llmClient)
 	compliancePermissionModule := compliancepermission.NewModule(pool)

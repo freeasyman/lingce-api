@@ -60,6 +60,99 @@ func (s *Service) List(ctx context.Context, tenantID int64, status string) ([]*R
 	return s.store.List(ctx, tenantID, status, 50)
 }
 
+// ListAll 跨机构列表（工作台）。
+func (s *Service) ListAll(ctx context.Context, status string) ([]ReportRow, error) {
+	return s.store.ListAll(ctx, status, 100)
+}
+
+// Counts 状态计数。
+func (s *Service) Counts(ctx context.Context) (map[string]int, error) {
+	return s.store.Counts(ctx)
+}
+
+// Insufficient 数据不足的机构（到期未生成）。
+type Insufficient struct {
+	TenantID int64  `json:"tenant_id"`
+	Name     string `json:"name"`
+	Recorded int    `json:"recorded"`
+}
+
+// AutoScan 到期扫描：试用期今天到期 + 期内录音≥3 通 + 本期无报告 → 自动生成。
+// 返回本次创建的机构、数据不足的机构。
+func (s *Service) AutoScan(ctx context.Context, now time.Time) ([]string, []Insufficient, error) {
+	sh, _ := time.LoadLocation("Asia/Shanghai")
+	today := now.In(sh)
+	start := time.Date(today.Year(), today.Month(), today.Day(), 0, 0, 0, 0, sh)
+	end := start.AddDate(0, 0, 1)
+
+	due, err := s.store.DueTrials(ctx, start, end)
+	if err != nil {
+		return nil, nil, err
+	}
+	var created []string
+	var insufficient []Insufficient
+	for _, d := range due {
+		n, err := s.store.RecordingCount(ctx, d.TenantID, d.From, d.To)
+		if err != nil {
+			continue
+		}
+		if n < 3 {
+			insufficient = append(insufficient, Insufficient{TenantID: d.TenantID, Name: d.Name, Recorded: n})
+			continue
+		}
+		has, err := s.store.HasReportForPeriod(ctx, d.TenantID, d.From, d.To)
+		if err != nil || has {
+			continue
+		}
+		rep, err := s.Create(ctx, CreateInput{
+			TenantID:   d.TenantID,
+			PeriodFrom: d.From.Format("2006-01-02"),
+			PeriodTo:   d.To.Format("2006-01-02"),
+		})
+		if err != nil {
+			continue
+		}
+		if err := s.Generate(ctx, d.TenantID, rep.ID); err != nil {
+			continue
+		}
+		created = append(created, d.Name)
+	}
+	return created, insufficient, nil
+}
+
+// StartScheduler 启动到期扫描定时器：每 30 分钟检查一次，每天 00:00–00:30 之间执行一次。
+func (s *Service) StartScheduler(ctx context.Context) {
+	go func() {
+		ticker := time.NewTicker(30 * time.Minute)
+		defer ticker.Stop()
+		lastDate := ""
+		run := func() {
+			sh, _ := time.LoadLocation("Asia/Shanghai")
+			now := time.Now().In(sh)
+			key := now.Format("2006-01-02")
+			if lastDate == key || now.Hour() != 0 {
+				return
+			}
+			lastDate = key
+			created, insufficient, err := s.AutoScan(context.Background(), now)
+			if err != nil {
+				slog.Error("report auto-scan failed", "error", err)
+				return
+			}
+			slog.Info("report auto-scan done", "created", created, "insufficient", insufficient)
+		}
+		run()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				run()
+			}
+		}
+	}()
+}
+
 // Get 详情。
 func (s *Service) Get(ctx context.Context, tenantID, id int64) (*Report, error) {
 	return s.store.Get(ctx, tenantID, id)

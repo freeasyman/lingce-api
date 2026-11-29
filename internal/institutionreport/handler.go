@@ -28,6 +28,8 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux, jwtSecret string) {
 	routes := []router.Route{
 		{Method: "POST", Path: "/api/v1/institution-reports", Handler: h.Create, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
 		{Method: "GET", Path: "/api/v1/institution-reports", Handler: h.List, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
+		{Method: "GET", Path: "/api/v1/institution-reports/counts", Handler: h.Counts, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
+		{Method: "POST", Path: "/api/v1/institution-reports/auto-scan", Handler: h.AutoScan, Auth: true, AllowedUserTypes: []string{"admin"}},
 		{Method: "GET", Path: "/api/v1/institution-reports/{id}", Handler: h.Get, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
 		{Method: "POST", Path: "/api/v1/institution-reports/{id}/generate", Handler: h.Generate, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
 		{Method: "PUT", Path: "/api/v1/institution-reports/{id}/chapters/{chapter}", Handler: h.SaveChapter, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
@@ -73,14 +75,20 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 	httputil.WriteSuccess(w, rep)
 }
 
-// List 列表。
+// List 列表（tenant_id 缺省 = 跨机构工作台）。
 func (h *Handler) List(w http.ResponseWriter, r *http.Request) {
 	tenantID := tenantOf(r)
+	status := r.URL.Query().Get("status")
 	if tenantID == 0 {
-		httputil.WriteBadRequest(w, "缺少 tenant_id")
+		list, err := h.service.ListAll(r.Context(), status)
+		if err != nil {
+			httputil.WriteError(w, 500, "internal_error", err.Error(), nil)
+			return
+		}
+		httputil.WriteSuccess(w, list)
 		return
 	}
-	list, err := h.service.List(r.Context(), tenantID, r.URL.Query().Get("status"))
+	list, err := h.service.List(r.Context(), tenantID, status)
 	if err != nil {
 		httputil.WriteError(w, 500, "internal_error", err.Error(), nil)
 		return
@@ -233,4 +241,24 @@ func reportFileName(rep *Report, docNo string) string {
 func sanitizeFileName(s string) string {
 	repl := strings.NewReplacer("/", "-", "\\", "-", ":", "-", "*", "", "?", "", "\"", "", "<", "", ">", "", "|", "-", "\n", " ")
 	return strings.TrimSpace(repl.Replace(s))
+}
+
+// Counts 状态计数。
+func (h *Handler) Counts(w http.ResponseWriter, r *http.Request) {
+	counts, err := h.service.Counts(r.Context())
+	if err != nil {
+		httputil.WriteError(w, 500, "internal_error", err.Error(), nil)
+		return
+	}
+	httputil.WriteSuccess(w, counts)
+}
+
+// AutoScan 手动触发一次到期扫描。
+func (h *Handler) AutoScan(w http.ResponseWriter, r *http.Request) {
+	created, insufficient, err := h.service.AutoScan(r.Context(), time.Now())
+	if err != nil {
+		httputil.WriteError(w, 500, "internal_error", err.Error(), nil)
+		return
+	}
+	httputil.WriteSuccess(w, map[string]any{"created": created, "insufficient": insufficient})
 }

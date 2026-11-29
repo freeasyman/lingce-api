@@ -310,3 +310,100 @@ func (s *Store) SetCover(ctx context.Context, id int64, cover []byte) error {
 	_, err := s.pool.Exec(ctx, `UPDATE institution_reports SET cover=$2::jsonb, updated_at=now() WHERE id=$1`, id, string(cover))
 	return err
 }
+
+// ReportRow 工作台列表行（含机构名）。
+type ReportRow struct {
+	Report
+	TenantName string `json:"tenant_name"`
+}
+
+// ListAll 跨机构列表。
+func (s *Store) ListAll(ctx context.Context, status string, limit int) ([]ReportRow, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 100
+	}
+	rows, err := s.pool.Query(ctx, `SELECT `+reportColumns+`, t.name FROM institution_reports r
+		JOIN tenants t ON t.id = r.tenant_id
+		WHERE ($1='' OR r.status=$1) ORDER BY r.created_at DESC LIMIT $2`, status, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]ReportRow, 0, limit)
+	for rows.Next() {
+		var r Report
+		var name string
+		if err := rows.Scan(&r.ID, &r.TenantID, &r.PeriodFrom, &r.PeriodTo, &r.Status, &r.PromptVersion,
+			&r.TemplateVersion, &r.ModelCode, &r.Content, &r.QA, &r.DataSnapshot, &r.Cover, &r.AdvisorEmployee,
+			&r.GeneratedBy, &r.ReviewedBy, &r.ReviewedAt, &r.DocumentID, &r.ErrorMessage, &r.TraceID,
+			&r.CreatedAt, &r.UpdatedAt, &name); err != nil {
+			return nil, err
+		}
+		r.Content, r.QA, r.DataSnapshot = "", "", ""
+		out = append(out, ReportRow{Report: r, TenantName: name})
+	}
+	return out, rows.Err()
+}
+
+// Counts 状态计数（跨机构）。
+func (s *Store) Counts(ctx context.Context) (map[string]int, error) {
+	rows, err := s.pool.Query(ctx, `SELECT status, count(*) FROM institution_reports GROUP BY status`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]int{}
+	for rows.Next() {
+		var st string
+		var n int
+		if err := rows.Scan(&st, &n); err != nil {
+			return nil, err
+		}
+		out[st] = n
+	}
+	return out, nil
+}
+
+// DueTrial 试用期今天到期的机构。
+type DueTrial struct {
+	TenantID int64     `json:"tenant_id"`
+	Name     string    `json:"name"`
+	From     time.Time `json:"trial_from"`
+	To       time.Time `json:"trial_to"`
+}
+
+// DueTrials 返回 new_system_trial_ends_at 落在 [start, end) 的机构。
+func (s *Store) DueTrials(ctx context.Context, start, end time.Time) ([]DueTrial, error) {
+	rows, err := s.pool.Query(ctx, `SELECT id, name, new_system_trial_started_at, new_system_trial_ends_at
+		FROM tenants WHERE new_system_trial_ends_at >= $1 AND new_system_trial_ends_at < $2
+		AND new_system_trial_started_at IS NOT NULL ORDER BY id`, start, end)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []DueTrial
+	for rows.Next() {
+		var d DueTrial
+		if err := rows.Scan(&d.TenantID, &d.Name, &d.From, &d.To); err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, rows.Err()
+}
+
+// RecordingCount 期内录音数。
+func (s *Store) RecordingCount(ctx context.Context, tenantID int64, from, to time.Time) (int, error) {
+	var n int
+	err := s.pool.QueryRow(ctx, `SELECT count(*) FROM recordings WHERE tenant_id=$1 AND deleted_at IS NULL
+		AND recorded_at >= $2 AND recorded_at < $3`, tenantID, from, to).Scan(&n)
+	return n, err
+}
+
+// HasReportForPeriod 本期是否已有报告。
+func (s *Store) HasReportForPeriod(ctx context.Context, tenantID int64, from, to time.Time) (bool, error) {
+	var n int
+	err := s.pool.QueryRow(ctx, `SELECT count(*) FROM institution_reports
+		WHERE tenant_id=$1 AND period_from=$2::date AND period_to=$3::date`, tenantID, from.Format("2006-01-02"), to.Format("2006-01-02")).Scan(&n)
+	return n > 0, err
+}
