@@ -21,13 +21,13 @@ type Store struct {
 func NewStore(pool *pgxpool.Pool) *Store { return &Store{pool: pool} }
 
 const reportColumns = `id, tenant_id, period_from, period_to, status, prompt_version, template_version,
- model_code, content::text, qa::text, data_snapshot::text, cover::text, advisor_employee_id, generated_by,
+ model_code, content::text, qa::text, data_snapshot::text, cover::text, version, advisor_employee_id, generated_by,
  reviewed_by, reviewed_at, document_id, error_message, trace_id, created_at, updated_at`
 
 func scanReport(row pgx.Row) (*Report, error) {
 	var r Report
 	err := row.Scan(&r.ID, &r.TenantID, &r.PeriodFrom, &r.PeriodTo, &r.Status, &r.PromptVersion,
-		&r.TemplateVersion, &r.ModelCode, &r.Content, &r.QA, &r.DataSnapshot, &r.Cover, &r.AdvisorEmployee,
+		&r.TemplateVersion, &r.ModelCode, &r.Content, &r.QA, &r.DataSnapshot, &r.Cover, &r.Version, &r.AdvisorEmployee,
 		&r.GeneratedBy, &r.ReviewedBy, &r.ReviewedAt, &r.DocumentID, &r.ErrorMessage, &r.TraceID,
 		&r.CreatedAt, &r.UpdatedAt)
 	if err != nil {
@@ -42,10 +42,11 @@ func (s *Store) Create(ctx context.Context, in CreateInput) (*Report, error) {
 	if tpl == "" {
 		tpl = "v1"
 	}
+	ver, _ := s.NextVersion(ctx, in.TenantID, in.PeriodFrom, in.PeriodTo)
 	row := s.pool.QueryRow(ctx, `INSERT INTO institution_reports
-		(tenant_id, period_from, period_to, status, template_version, advisor_employee_id, generated_by)
-		VALUES ($1,$2::date,$3::date,'draft',$4,$5,$6) RETURNING `+reportColumns,
-		in.TenantID, in.PeriodFrom, in.PeriodTo, tpl, in.AdvisorEmployeeID, in.GeneratedBy)
+		(tenant_id, period_from, period_to, status, template_version, version, advisor_employee_id, generated_by)
+		VALUES ($1,$2::date,$3::date,'draft',$4,$5,$6,$7) RETURNING `+reportColumns,
+		in.TenantID, in.PeriodFrom, in.PeriodTo, tpl, ver, in.AdvisorEmployeeID, in.GeneratedBy)
 	return scanReport(row)
 }
 
@@ -324,7 +325,7 @@ func (s *Store) ListAll(ctx context.Context, status string, limit int) ([]Report
 		limit = 100
 	}
 	rows, err := s.pool.Query(ctx, `SELECT r.id, r.tenant_id, r.period_from, r.period_to, r.status, r.prompt_version,
-		r.template_version, r.model_code, r.content::text, r.qa::text, r.data_snapshot::text, r.cover::text,
+		r.template_version, r.model_code, r.content::text, r.qa::text, r.data_snapshot::text, r.cover::text, r.version,
 		r.advisor_employee_id, r.generated_by, r.reviewed_by, r.reviewed_at, r.document_id, r.error_message,
 		r.trace_id, r.created_at, r.updated_at, t.name
 		FROM institution_reports r JOIN tenants t ON t.id = r.tenant_id
@@ -338,7 +339,7 @@ func (s *Store) ListAll(ctx context.Context, status string, limit int) ([]Report
 		var r Report
 		var name string
 		if err := rows.Scan(&r.ID, &r.TenantID, &r.PeriodFrom, &r.PeriodTo, &r.Status, &r.PromptVersion,
-			&r.TemplateVersion, &r.ModelCode, &r.Content, &r.QA, &r.DataSnapshot, &r.Cover, &r.AdvisorEmployee,
+			&r.TemplateVersion, &r.ModelCode, &r.Content, &r.QA, &r.DataSnapshot, &r.Cover, &r.Version, &r.AdvisorEmployee,
 			&r.GeneratedBy, &r.ReviewedBy, &r.ReviewedAt, &r.DocumentID, &r.ErrorMessage, &r.TraceID,
 			&r.CreatedAt, &r.UpdatedAt, &name); err != nil {
 			return nil, err
@@ -415,5 +416,34 @@ func (s *Store) HasReportForPeriod(ctx context.Context, tenantID int64, from, to
 // Delete 删除报告及其任务/修订（文档行保留的话会成孤儿，故不删 tenant_documents）。
 func (s *Store) Delete(ctx context.Context, id int64) error {
 	_, err := s.pool.Exec(ctx, `DELETE FROM institution_reports WHERE id=$1`, id)
+	return err
+}
+
+// NextVersion 同机构同周期的下一个版本号。
+func (s *Store) NextVersion(ctx context.Context, tenantID int64, from, to string) (int, error) {
+	var v int
+	err := s.pool.QueryRow(ctx, `SELECT COALESCE(MAX(version),0)+1 FROM institution_reports
+		WHERE tenant_id=$1 AND period_from=$2::date AND period_to=$3::date`, tenantID, from, to).Scan(&v)
+	if err != nil {
+		return 1, err
+	}
+	return v, nil
+}
+
+// FindByPeriod 同机构同周期的已有报告（取最新一版）。
+func (s *Store) FindByPeriod(ctx context.Context, tenantID int64, from, to string) (*Report, error) {
+	row := s.pool.QueryRow(ctx, `SELECT `+reportColumns+` FROM institution_reports
+		WHERE tenant_id=$1 AND period_from=$2::date AND period_to=$3::date
+		ORDER BY version DESC LIMIT 1`, tenantID, from, to)
+	r, err := scanReport(row)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	return r, err
+}
+
+// ResetContent 重新生成前清空正文与质检（避免上一版残留章节）。
+func (s *Store) ResetContent(ctx context.Context, id int64) error {
+	_, err := s.pool.Exec(ctx, `UPDATE institution_reports SET content='{}'::jsonb, qa='{}'::jsonb, error_message='', updated_at=now() WHERE id=$1`, id)
 	return err
 }

@@ -2,6 +2,7 @@ package institutionreport
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"time"
@@ -32,6 +33,7 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux, jwtSecret string) {
 		{Method: "POST", Path: "/api/v1/institution-reports/auto-scan", Handler: h.AutoScan, Auth: true, AllowedUserTypes: []string{"admin"}},
 		{Method: "GET", Path: "/api/v1/institution-reports/{id}", Handler: h.Get, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
 		{Method: "POST", Path: "/api/v1/institution-reports/{id}/generate", Handler: h.Generate, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
+		{Method: "POST", Path: "/api/v1/institution-reports/{id}/regenerate", Handler: h.Regenerate, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
 		{Method: "PUT", Path: "/api/v1/institution-reports/{id}/chapters/{chapter}", Handler: h.SaveChapter, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
 		{Method: "PUT", Path: "/api/v1/institution-reports/{id}/cover", Handler: h.SaveCover, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
 		{Method: "POST", Path: "/api/v1/institution-reports/{id}/approve", Handler: h.Approve, Auth: true, AllowedUserTypes: []string{"admin"}},
@@ -70,6 +72,15 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 	}
 	rep, err := h.service.Create(r.Context(), in)
 	if err != nil {
+		var exists *ErrExists
+		if errors.As(err, &exists) {
+			w.WriteHeader(http.StatusConflict)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": "exists", "message": err.Error(),
+				"report_id": exists.ReportID, "status": exists.Status, "version": exists.Version,
+			})
+			return
+		}
 		httputil.WriteBadRequest(w, err.Error())
 		return
 	}
@@ -272,4 +283,14 @@ func (h *Handler) Delete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httputil.WriteSuccess(w, map[string]any{"deleted": true})
+}
+
+// Regenerate 覆盖重建（清空正文后重新生成）。
+func (h *Handler) Regenerate(w http.ResponseWriter, r *http.Request) {
+	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err := h.service.Regenerate(r.Context(), tenantOf(r), id); err != nil {
+		httputil.WriteBadRequest(w, err.Error())
+		return
+	}
+	httputil.WriteSuccess(w, map[string]any{"status": "generating"})
 }

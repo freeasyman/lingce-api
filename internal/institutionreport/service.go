@@ -44,7 +44,19 @@ func NewService(pool *pgxpool.Pool, llm *llmgateway.Client, chromePath string) *
 // Store 暴露存储层。
 func (s *Service) Store() *Store { return s.store }
 
-// Create 创建报告。
+// ErrExists 同机构同周期已有未定稿报告。
+type ErrExists struct {
+	ReportID int64
+	Status   string
+	Version  int
+}
+
+func (e *ErrExists) Error() string {
+	return fmt.Sprintf("本期已有报告 #%d（%s，第 %d 版）。重新生成会覆盖它；已定稿则另存新版本。", e.ReportID, e.Status, e.Version)
+}
+
+// Create 创建报告。同机构同周期只保留一份「当前报告」：
+// 已有且未出 PDF → 返回 ErrExists（由调用方决定覆盖重建）；已出 PDF → 另存新版本。
 func (s *Service) Create(ctx context.Context, in CreateInput) (*Report, error) {
 	if in.TenantID == 0 {
 		return nil, fmt.Errorf("tenant_id required")
@@ -52,7 +64,29 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (*Report, error) {
 	if in.PeriodFrom == "" || in.PeriodTo == "" {
 		return nil, fmt.Errorf("period_from/period_to required")
 	}
+	existing, err := s.store.FindByPeriod(ctx, in.TenantID, in.PeriodFrom, in.PeriodTo)
+	if err != nil {
+		return nil, err
+	}
+	if existing != nil && existing.Status != StatusRendered {
+		return nil, &ErrExists{ReportID: existing.ID, Status: existing.Status, Version: existing.Version}
+	}
 	return s.store.Create(ctx, in)
+}
+
+// Regenerate 覆盖重建：清空正文与任务后重新生成（同一份报告，不新增行）。
+func (s *Service) Regenerate(ctx context.Context, tenantID, id int64) error {
+	rep, err := s.store.Get(ctx, tenantID, id)
+	if err != nil {
+		return err
+	}
+	if rep.Status == StatusRendered {
+		return fmt.Errorf("已出 PDF 的报告不能覆盖，请另存新版本")
+	}
+	if err := s.store.ResetContent(ctx, id); err != nil {
+		return err
+	}
+	return s.Generate(ctx, tenantID, id)
 }
 
 // List 列表。
