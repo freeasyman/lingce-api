@@ -411,3 +411,9 @@ func (s *Store) HasReportForPeriod(ctx context.Context, tenantID int64, from, to
 		WHERE tenant_id=$1 AND period_from=$2::date AND period_to=$3::date`, tenantID, from.Format("2006-01-02"), to.Format("2006-01-02")).Scan(&n)
 	return n > 0, err
 }
+
+// Delete 删除报告及其任务/修订（文档行保留的话会成孤儿，故不删 tenant_documents）。
+func (s *Store) Delete(ctx context.Context, id int64) error {
+	_, err := s.pool.Exec(ctx, `DELETE FROM institution_reports WHERE id=$1`, id)
+	return err
+}

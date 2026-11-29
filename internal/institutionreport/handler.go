@@ -38,6 +38,7 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux, jwtSecret string) {
 		{Method: "POST", Path: "/api/v1/institution-reports/{id}/render", Handler: h.Render, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
 		{Method: "GET", Path: "/api/v1/institution-reports/{id}/progress", Handler: h.Progress, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
 		{Method: "GET", Path: "/api/v1/institution-reports/{id}/document", Handler: h.Document, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
+		{Method: "DELETE", Path: "/api/v1/institution-reports/{id}", Handler: h.Delete, Auth: true, AllowedUserTypes: []string{"admin"}},
 	}
 	router.Register(mux, routes, router.RouteDeps{JWTSecret: jwtSecret})
 }
@@ -261,4 +262,14 @@ func (h *Handler) AutoScan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httputil.WriteSuccess(w, map[string]any{"created": created, "insufficient": insufficient})
+}
+
+// Delete 删除报告（管理员）。
+func (h *Handler) Delete(w http.ResponseWriter, r *http.Request) {
+	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err := h.service.Delete(r.Context(), tenantOf(r), id); err != nil {
+		httputil.WriteBadRequest(w, err.Error())
+		return
+	}
+	httputil.WriteSuccess(w, map[string]any{"deleted": true})
 }

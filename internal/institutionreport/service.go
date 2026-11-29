@@ -472,6 +472,18 @@ func (s *Service) Render(ctx context.Context, tenantID, id int64, operator *int6
 	return docID, nil
 }
 
+// Delete 删除报告（已出 PDF 的不允许删，保持交付可回查）。
+func (s *Service) Delete(ctx context.Context, tenantID, id int64) error {
+	rep, err := s.store.Get(ctx, tenantID, id)
+	if err != nil {
+		return err
+	}
+	if rep.Status == StatusRendered {
+		return fmt.Errorf("已出 PDF 的报告不能删除")
+	}
+	return s.store.Delete(ctx, id)
+}
+
 // Document 取 PDF。
 func (s *Service) Document(ctx context.Context, tenantID, docID int64) ([]byte, string, error) {
 	return s.store.Document(ctx, tenantID, docID)
