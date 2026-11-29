@@ -125,7 +125,7 @@ func (s *Service) runGeneration(ctx context.Context, tenantID int64, rep *Report
 	for i := range issues {
 		expected = append(expected, fmt.Sprintf("finding_%d", i+1))
 	}
-	expected = append(expected, "case_1", "case_2", "holes", "products", "closing")
+	expected = append(expected, "case_1", "case_2", "holes", "products", "closing", "qa")
 	_ = s.store.PrepareJobs(ctx, rep.ID, expected)
 
 	chapters := map[string]string{}
@@ -211,10 +211,14 @@ func (s *Service) runGeneration(ctx context.Context, tenantID int64, rep *Report
 		chapters[ch] = md
 	}
 
-	// 质检
+	// 质检（也计一节，进度到 100% 时确实完成）
+	_ = s.store.StartJob(ctx, rep.ID, "qa")
 	qa, err := s.runQA(ctx, tenantID, system, chapters)
 	if err == nil {
 		_ = s.store.SetQA(ctx, rep.ID, marshalJSON(qa))
+		_ = s.store.FinishJob(ctx, rep.ID, "qa", true, "")
+	} else {
+		_ = s.store.FinishJob(ctx, rep.ID, "qa", false, err.Error())
 	}
 
 	_ = s.store.SetStatus(ctx, rep.ID, StatusAwaitingReview, "")
