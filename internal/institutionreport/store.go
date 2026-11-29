@@ -21,13 +21,13 @@ type Store struct {
 func NewStore(pool *pgxpool.Pool) *Store { return &Store{pool: pool} }
 
 const reportColumns = `id, tenant_id, period_from, period_to, status, prompt_version, template_version,
- model_code, content::text, qa::text, data_snapshot::text, advisor_employee_id, generated_by,
+ model_code, content::text, qa::text, data_snapshot::text, cover::text, advisor_employee_id, generated_by,
  reviewed_by, reviewed_at, document_id, error_message, trace_id, created_at, updated_at`
 
 func scanReport(row pgx.Row) (*Report, error) {
 	var r Report
 	err := row.Scan(&r.ID, &r.TenantID, &r.PeriodFrom, &r.PeriodTo, &r.Status, &r.PromptVersion,
-		&r.TemplateVersion, &r.ModelCode, &r.Content, &r.QA, &r.DataSnapshot, &r.AdvisorEmployee,
+		&r.TemplateVersion, &r.ModelCode, &r.Content, &r.QA, &r.DataSnapshot, &r.Cover, &r.AdvisorEmployee,
 		&r.GeneratedBy, &r.ReviewedBy, &r.ReviewedAt, &r.DocumentID, &r.ErrorMessage, &r.TraceID,
 		&r.CreatedAt, &r.UpdatedAt)
 	if err != nil {
@@ -302,5 +302,11 @@ func (s *Store) StartJob(ctx context.Context, reportID int64, chapter string) er
 	_, err := s.pool.Exec(ctx, `UPDATE institution_report_jobs SET status='running', started_at=now()
 		WHERE id = (SELECT id FROM institution_report_jobs WHERE report_id=$1 AND chapter=$2 ORDER BY id DESC LIMIT 1)`,
 		reportID, chapter)
+	return err
+}
+
+// SetCover 保存封面配置。
+func (s *Store) SetCover(ctx context.Context, id int64, cover []byte) error {
+	_, err := s.pool.Exec(ctx, `UPDATE institution_reports SET cover=$2::jsonb, updated_at=now() WHERE id=$1`, id, string(cover))
 	return err
 }

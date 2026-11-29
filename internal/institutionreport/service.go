@@ -258,6 +258,28 @@ func (s *Service) runQA(ctx context.Context, tenantID int64, system string, chap
 	return out, nil
 }
 
+// Cover 封面配置。
+type Cover struct {
+	Title        string `json:"title"`
+	OrgName      string `json:"org_name"`
+	Subtitle     string `json:"subtitle"`
+	DateText     string `json:"date_text"`
+	AdvisorName  string `json:"advisor_name"`
+	AdvisorPhone string `json:"advisor_phone"`
+}
+
+// SaveCover 保存封面。
+func (s *Service) SaveCover(ctx context.Context, tenantID, id int64, cover Cover) error {
+	rep, err := s.store.Get(ctx, tenantID, id)
+	if err != nil {
+		return err
+	}
+	if rep.Status == StatusGenerating {
+		return fmt.Errorf("生成中不可编辑")
+	}
+	return s.store.SetCover(ctx, id, marshalJSON(cover))
+}
+
 // Approve 定稿。
 func (s *Service) Approve(ctx context.Context, tenantID, id, reviewer int64) error {
 	rep, err := s.store.Get(ctx, tenantID, id)
@@ -318,6 +340,11 @@ func (s *Service) Render(ctx context.Context, tenantID, id int64, operator *int6
 	if chapters == nil {
 		chapters = map[string]string{}
 	}
+	var cover Cover
+	_ = json.Unmarshal([]byte(rep.Cover), &cover)
+	if cover.OrgName == "" {
+		cover.OrgName = tenant.Name
+	}
 	snapshot := time.Now().Format("2006-01-02")
 	var snapMeta map[string]any
 	if json.Unmarshal([]byte(rep.DataSnapshot), &snapMeta) == nil {
@@ -325,7 +352,16 @@ func (s *Service) Render(ctx context.Context, tenantID, id int64, operator *int6
 			snapshot = v
 		}
 	}
-	pdf, err := s.renderer.Render(ctx, tenant.Name, advisorName, advisorPhone, snapshot, chapters)
+	if cover.AdvisorName == "" {
+		cover.AdvisorName = advisorName
+	}
+	if cover.AdvisorPhone == "" {
+		cover.AdvisorPhone = advisorPhone
+	}
+	if cover.DateText == "" {
+		cover.DateText = snapshot
+	}
+	pdf, err := s.renderer.Render(ctx, cover, chapters)
 	if err != nil {
 		return 0, err
 	}

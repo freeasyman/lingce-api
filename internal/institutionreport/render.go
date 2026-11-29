@@ -63,8 +63,8 @@ th{background:#F7F5FC;font-weight:600}
 `
 
 // Render 渲染报告 PDF。
-func (r *Renderer) Render(ctx context.Context, tenantName, advisorName, advisorPhone string, dataSnapshot string, chapters map[string]string) ([]byte, error) {
-	html := r.buildHTML(tenantName, advisorName, advisorPhone, dataSnapshot, chapters)
+func (r *Renderer) Render(ctx context.Context, cover Cover, chapters map[string]string) ([]byte, error) {
+	html := r.buildHTML(cover, chapters)
 	dir, err := os.MkdirTemp("", "report-*")
 	if err != nil {
 		return nil, err
@@ -86,17 +86,26 @@ func (r *Renderer) Render(ctx context.Context, tenantName, advisorName, advisorP
 	return os.ReadFile(pdfPath)
 }
 
-func (r *Renderer) buildHTML(tenantName, advisorName, advisorPhone, snapshot string, chapters map[string]string) string {
+func (r *Renderer) buildHTML(cover Cover, chapters map[string]string) string {
 	var b strings.Builder
-	title := "你没看见的这几件事"
+	title := strings.TrimSpace(cover.Title)
+	if title == "" {
+		title = "你没看见的这几件事"
+	}
+	orgName := strings.TrimSpace(cover.OrgName)
+	subtitle := strings.TrimSpace(cover.Subtitle)
+	if subtitle == "" {
+		subtitle = "灵策智能医疗 · 体验观察报告"
+	}
+	dateText := strings.TrimSpace(cover.DateText)
 	b.WriteString(`<html><head><meta charset="utf-8"><style>` + renderCSS + `</style></head><body>`)
 
 	// 封面
 	b.WriteString(`<div class="cover"><div class="slab"><div class="fill"></div><div class="mag"></div><div class="ind"></div></div>`)
 	fmt.Fprintf(&b, `<div class="title">%s</div>`, esc(title))
-	fmt.Fprintf(&b, `<div class="org">%s</div><div class="sub">灵策智能医疗 · 体验观察报告</div>`, esc(tenantName))
+	fmt.Fprintf(&b, `<div class="org">%s</div><div class="sub">%s</div>`, esc(orgName), esc(subtitle))
 	b.WriteString(`<div class="rule"></div>`)
-	fmt.Fprintf(&b, `<div class="meta">%s</div>`, esc(snapshot))
+	fmt.Fprintf(&b, `<div class="meta">%s</div>`, esc(dateText))
 	b.WriteString(`<div class="sign">灵策智能医疗</div></div>`)
 
 	// 正文
@@ -119,7 +128,7 @@ func (r *Renderer) buildHTML(tenantName, advisorName, advisorPhone, snapshot str
 
 	// 封底
 	b.WriteString(`<div class="back"><div class="name">灵策智能医疗</div><div class="rule"></div>`)
-	advisor := strings.TrimSpace(strings.TrimSpace(advisorName) + "　" + strings.TrimSpace(advisorPhone))
+	advisor := strings.TrimSpace(strings.TrimSpace(cover.AdvisorName) + "　" + strings.TrimSpace(cover.AdvisorPhone))
 	if advisor != "" {
 		fmt.Fprintf(&b, `<div class="advisor">您的专属顾问　%s</div>`, esc(advisor))
 	}

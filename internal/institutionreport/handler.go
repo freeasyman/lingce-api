@@ -29,6 +29,7 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux, jwtSecret string) {
 		{Method: "GET", Path: "/api/v1/institution-reports/{id}", Handler: h.Get, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
 		{Method: "POST", Path: "/api/v1/institution-reports/{id}/generate", Handler: h.Generate, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
 		{Method: "PUT", Path: "/api/v1/institution-reports/{id}/chapters/{chapter}", Handler: h.SaveChapter, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
+		{Method: "PUT", Path: "/api/v1/institution-reports/{id}/cover", Handler: h.SaveCover, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
 		{Method: "POST", Path: "/api/v1/institution-reports/{id}/approve", Handler: h.Approve, Auth: true, AllowedUserTypes: []string{"admin"}},
 		{Method: "POST", Path: "/api/v1/institution-reports/{id}/render", Handler: h.Render, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
 		{Method: "GET", Path: "/api/v1/institution-reports/{id}/progress", Handler: h.Progress, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
@@ -184,4 +185,19 @@ func (h *Handler) Progress(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httputil.WriteSuccess(w, p)
+}
+
+// SaveCover 保存封面配置。
+func (h *Handler) SaveCover(w http.ResponseWriter, r *http.Request) {
+	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	var cover Cover
+	if err := json.NewDecoder(r.Body).Decode(&cover); err != nil {
+		httputil.WriteBadRequest(w, "请求格式错误")
+		return
+	}
+	if err := h.service.SaveCover(r.Context(), tenantOf(r), id, cover); err != nil {
+		httputil.WriteBadRequest(w, err.Error())
+		return
+	}
+	httputil.WriteSuccess(w, map[string]any{"saved": true})
 }
