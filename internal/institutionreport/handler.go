@@ -24,25 +24,25 @@ func NewHandler(service *Service) *Handler { return &Handler{service: service} }
 // RegisterRoutes 注册接口。
 func (h *Handler) RegisterRoutes(mux *http.ServeMux, jwtSecret string) {
 	routes := []router.Route{
-		{Method: "POST", Path: "/api/v1/institution-reports", Handler: h.Create, Auth: true, AllowedUserTypes: []string{"admin", "employee"}, TenantMode: "required"},
-		{Method: "GET", Path: "/api/v1/institution-reports", Handler: h.List, Auth: true, AllowedUserTypes: []string{"admin", "employee"}, TenantMode: "required"},
-		{Method: "GET", Path: "/api/v1/institution-reports/{id}", Handler: h.Get, Auth: true, AllowedUserTypes: []string{"admin", "employee"}, TenantScoped: true},
-		{Method: "POST", Path: "/api/v1/institution-reports/{id}/generate", Handler: h.Generate, Auth: true, AllowedUserTypes: []string{"admin", "employee"}, TenantScoped: true},
-		{Method: "PUT", Path: "/api/v1/institution-reports/{id}/chapters/{chapter}", Handler: h.SaveChapter, Auth: true, AllowedUserTypes: []string{"admin", "employee"}, TenantScoped: true},
-		{Method: "POST", Path: "/api/v1/institution-reports/{id}/approve", Handler: h.Approve, Auth: true, AllowedUserTypes: []string{"admin"}, TenantScoped: true},
-		{Method: "POST", Path: "/api/v1/institution-reports/{id}/render", Handler: h.Render, Auth: true, AllowedUserTypes: []string{"admin", "employee"}, TenantScoped: true},
-		{Method: "GET", Path: "/api/v1/institution-reports/{id}/document", Handler: h.Document, Auth: true, AllowedUserTypes: []string{"admin", "employee"}, TenantScoped: true},
+		{Method: "POST", Path: "/api/v1/institution-reports", Handler: h.Create, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
+		{Method: "GET", Path: "/api/v1/institution-reports", Handler: h.List, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
+		{Method: "GET", Path: "/api/v1/institution-reports/{id}", Handler: h.Get, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
+		{Method: "POST", Path: "/api/v1/institution-reports/{id}/generate", Handler: h.Generate, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
+		{Method: "PUT", Path: "/api/v1/institution-reports/{id}/chapters/{chapter}", Handler: h.SaveChapter, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
+		{Method: "POST", Path: "/api/v1/institution-reports/{id}/approve", Handler: h.Approve, Auth: true, AllowedUserTypes: []string{"admin"}},
+		{Method: "POST", Path: "/api/v1/institution-reports/{id}/render", Handler: h.Render, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
+		{Method: "GET", Path: "/api/v1/institution-reports/{id}/document", Handler: h.Document, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
 	}
 	router.Register(mux, routes, router.RouteDeps{JWTSecret: jwtSecret})
 }
 
 func tenantOf(r *http.Request) int64 {
-	if tid := middleware.GetTenantID(r.Context()); tid != nil {
-		return *tid
-	}
 	if v := r.URL.Query().Get("tenant_id"); v != "" {
 		id, _ := strconv.ParseInt(v, 10, 64)
 		return id
+	}
+	if tid := middleware.GetTenantID(r.Context()); tid != nil {
+		return *tid
 	}
 	return 0
 }
