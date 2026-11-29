@@ -25,6 +25,7 @@ func SetOpsMenuCodeResolver(r OpsMenuCodeResolver) { opsMenuCodeResolver = r }
 // 菜单 code 与运营管理台前端 menuCatalog 对齐。
 var opsMenuCodeRules = []struct{ prefix, menuCode string }{
 	// 机构
+	{"/api/v1/institution-reports", "reports"},
 	{"/api/v1/ops/billing/institutions", "tenants"},
 	{"/api/v1/ops/billing/documents", "tenants"},
 	{"/api/v1/tenants", "tenants"},
