@@ -481,12 +481,12 @@ func (s *Service) checkEntryAccess(ctx context.Context, tenant *Tenant, now time
 			return newAuthError(500, "TENANT_CHECK_FAILED", "tenant validity check failed", nil)
 		}
 		if !ok {
-			return newUnauthorizedError("TENANT_INACTIVE", "tenant subscription expired")
+			return newUnauthorizedError("SUBSCRIPTION_EXPIRED", "tenant subscription expired")
 		}
 		return nil
 	}
 	if tenant.ValidTo != nil && tenant.ValidTo.Before(now) {
-		return newUnauthorizedError("TENANT_INACTIVE", "tenant subscription expired")
+		return newUnauthorizedError("SUBSCRIPTION_EXPIRED", "tenant subscription expired")
 	}
 	return nil
 }

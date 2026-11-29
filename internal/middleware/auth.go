@@ -25,6 +25,16 @@ const (
 
 var authValidationPool *pgxpool.Pool
 
+// runtimeSessionStatus 区分「登录失效」和「机构不可用」，避免前端把三件事混成一句。
+type runtimeSessionStatus int
+
+const (
+	runtimeSessionOK runtimeSessionStatus = iota
+	runtimeSessionInvalid
+	runtimeSessionTenantInactive
+	runtimeSessionSubscriptionExpired
+)
+
 // SetAuthValidationPool configures the DB pool for runtime token validity checks.
 func SetAuthValidationPool(pool *pgxpool.Pool) {
 	authValidationPool = pool
@@ -70,8 +80,15 @@ func Auth(jwtSecret string) func(http.Handler) http.Handler {
 				httputil.WriteError(w, http.StatusServiceUnavailable, "SESSION_CHECK_UNAVAILABLE", "服务暂时不可用，请稍后重试", nil)
 				return
 			}
-			if !valid {
-				httputil.WriteUnauthorized(w, "Invalid or expired token")
+			switch valid {
+			case runtimeSessionInvalid:
+				httputil.WriteUnauthorized(w, "登录已失效，请重新登录")
+				return
+			case runtimeSessionTenantInactive:
+				httputil.WriteError(w, http.StatusForbidden, "TENANT_INACTIVE", "机构已停用，请联系机构管理员", nil)
+				return
+			case runtimeSessionSubscriptionExpired:
+				httputil.WriteError(w, http.StatusForbidden, "SUBSCRIPTION_EXPIRED", "服务已到期，请联系机构管理员续费", nil)
 				return
 			}
 
@@ -83,11 +100,11 @@ func Auth(jwtSecret string) func(http.Handler) http.Handler {
 }
 
 // validateRuntimeClaims 按 token 里的会话版本与账号状态校验会话是否仍然有效。
-// 返回 (false, nil) 表示会话被明确判定为失效（撤销、停用、到期）；
+// 返回 invalid 表示登录失效；tenant inactive / subscription expired 分别表示机构停用与服务到期；
 // 返回 error 表示校验过程本身失败（数据库不可用等），调用方应视为临时故障而非登出。
-func validateRuntimeClaims(ctx context.Context, claims *auth.Claims) (bool, error) {
+func validateRuntimeClaims(ctx context.Context, claims *auth.Claims) (runtimeSessionStatus, error) {
 	if authValidationPool == nil || claims == nil {
-		return true, nil
+		return runtimeSessionOK, nil
 	}
 
 	switch claims.UserType {
@@ -102,18 +119,18 @@ func validateRuntimeClaims(ctx context.Context, claims *auth.Claims) (bool, erro
 		`, claims.UserID).Scan(&sessionVersion, &isActive)
 		if err != nil {
 			if err == pgx.ErrNoRows {
-				return false, nil
+				return runtimeSessionInvalid, nil
 			}
-			return false, fmt.Errorf("admin session invalid: %w", err)
+			return runtimeSessionInvalid, fmt.Errorf("admin session invalid: %w", err)
 		}
 		if !isActive || sessionVersion != claims.SessionVersion {
-			return false, nil
+			return runtimeSessionInvalid, nil
 		}
-		return true, nil
+		return runtimeSessionOK, nil
 
 	case auth.UserTypeEmployee, auth.UserTypeMobile:
 		if claims.TenantID == nil || *claims.TenantID <= 0 {
-			return false, nil
+			return runtimeSessionInvalid, nil
 		}
 		// 会话校验与服务期校验彼此独立，并发执行：远程库每次往返约 70-90ms。
 		var (
@@ -135,14 +152,15 @@ func validateRuntimeClaims(ctx context.Context, claims *auth.Claims) (bool, erro
 				empErr = authValidationPool.QueryRow(ctx, `
 			SELECT COALESCE(e.session_version, 1) AS session_version,
 			       CASE WHEN lower(COALESCE(e.is_active::text, 'true')) IN ('1', 't', 'true', 'yes') THEN true ELSE false END AS employee_active,
-			       CASE WHEN t.is_active::text IN ('1','t','true','TRUE') THEN true ELSE false END AS tenant_active
+			       CASE WHEN t.is_active::text IN ('1','t','true','TRUE') THEN true ELSE false END AS tenant_active,
+			       (t.paused_at IS NOT NULL) AS tenant_paused
 			FROM employees e
 			JOIN tenants t ON t.id = e.tenant_id
 			WHERE e.id = $1
 			  AND e.tenant_id = $2
 			  AND e.deleted_at IS NULL
 			  AND t.deleted_at IS NULL
-		`, claims.UserID, *claims.TenantID).Scan(&sessionVersion, &employeeActive, &tenantActive)
+		`, claims.UserID, *claims.TenantID).Scan(&sessionVersion, &employeeActive, &tenantActive, &tenantPaused)
 			}()
 			go func() {
 				defer wg.Done()
@@ -151,20 +169,23 @@ func validateRuntimeClaims(ctx context.Context, claims *auth.Claims) (bool, erro
 			wg.Wait()
 			if empErr != nil {
 				if empErr == pgx.ErrNoRows {
-					return false, nil
+					return runtimeSessionInvalid, nil
 				}
-				return false, fmt.Errorf("employee session invalid: %w", empErr)
+				return runtimeSessionInvalid, fmt.Errorf("employee session invalid: %w", empErr)
 			}
-			if !employeeActive || !tenantActive || sessionVersion != claims.SessionVersion {
-				return false, nil
+			if !employeeActive || sessionVersion != claims.SessionVersion {
+				return runtimeSessionInvalid, nil
+			}
+			if !tenantActive || tenantPaused {
+				return runtimeSessionTenantInactive, nil
 			}
 			if accessErr != nil {
-				return false, fmt.Errorf("tenant validity check failed: %w", accessErr)
+				return runtimeSessionInvalid, fmt.Errorf("tenant validity check failed: %w", accessErr)
 			}
 			if !canAccess {
-				return false, nil
+				return runtimeSessionSubscriptionExpired, nil
 			}
-			return true, nil
+			return runtimeSessionOK, nil
 		}
 		// 机构端/移动端（老产品）：合同优先、老表兜底，与计费闸门/登录同口径。
 		// 有服务期记录按合同判定；没有服务期记录才回退 tenants.valid_to。
@@ -193,20 +214,23 @@ func validateRuntimeClaims(ctx context.Context, claims *auth.Claims) (bool, erro
 		`, claims.UserID, *claims.TenantID).Scan(&sessionVersion, &employeeActive, &tenantActive, &tenantPaused, &tenantAllowed)
 		if err != nil {
 			if err == pgx.ErrNoRows {
-				return false, nil
+				return runtimeSessionInvalid, nil
 			}
-			return false, fmt.Errorf("employee session invalid: %w", err)
+			return runtimeSessionInvalid, fmt.Errorf("employee session invalid: %w", err)
 		}
-		if !employeeActive || !tenantActive || sessionVersion != claims.SessionVersion {
-			return false, nil
+		if !employeeActive || sessionVersion != claims.SessionVersion {
+			return runtimeSessionInvalid, nil
 		}
-		if tenantPaused || !tenantAllowed {
-			return false, nil
+		if !tenantActive || tenantPaused {
+			return runtimeSessionTenantInactive, nil
 		}
-		return true, nil
+		if !tenantAllowed {
+			return runtimeSessionSubscriptionExpired, nil
+		}
+		return runtimeSessionOK, nil
 	}
 
-	return true, nil
+	return runtimeSessionOK, nil
 }
 
 // GetUserClaims retrieves user claims from context
