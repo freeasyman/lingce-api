@@ -85,10 +85,10 @@ func Auth(jwtSecret string) func(http.Handler) http.Handler {
 				httputil.WriteUnauthorized(w, "登录已失效，请重新登录")
 				return
 			case runtimeSessionTenantInactive:
-				httputil.WriteError(w, http.StatusForbidden, "TENANT_INACTIVE", "机构已停用，请联系机构管理员", nil)
+				httputil.WriteError(w, http.StatusForbidden, "TENANT_INACTIVE", "机构已停用，请联系灵策运营或您的专属顾问", nil)
 				return
 			case runtimeSessionSubscriptionExpired:
-				httputil.WriteError(w, http.StatusForbidden, "SUBSCRIPTION_EXPIRED", "服务已到期，请联系机构管理员续费", nil)
+				httputil.WriteError(w, http.StatusForbidden, "SUBSCRIPTION_EXPIRED", "服务已到期，请联系您的专属顾问续费", nil)
 				return
 			}
 
