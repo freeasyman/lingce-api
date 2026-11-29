@@ -3,6 +3,8 @@ package institutionreport
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
+	"time"
 	"io"
 	"net/http"
 	"strconv"
@@ -167,8 +169,11 @@ func (h *Handler) Document(w http.ResponseWriter, r *http.Request) {
 		httputil.WriteError(w, 404, "no_document", err.Error(), nil)
 		return
 	}
+	name := reportFileName(rep, docNo)
 	w.Header().Set("Content-Type", "application/pdf")
-	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", strings.TrimSpace(docNo)+".pdf"))
+	// RFC 5987：中文文件名
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q; filename*=UTF-8''%s",
+		"report.pdf", url.PathEscape(name)))
 	_, _ = w.Write(pdf)
 }
 
@@ -200,4 +205,31 @@ func (h *Handler) SaveCover(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httputil.WriteSuccess(w, map[string]any{"saved": true})
+}
+
+// reportFileName 报告下载名：报告名_机构_日期.pdf
+func reportFileName(rep *Report, docNo string) string {
+	var cover Cover
+	_ = json.Unmarshal([]byte(rep.Cover), &cover)
+	title := strings.TrimSpace(cover.Title)
+	if title == "" {
+		title = "经营体检报告"
+	}
+	org := strings.TrimSpace(cover.OrgName)
+	date := time.Now().Format("20060102")
+	if docNo != "" {
+		date = time.Now().Format("20060102")
+	}
+	parts := []string{title}
+	if org != "" {
+		parts = append(parts, org)
+	}
+	parts = append(parts, date)
+	name := strings.Join(parts, "_")
+	return sanitizeFileName(name) + ".pdf"
+}
+
+func sanitizeFileName(s string) string {
+	repl := strings.NewReplacer("/", "-", "\\", "-", ":", "-", "*", "", "?", "", "\"", "", "<", "", ">", "", "|", "-", "\n", " ")
+	return strings.TrimSpace(repl.Replace(s))
 }
