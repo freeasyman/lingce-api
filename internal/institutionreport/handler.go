@@ -216,9 +216,10 @@ func reportFileName(rep *Report, docNo string) string {
 		title = "经营体检报告"
 	}
 	org := strings.TrimSpace(cover.OrgName)
+	// 文件名日期用报告周期结束日（没有则退回今天）
 	date := time.Now().Format("20060102")
-	if docNo != "" {
-		date = time.Now().Format("20060102")
+	if !rep.PeriodTo.IsZero() {
+		date = rep.PeriodTo.Format("20060102")
 	}
 	parts := []string{title}
 	if org != "" {
