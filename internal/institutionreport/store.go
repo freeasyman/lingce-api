@@ -76,6 +76,7 @@ func (s *Store) List(ctx context.Context, tenantID int64, status string, limit i
 		if err != nil {
 			return nil, err
 		}
+		r.Content, r.QA, r.DataSnapshot = "", "", ""
 		out = append(out, r)
 	}
 	return out, rows.Err()
@@ -322,8 +323,11 @@ func (s *Store) ListAll(ctx context.Context, status string, limit int) ([]Report
 	if limit <= 0 || limit > 200 {
 		limit = 100
 	}
-	rows, err := s.pool.Query(ctx, `SELECT `+reportColumns+`, t.name FROM institution_reports r
-		JOIN tenants t ON t.id = r.tenant_id
+	rows, err := s.pool.Query(ctx, `SELECT r.id, r.tenant_id, r.period_from, r.period_to, r.status, r.prompt_version,
+		r.template_version, r.model_code, r.content::text, r.qa::text, r.data_snapshot::text, r.cover::text,
+		r.advisor_employee_id, r.generated_by, r.reviewed_by, r.reviewed_at, r.document_id, r.error_message,
+		r.trace_id, r.created_at, r.updated_at, t.name
+		FROM institution_reports r JOIN tenants t ON t.id = r.tenant_id
 		WHERE ($1='' OR r.status=$1) ORDER BY r.created_at DESC LIMIT $2`, status, limit)
 	if err != nil {
 		return nil, err
