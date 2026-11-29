@@ -2,6 +2,9 @@ package institutionreport
 
 import (
 	"context"
+	"regexp"
+	"sort"
+	"strconv"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -79,7 +82,7 @@ func (s *Service) runGeneration(ctx context.Context, tenantID int64, rep *Report
 	}
 
 	// 素材包
-	pack, err := s.gen.DataPack(ctx, tenantID, rep.PeriodFrom, rep.PeriodTo)
+	pack, sections, err := s.gen.DataPackSections(ctx, tenantID, rep.PeriodFrom, rep.PeriodTo)
 	if err != nil {
 		fail(err)
 		return
@@ -123,18 +126,44 @@ func (s *Service) runGeneration(ctx context.Context, tenantID int64, rep *Report
 			task = "按生成设计文档要求写本章。"
 		}
 		_ = s.store.InsertJob(ctx, rep.ID, ch, 3, code, version)
-		hint := ""
-		if strings.HasPrefix(ch, "finding_") && len(issues) > 0 {
-			idx := int(ch[len("finding_")-1] - '1')
-			if idx >= 0 && idx < len(issues) {
-				hint = fmt.Sprintf("【本章要写的发现】%s\n【定性】%s\n【判断】%s\n只写这一件，不要写其他发现。",
-					issues[idx].Title, issues[idx].Kind, issues[idx].Judgment)
+		chapterTask := task
+		chapterPack := pack
+		if (strings.HasPrefix(ch, "finding_") || strings.HasPrefix(ch, "case_")) && len(issues) > 0 {
+			idx := int(ch[len(ch)-1] - '1')
+			if idx < 0 {
+				idx = 0
+			}
+			if idx >= len(issues) {
+				idx = len(issues) - 1
+			}
+			ids := sortedRecordingIDs(sections)
+			if len(ids) > 0 {
+				base := 0
+				if strings.HasPrefix(ch, "case_") {
+					base = len(ids) / 2
+				}
+				rid := ids[(base+idx)%len(ids)]
+				chapterPack = pack[:strings.Index(pack, "### 录音")] + sections[rid]
 			}
 		}
-		if hint != "" {
-			task = task + "\n\n" + hint
+		if strings.HasPrefix(ch, "finding_") {
+			idx := int(ch[len(ch)-1] - '1')
+			if idx >= len(issues) {
+				// 没有分配到这个发现：不生成，避免凑数重复
+				continue
+			}
 		}
-		md, err := s.gen.GenerateChapter(ctx, tenantID, system, task, pack, ch)
+		if strings.HasPrefix(ch, "finding_") && len(issues) > 0 {
+			idx := int(ch[len(ch)-1] - '1')
+			if idx >= 0 && idx < len(issues) {
+				chapterTask = task + fmt.Sprintf("\n\n【本章唯一主题】%s（%s）\n【本章判断】%s\n\n"+
+					"硬约束：\n1. 只写这一件，禁止写其它发现；\n2. 不得复述总论点句；\n"+
+					"3. 证据只能从数据包里挑与本章主题相关的原话，禁止使用其它发现已用过的原句；\n"+
+					"4. 第一行写章节标题：### 发现%s：%s",
+					issues[idx].Title, issues[idx].Kind, issues[idx].Judgment, ch[len("finding_"):], issues[idx].Title)
+			}
+		}
+		md, err := s.gen.GenerateChapter(ctx, tenantID, system, chapterTask, chapterPack, ch)
 		if err != nil {
 			_ = s.store.FinishJob(ctx, rep.ID, ch, false, err.Error())
 			fail(fmt.Errorf("章节 %s: %w", ch, err))
@@ -143,6 +172,25 @@ func (s *Service) runGeneration(ctx context.Context, tenantID int64, rep *Report
 		_ = s.store.FinishJob(ctx, rep.ID, ch, true, "")
 		if ch != "finding_1" {
 			md = stripThesisLead(md)
+		}
+		if strings.HasPrefix(ch, "finding_") && len(issues) > 0 {
+			idx := int(ch[len(ch)-1] - '1')
+			if idx >= 0 && idx < len(issues) {
+				md = forceFindingTitle(md, ch[len("finding_"):], issues[idx].Title)
+			}
+		}
+		if reused := reusedQuote(md, chapters); reused != "" && strings.HasPrefix(ch, "finding_") {
+			retryTask := chapterTask + fmt.Sprintf("\n\n注意：你上一稿复用了其它发现的引语「%s」，本章必须换用其它证据。", truncate(reused, 40))
+			if md2, err2 := s.gen.GenerateChapter(ctx, tenantID, system, retryTask, chapterPack, ch); err2 == nil && strings.TrimSpace(md2) != "" {
+				md = md2
+			}
+		}
+		// 标题最后统一强制（重跑也不丢失）
+		if strings.HasPrefix(ch, "finding_") && len(issues) > 0 {
+			idx := int(ch[len(ch)-1] - '1')
+			if idx >= 0 && idx < len(issues) {
+				md = forceFindingTitle(md, ch[len("finding_"):], issues[idx].Title)
+			}
 		}
 		_ = s.store.SetChapter(ctx, rep.ID, ch, md)
 		chapters[ch] = md
@@ -179,14 +227,13 @@ func (s *Service) runQA(ctx context.Context, tenantID int64, system string, chap
 			{Role: "system", Content: system},
 			{Role: "user", Content: task + "\n\n【成稿】\n" + draft.String()},
 		},
-		Params: &llmgateway.Params{Temperature: 0.1, MaxTokens: 6000, TimeoutSeconds: 600},
+		Params: &llmgateway.Params{Temperature: 0.1, MaxTokens: 14000, TimeoutSeconds: 900},
 	})
 	if err != nil {
 		return nil, err
 	}
 	out := map[string]any{"raw": resp.Content}
-	var parsed map[string]any
-	if json.Unmarshal([]byte(extractJSON(resp.Content)), &parsed) == nil {
+	if parsed := parseQA(resp.Content); parsed != nil {
 		out["result"] = parsed
 	}
 	return out, nil
@@ -334,9 +381,12 @@ func dedupeThesis(md string, seen map[string]string) string {
 
 // Issue 第一轮识别出的一个问题。
 type Issue struct {
-	Title    string `json:"title"`
-	Kind     string `json:"kind"`
-	Judgment string `json:"judgment"`
+	Title       string `json:"title"`
+	Kind        string `json:"kind"`
+	Judgment    string `json:"judgment"`
+	Metric      string `json:"metric"`
+	Evidence    string `json:"evidence"`
+	Consequence string `json:"consequence"`
 }
 
 // runIssues 调第一轮提示词，解析出问题列表；失败返回空（各章退化为通用写法）。
@@ -363,9 +413,12 @@ func (s *Service) runIssues(ctx context.Context, tenantID int64, system, pack st
 	}
 	var payload struct {
 		Findings []struct {
-			Title    string `json:"title"`
-			Kind     string `json:"kind"`
-			Judgment string `json:"judgment"`
+			Title       string `json:"title"`
+			Kind        string `json:"kind"`
+			Judgment    string `json:"judgment"`
+			Metric      string `json:"metric"`
+			Evidence    string `json:"evidence"`
+			Consequence string `json:"consequence"`
 		} `json:"findings"`
 	}
 	if err := json.Unmarshal([]byte(extractJSON(resp.Content)), &payload); err != nil {
@@ -376,7 +429,7 @@ func (s *Service) runIssues(ctx context.Context, tenantID int64, system, pack st
 		if strings.TrimSpace(f.Title) == "" {
 			continue
 		}
-		out = append(out, Issue{Title: f.Title, Kind: f.Kind, Judgment: f.Judgment})
+		out = append(out, Issue{Title: f.Title, Kind: f.Kind, Judgment: f.Judgment, Metric: f.Metric, Evidence: f.Evidence, Consequence: f.Consequence})
 	}
 	return out
 }
@@ -396,4 +449,122 @@ func stripThesisLead(md string) string {
 		break
 	}
 	return md
+}
+
+// parseQA 解析质检 JSON（模型可能夹带说明文字，取第一个完整对象）。
+func parseQA(raw string) map[string]any {
+	raw = strings.TrimSpace(raw)
+	if strings.HasPrefix(raw, "```") {
+		if i := strings.Index(raw, "\n"); i > 0 {
+			raw = raw[i+1:]
+		}
+		raw = strings.TrimSuffix(strings.TrimSpace(raw), "```")
+	}
+	// 优先找带 sentences 的 JSON 对象
+	if i := strings.Index(raw, "{\n  \"sentences\""); i < 0 {
+		i = strings.Index(raw, "{\"sentences\"")
+		if i < 0 {
+			i = strings.Index(raw, "\"sentences\"")
+			if i >= 0 {
+				i = strings.LastIndex(raw[:i], "{")
+			}
+		}
+	}
+	start := strings.Index(raw, "{")
+	if start < 0 {
+		return nil
+	}
+	dec := json.NewDecoder(strings.NewReader(raw[start:]))
+	var parsed map[string]any
+	if err := dec.Decode(&parsed); err != nil {
+		return nil
+	}
+	if _, ok := parsed["sentences"]; !ok {
+		return nil
+	}
+	return parsed
+}
+
+// reusedQuote 找出本章是否复用了其它章节里出现过的长引语。
+func reusedQuote(md string, chapters map[string]string) string {
+	quotes := quotedPhrases(md)
+	for _, q := range quotes {
+		if len([]rune(q)) < 20 {
+			continue
+		}
+		for _, prev := range chapters {
+			if strings.Contains(prev, q) {
+				return q
+			}
+		}
+	}
+	return ""
+}
+
+// quotedPhrases 抽出中文引号/英文引号内的短语。
+func quotedPhrases(s string) []string {
+	var out []string
+	pairs := [][2]string{{"\"", "\""}, {"“", "”"}, {"「", "」"}}
+	for _, p := range pairs {
+		rest := s
+		for {
+			i := strings.Index(rest, p[0])
+			if i < 0 {
+				break
+			}
+			rest = rest[i+len(p[0]):]
+			j := strings.Index(rest, p[1])
+			if j < 0 {
+				break
+			}
+			phrase := strings.TrimSpace(rest[:j])
+			if phrase != "" {
+				out = append(out, phrase)
+			}
+			rest = rest[j+len(p[1]):]
+		}
+	}
+	return out
+}
+
+// pickRecordings 从 issue 证据里抽录音号，映射到对应段落。
+func pickRecordings(evidence string, sections map[int64]string) []int64 {
+	re := regexp.MustCompile(`录音\s*(\d{4,})`)
+	var out []int64
+	seen := map[int64]bool{}
+	for _, m := range re.FindAllStringSubmatch(evidence, -1) {
+		id, err := strconv.ParseInt(m[1], 10, 64)
+		if err == nil && sections[id] != "" && !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+// forceFindingTitle 用分配的标题替换模型自带标题，保证五个发现标题不同。
+func forceFindingTitle(md, no, title string) string {
+	lines := strings.Split(md, "\n")
+	// 去掉开头的注释、空行、以及模型自写的标题（### 或加粗行）
+	for len(lines) > 0 {
+		t := strings.TrimSpace(lines[0])
+		if t == "" || strings.HasPrefix(t, "<!--") || strings.HasPrefix(t, "#") ||
+			(strings.HasPrefix(t, "**") && strings.HasSuffix(t, "**")) {
+			lines = lines[1:]
+			continue
+		}
+		break
+	}
+	head := fmt.Sprintf("### 发现%s：%s", no, title)
+	return head + "\n\n" + strings.TrimSpace(strings.Join(lines, "\n"))
+}
+
+// sortedRecordingIDs 录音号升序。
+func sortedRecordingIDs(sections map[int64]string) []int64 {
+	ids := make([]int64, 0, len(sections))
+	for id := range sections {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	return ids
 }

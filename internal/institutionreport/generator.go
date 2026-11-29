@@ -23,6 +23,12 @@ func NewGenerator(pool *pgxpool.Pool, llm *llmgateway.Client) *Generator {
 
 // DataPack 素材包（markdown 文本，尽量原样给模型）。
 func (g *Generator) DataPack(ctx context.Context, tenantID int64, from, to time.Time) (string, error) {
+	global, _, err := g.DataPackSections(ctx, tenantID, from, to)
+	return global, err
+}
+
+// DataPackSections 返回：全局素材（指标/合规/任务/灵感）+ 每通录音的明细（录音号 → markdown）。
+func (g *Generator) DataPackSections(ctx context.Context, tenantID int64, from, to time.Time) (string, map[int64]string, error) {
 	var b strings.Builder
 	var n, dur, tasks, insights, questions, risks, customers, followups int
 	_ = g.pool.QueryRow(ctx, `SELECT count(*), COALESCE(sum(duration),0) FROM recordings
@@ -38,7 +44,6 @@ func (g *Generator) DataPack(ctx context.Context, tenantID int64, from, to time.
 	fmt.Fprintf(&b, "## 基础指标\n\n- 接诊录音：%d 通，总时长 %d 分钟\n- 随访任务：%d 条\n- 灵感：%d 条\n- 候选问题：%d 条\n- 合规预警：%d 次（AI 识别、待人工核实）\n- 客户：%d 名；随访记录：%d 次\n\n",
 		n, dur/60, tasks, insights, questions, risks, customers, followups)
 
-	// 合规预警原话
 	b.WriteString("## 合规预警\n\n")
 	rows, err := g.pool.Query(ctx, `SELECT rule_code, evidence::text FROM compliance_findings WHERE tenant_id=$1 ORDER BY created_at DESC LIMIT 10`, tenantID)
 	if err == nil {
@@ -54,7 +59,6 @@ func (g *Generator) DataPack(ctx context.Context, tenantID int64, from, to time.
 	}
 	b.WriteString("\n")
 
-	// 随访任务与话术
 	b.WriteString("## 随访任务\n\n")
 	rows, err = g.pool.Query(ctx, `SELECT id, title, status, COALESCE(NULLIF(script,''), phone_script, ''), COALESCE(next_contact_at::text,'')
 		FROM recording_tasks WHERE tenant_id=$1 ORDER BY id LIMIT 25`, tenantID)
@@ -70,7 +74,6 @@ func (g *Generator) DataPack(ctx context.Context, tenantID int64, from, to time.
 	}
 	b.WriteString("\n")
 
-	// 灵感清单
 	b.WriteString("## 灵感清单\n\n")
 	rows, err = g.pool.Query(ctx, `SELECT type, topic FROM content_insights WHERE tenant_id=$1 ORDER BY id LIMIT 40`, tenantID)
 	if err == nil {
@@ -84,8 +87,7 @@ func (g *Generator) DataPack(ctx context.Context, tenantID int64, from, to time.
 	}
 	b.WriteString("\n")
 
-	// 录音：分析卡 + 转写
-	b.WriteString("## 录音明细（分析卡 + 转写）\n\n")
+	sections := map[int64]string{}
 	rows, err = g.pool.Query(ctx, `SELECT r.id, COALESCE(r.transcription_text,'')
 		FROM recordings r WHERE r.tenant_id=$1 AND r.deleted_at IS NULL AND r.recorded_at >= $2 AND r.recorded_at < $3
 		ORDER BY r.id`, tenantID, from, to)
@@ -96,17 +98,17 @@ func (g *Generator) DataPack(ctx context.Context, tenantID int64, from, to time.
 			if rows.Scan(&id, &text) != nil {
 				continue
 			}
-			fmt.Fprintf(&b, "\n### 录音 %d\n\n", id)
-			if card, err := g.analysisCard(ctx, id); err == nil && card != "" {
-				b.WriteString(card)
-			}
-			b.WriteString("转写全文：\n")
-			b.WriteString(truncate(text, 4000))
-			b.WriteString("\n")
+			var sb strings.Builder
+			fmt.Fprintf(&sb, "\n### 录音 %d\n\n", id)
+			sb.WriteString("转写全文：\n")
+			sb.WriteString(truncate(text, 4000))
+			sb.WriteString("\n")
+			sections[id] = sb.String()
+			b.WriteString(sb.String())
 		}
 		rows.Close()
 	}
-	return b.String(), nil
+	return b.String(), sections, nil
 }
 
 func (g *Generator) analysisCard(ctx context.Context, recordingID int64) (string, error) {
