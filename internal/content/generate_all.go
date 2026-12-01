@@ -25,33 +25,59 @@ type GenerateAllRequest struct {
 	QRURL          string `json:"qr_url,omitempty"`
 }
 
-// GenerateAll 一步完成：内容层 → 样式层 → 出图层（后台）。
-// 返回内容 id 与最终生效的样式组合。
-func (s *Service) GenerateAll(ctx context.Context, tenantID int64, req GenerateAllRequest) (int64, *StylePlan, error) {
+// GenerateAll 一步完成：内容层 → 样式层 → 出图层，全异步。
+// 立即返回内容 id；阶段写进 generation_status（writing → running → 空）。
+func (s *Service) GenerateAll(ctx context.Context, tenantID int64, req GenerateAllRequest) (int64, error) {
 	form := normalizeFormCode(req.Form)
 	if req.TopicID <= 0 {
-		return 0, nil, NewBizError("topic_id_required", "topic_id 必填")
+		return 0, NewBizError("topic_id_required", "topic_id 必填")
+	}
+	// 交付前预检：文稿 1 份 + N 张图，额度不足直接拒绝，不进后台。
+	if err := s.ensureContentQuota(ctx, tenantID, contentBillingUnitRecord, 1); err != nil {
+		return 0, err
+	}
+	imgCount := req.Count
+	if imgCount <= 0 {
+		imgCount = 4
+	}
+	if err := s.ensureAsyncImageQuota(ctx, tenantID, imgCount); err != nil {
+		return 0, err
+	}
+	// 先落内容行拿 id，前端从这一刻就能轮询状态。
+	contentID, _, err := s.store.getOrCreateContentItemByTopic(ctx, tenantID, req.TopicID, "", form)
+	if err != nil {
+		return 0, err
+	}
+	_ = s.store.setContentGenerationStatus(ctx, tenantID, contentID, "writing", -1)
+	go s.runGenerateAll(context.Background(), tenantID, contentID, req, form)
+	return contentID, nil
+}
+
+// runGenerateAll 后台执行：写文案 → 定样式 → 落库 → 出图。
+func (s *Service) runGenerateAll(ctx context.Context, tenantID, contentID int64, req GenerateAllRequest, form string) {
+	fail := func(stage string, err error) {
+		slog.Error("generate-all failed", "stage", stage, "error", err, "content_id", contentID)
+		_ = s.store.setContentGenerationStatus(ctx, tenantID, contentID, "", -1)
 	}
 
-	// 1) 内容层（内部已做 record 计费预检）
+	// 1) 内容层（record 计费已在入口预检；生成后按既有逻辑扣量）
 	draft, err := s.GenerateContentV2(ctx, tenantID, req.TopicID, form, req.Count, req.WhoPosts)
 	if err != nil {
-		return 0, nil, err
+		fail("content", err)
+		return
 	}
 	copyRaw, _ := json.Marshal(draft)
 
-	// 2) 样式层：指定直接用；否则自动推荐第 1 个。
-	//    未开放样式功能的机构走内容层原提示词兜底。
+	// 2) 样式层：指定直接用；否则自动推荐第一个
 	plan := StylePlan{StyleCode: strings.TrimSpace(req.StyleCode), ColorCode: strings.TrimSpace(req.ColorCode), LayoutCode: strings.TrimSpace(req.LayoutCode)}
 	var prompts []string
 	var size string
 	var refURL string
 	if s.styleFeatureEnabled(tenantID) && plan.StyleCode == "" {
-		rec, err := s.RecommendStyleCandidates(ctx, tenantID, StyleRecommendRequest{
-			Form: form, TopicID: req.TopicID, Copy: copyRaw, Count: 1,
-		})
+		rec, err := s.RecommendStyleCandidates(ctx, tenantID, StyleRecommendRequest{Form: form, TopicID: req.TopicID, Copy: copyRaw, Count: 1})
 		if err != nil {
-			return 0, nil, err
+			fail("recommend", err)
+			return
 		}
 		if len(rec.Candidates) > 0 {
 			plan = rec.Candidates[0]
@@ -64,7 +90,8 @@ func (s *Service) GenerateAll(ctx context.Context, tenantID int64, req GenerateA
 			Count: req.Count,
 		})
 		if err != nil {
-			return 0, nil, err
+			fail("prompts", err)
+			return
 		}
 		prompts = pr.Prompts
 		size = pr.ImageSize
@@ -72,43 +99,38 @@ func (s *Service) GenerateAll(ctx context.Context, tenantID int64, req GenerateA
 			refURL = pr.RefURL
 		}
 	} else {
-		// 样式层不可用：内容层 image_prompt 直接出图（旧行为）。
 		prompts = draftImagePrompts(draft)
 		size = styleImageSize(form)
 	}
 	if len(prompts) == 0 {
-		return 0, nil, NewBizError("prompts_empty", "未产出任何出图提示词")
+		fail("prompts", NewBizError("prompts_empty", "未产出任何出图提示词"))
+		return
 	}
 
-	// 3) 出图额度预检（只按非空提示词计数）
-	if err := s.ensureAsyncImageQuota(ctx, tenantID, asyncImagePromptCount(prompts)); err != nil {
-		return 0, nil, err
+	// 3) 落库（含 style_plan，前端据此显示"已生成 N 张卡 · 风格 · 主题色"）
+	if plan.StyleCode != "" {
+		draft["style_plan"] = map[string]any{
+			"style_code": plan.StyleCode, "style_name": plan.StyleName,
+			"color_code": plan.ColorCode, "color_name": plan.ColorName,
+			"layout_code": plan.LayoutCode, "layout_name": plan.LayoutName,
+		}
 	}
-
-	// 4) 落库：内容 + 草稿（body=整份 JSON）+ 发布包 + 空图位
+	copyRaw, _ = json.Marshal(draft)
 	title := draftTitle(draft)
-	contentID, _, err := s.store.getOrCreateContentItemByTopic(ctx, tenantID, req.TopicID, title, form)
-	if err != nil {
-		return 0, nil, err
-	}
 	pp, _ := json.Marshal(draft["publish_package"])
 	imgs := make([]string, len(prompts))
 	imgRaw, _ := json.Marshal(imgs)
 	if err := s.store.updateContentItemV2(ctx, tenantID, contentID, form, title, string(copyRaw), pp, imgRaw); err != nil {
-		return 0, nil, err
+		fail("persist", err)
+		return
 	}
 
-	// 5) 后台出图（串行、逐张写回、可被前端停止）
+	// 4) 出图（generateImagesAsync 内部把状态置 running，结束后清空）
 	if req.ReferenceImage != "" {
 		refURL = req.ReferenceImage
 	}
-	tenant := tenantID
-	content := contentID
-	go func() {
-		slog.Info("generate-all images started", "tenant_id", tenant, "content_id", content, "count", len(prompts), "style", plan.StyleCode, "layout", plan.LayoutCode, "color", plan.ColorCode)
-		s.generateImagesAsync(context.Background(), tenant, content, prompts, refURL, req.LogoURL, req.QRURL, size)
-	}()
-	return contentID, &plan, nil
+	slog.Info("generate-all images started", "tenant_id", tenantID, "content_id", contentID, "count", len(prompts), "style", plan.StyleCode)
+	s.generateImagesAsync(ctx, tenantID, contentID, prompts, refURL, req.LogoURL, req.QRURL, size)
 }
 
 func draftTitle(d map[string]any) string {
@@ -130,10 +152,10 @@ func (h *Handler) GenerateAllHandler(w http.ResponseWriter, r *http.Request) {
 		httputil.WriteBadRequest(w, "Invalid request body")
 		return
 	}
-	id, plan, err := h.service.GenerateAll(r.Context(), tenantID, req)
+	id, err := h.service.GenerateAll(r.Context(), tenantID, req)
 	if err != nil {
 		writeContentError(w, err)
 		return
 	}
-	httputil.WriteSuccess(w, map[string]any{"content_id": id, "started": true, "style_plan": plan})
+	httputil.WriteSuccess(w, map[string]any{"content_id": id, "started": true})
 }
