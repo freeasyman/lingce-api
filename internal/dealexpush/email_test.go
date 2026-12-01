@@ -234,22 +234,27 @@ func TestResolveEmailRecipientsManagerDefault(t *testing.T) {
 	store.event.RecipientRole = "manager"
 	store.event.RecipientEmployeeID = store.adminID // 事件收件人是 admin，但 owner 必须是咨询师
 	event, _ := store.LoadEmailEvent(context.Background(), 9)
+
+	// 新规则：负责人提醒不指定人就不发，不再默认发给直属主管/管理员。
 	recipients, err := service.resolveEmailRecipients(context.Background(), event)
 	if err != nil {
 		t.Fatalf("resolve: %v", err)
 	}
-	if len(recipients) != 1 || recipients[0].EmployeeID != 7 || recipients[0].Kind != "to" {
-		t.Fatalf("manager default recipients = %+v, want employee 7 to", recipients)
+	if len(recipients) != 0 {
+		t.Fatalf("manager default recipients = %+v, want none", recipients)
 	}
 
-	// 没有 manager_id 时回退租户管理员。
-	store.managerIDs = map[int64]int64{}
+	// 显式配置后才发送。
+	store.routes[routeKey(1, 42, "manager")] = &AlertRoute{
+		TenantID: 1, OwnerEmployeeID: 42, EventType: "manager",
+		ToEmployeeIDs: []int64{7}, CcEmployeeIDs: []int64{},
+	}
 	recipients, err = service.resolveEmailRecipients(context.Background(), event)
 	if err != nil {
-		t.Fatalf("resolve fallback: %v", err)
+		t.Fatalf("resolve configured: %v", err)
 	}
-	if len(recipients) != 1 || recipients[0].EmployeeID != 7 {
-		t.Fatalf("admin fallback recipients = %+v, want employee 7", recipients)
+	if len(recipients) != 1 || recipients[0].EmployeeID != 7 || recipients[0].Kind != "to" {
+		t.Fatalf("manager configured recipients = %+v, want employee 7 to", recipients)
 	}
 }
 
