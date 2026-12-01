@@ -534,8 +534,6 @@ func main() {
 	contentStore := content.NewStore(pool)
 	contentService := content.NewService(contentStore, llmClient, ossClient)
 	contentService.SetSearchAPIKey(cfg.External.DeepSeekSearchAPIKey)
-	// 出图样式功能开关：CONTENT_STYLE_ENABLED_TENANTS="4,5" 白名单；"*"/空=全开；"none"=全关。
-	contentService.SetStyleEnabledTenants(os.Getenv("CONTENT_STYLE_ENABLED_TENANTS"))
 	contentHandler := content.NewHandler(contentService)
 	contentHandler.RegisterRoutes(mux, cfg.JWT.Secret)
 
