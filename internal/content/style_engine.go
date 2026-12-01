@@ -809,7 +809,7 @@ func formUsesGraphicTextSuffix(form string) bool {
 }
 
 // graphicTextSuffix 与提示词模块里的固定后缀保持逐字一致。
-const graphicTextSuffix = "【如果主题直白包含画面元素那就按主题出图，文案由你来升华，但是不要直接描述画面。 如果主题比较概念化，那么文案和主题尽量保持一致，如果文案较长由你提炼，由你先设计画面隐喻（人类和非人类都行）再出图   。    文字参与构图，图文一体】"
+const graphicTextSuffix = "【如果主题直白包含画面元素那就按主题出图，文案由你来升华，但是不要直接描述画面。 如果主题比较概念化，那么文案和主题尽量保持一致，如果文案较长由你提炼，由你先设计画面隐喻（人类和非人类都行）再出图   。    文字参与构图，图文一体】\n【图上文字严格按上面「图上文字」给出的内容逐字绘制，不多写、不改编、不添加编号/水印/落款/额外说明文字】"
 
 func ensureGraphicTextSuffix(p string) string {
 	if strings.Contains(p, "文字参与构图，图文一体") {

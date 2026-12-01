@@ -137,7 +137,7 @@ func (s *Service) runGenerateAll(ctx context.Context, tenantID, contentID int64,
 		refURL = req.ReferenceImage
 	}
 	slog.Info("generate-all images started", "tenant_id", tenantID, "content_id", contentID, "count", len(prompts), "style", plan.StyleCode)
-	s.generateImagesAsync(ctx, tenantID, contentID, prompts, refURL, req.LogoURL, req.QRURL, size)
+	s.generateImagesAsync(ctx, tenantID, contentID, prompts, refURL, req.LogoURL, req.QRURL, size, "running")
 }
 
 func draftTitle(d map[string]any) string {

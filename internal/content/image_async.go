@@ -63,7 +63,7 @@ func (h *Handler) GenerateImageAsync(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// 同一内容同时只允许一个生成任务。
-	if ok, err := h.service.store.claimContentGeneration(r.Context(), tenantID, req.ContentID, "running"); err != nil || !ok {
+	if ok, err := h.service.store.claimContentGeneration(r.Context(), tenantID, req.ContentID, "redoing"); err != nil || !ok {
 		if err != nil {
 			writeContentError(w, err)
 		} else {
@@ -86,8 +86,11 @@ func (h *Handler) GenerateImageAsync(w http.ResponseWriter, r *http.Request) {
 
 // generateImagesAsync 后台按顺序生成多张图（朋友圈配图等），逐张写回 content.images。
 // 复用分镜异步的 generation_status 机制：浏览器退出不中断。
-func (s *Service) generateImagesAsync(ctx context.Context, tenantID, contentID int64, prompts []string, referenceImage, logoURL, qrURL, size string) {
-	_ = s.store.setContentGenerationStatus(ctx, tenantID, contentID, "running", -1)
+func (s *Service) generateImagesAsync(ctx context.Context, tenantID, contentID int64, prompts []string, referenceImage, logoURL, qrURL, size, stage string) {
+	if stage == "" {
+		stage = "running"
+	}
+	_ = s.store.setContentGenerationStatus(ctx, tenantID, contentID, stage, -1)
 	defer func() { _ = s.store.setContentGenerationStatus(ctx, tenantID, contentID, "", -1) }()
 
 	rec, err := s.store.getContentItemV2(ctx, tenantID, contentID)
@@ -174,7 +177,7 @@ func (h *Handler) GenerateImagesAsync(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// 同一内容同时只允许一个生成任务。
-	if ok, err := h.service.store.claimContentGeneration(r.Context(), tenantID, req.ContentID, "running"); err != nil || !ok {
+	if ok, err := h.service.store.claimContentGeneration(r.Context(), tenantID, req.ContentID, "redoing"); err != nil || !ok {
 		if err != nil {
 			writeContentError(w, err)
 		} else {
@@ -191,7 +194,7 @@ func (h *Handler) GenerateImagesAsync(w http.ResponseWriter, r *http.Request) {
 	}
 	go func() {
 		slog.Info("async images started", "tenant_id", tenantID, "content_id", req.ContentID, "count", imageCount)
-		h.service.generateImagesAsync(context.Background(), tenantID, req.ContentID, req.Prompts, req.ReferenceImage, req.LogoURL, req.QRURL, req.Size)
+		h.service.generateImagesAsync(context.Background(), tenantID, req.ContentID, req.Prompts, req.ReferenceImage, req.LogoURL, req.QRURL, req.Size, "redoing")
 	}()
 	httputil.WriteSuccess(w, map[string]any{"started": true, "images": imageCount})
 }
