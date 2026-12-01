@@ -86,10 +86,6 @@ func (h *ExternalHandler) receive(w http.ResponseWriter, r *http.Request) {
 		writeContentJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
 		return
 	}
-	if h.tenantID <= 0 {
-		writeContentJSON(w, http.StatusInternalServerError, map[string]string{"error": "content analysis tenant is not configured"})
-		return
-	}
 	if err := validateContentAnalysisEnvelope(env); err != nil {
 		writeContentJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
@@ -97,14 +93,30 @@ func (h *ExternalHandler) receive(w http.ResponseWriter, r *http.Request) {
 
 	// 租户归属优先级：信封自带的 tenant_id → 按 recording_id 反查录音 → 配置兜底。
 	// 这样跨租户录音不会被误判到配置租户下导致记录找不到。
-	tenantID := h.tenantID
-	if env.Data.TenantID > 0 {
-		tenantID = env.Data.TenantID
-	} else {
-		var recordingTenantID int64
-		if err := h.pool.QueryRow(r.Context(), `SELECT tenant_id FROM recordings WHERE id = $1`, env.Data.RecordingID).Scan(&recordingTenantID); err == nil && recordingTenantID > 0 {
-			tenantID = recordingTenantID
-		}
+	//
+	// 注意：这里必须放在「配置校验」之前。历史实现先判 h.tenantID<=0 直接 500，
+	// 导致生产环境漏配 content_analysis_tenant_id 时，连信号自带的 tenant_id 都
+	// 用不上，整条洞察链路静默断流 5 周（见 docs/reports/获客先锋-洞察链路故障复盘）。
+	tenantID, err := h.resolveTenantID(r.Context(), env)
+	if err != nil {
+		// 三种来源都拿不到租户，说明确实无法归属。这里必须显性失败并留下可检索的日志，
+		// 不能再静默或被误认为「没有新录音」。
+		slog.Error("content analysis signal rejected: tenant unresolvable",
+			"error", err,
+			"source_system", env.SourceSystem,
+			"source_record_id", env.SourceRecordID,
+			"recording_id", env.Data.RecordingID,
+			"signal_tenant_id", env.Data.TenantID,
+			"configured_tenant_id", h.tenantID)
+		writeContentJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	if env.Data.TenantID <= 0 && h.tenantID > 0 {
+		// 信号没带租户、配置兜底生效：生产上如果长期走这条分支，说明 Worker 版本
+		// 落后（不发送 tenant_id），值得排查。
+		slog.Warn("content analysis signal resolved by fallback tenant",
+			"tenant_id", tenantID, "recording_id", env.Data.RecordingID,
+			"configured_tenant_id", h.tenantID)
 	}
 
 	payload, _ := json.Marshal(env)
@@ -219,6 +231,40 @@ func (h *ExternalHandler) getDelivery(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeContentJSON(w, http.StatusOK, resp)
+}
+
+// resolveTenantID 决定一条内容分析信号的归属租户。
+//
+// 顺序：信号自带 tenant_id（Worker 已知录音真实租户）→ 按 recording_id 反查录音
+// → 配置兜底 content_analysis_tenant_id。全部拿不到才返回错误。
+//
+// 历史教训：旧实现把「配置必须 >0」当硬门槛，配置一漏，信号自带的租户也白带了，
+// 整条链路 500 且不留任何 delivery 记录，故障因此静默了 5 周。
+func (h *ExternalHandler) resolveTenantID(ctx context.Context, env ContentAnalysisEnvelope) (int64, error) {
+	lookup := func(recordingID int64) (int64, error) {
+		var tenantID int64
+		err := h.pool.QueryRow(ctx, `SELECT tenant_id FROM recordings WHERE id = $1`, recordingID).Scan(&tenantID)
+		return tenantID, err
+	}
+	return pickTenantID(h.tenantID, env.Data.TenantID, env.Data.RecordingID, lookup)
+}
+
+// pickTenantID 是 resolveTenantID 的纯逻辑部分，便于单测覆盖三分支。
+func pickTenantID(configured, signalTenant, recordingID int64, lookup func(int64) (int64, error)) (int64, error) {
+	if signalTenant > 0 {
+		return signalTenant, nil
+	}
+	if lookup != nil && recordingID > 0 {
+		if tenantID, err := lookup(recordingID); err == nil && tenantID > 0 {
+			return tenantID, nil
+		}
+	}
+	if configured > 0 {
+		return configured, nil
+	}
+	return 0, fmt.Errorf(
+		"content analysis tenant is not resolvable: signal carries no tenant_id, recording %d lookup failed, and content_analysis_tenant_id is not configured",
+		recordingID)
 }
 
 func validateContentAnalysisEnvelope(env ContentAnalysisEnvelope) error {

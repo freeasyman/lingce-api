@@ -34,13 +34,13 @@ import (
 	"github.com/freeasyman/lingce-api/internal/emrquality"
 	"github.com/freeasyman/lingce-api/internal/emrrealtime"
 	"github.com/freeasyman/lingce-api/internal/emrrecord"
-	"github.com/freeasyman/lingce-api/internal/institutionreport"
 	"github.com/freeasyman/lingce-api/internal/emrscore"
 	"github.com/freeasyman/lingce-api/internal/emrtemplate"
 	"github.com/freeasyman/lingce-api/internal/externaldata"
 	"github.com/freeasyman/lingce-api/internal/followup"
 	"github.com/freeasyman/lingce-api/internal/followuppermission"
 	"github.com/freeasyman/lingce-api/internal/his"
+	"github.com/freeasyman/lingce-api/internal/institutionreport"
 	"github.com/freeasyman/lingce-api/internal/knowledge"
 	"github.com/freeasyman/lingce-api/internal/middleware"
 	"github.com/freeasyman/lingce-api/internal/mobile"
@@ -534,12 +534,20 @@ func main() {
 	contentStore := content.NewStore(pool)
 	contentService := content.NewService(contentStore, llmClient, ossClient)
 	contentService.SetSearchAPIKey(cfg.External.DeepSeekSearchAPIKey)
+	// 出图样式功能开关：CONTENT_STYLE_ENABLED_TENANTS="4,5" 白名单；"*"/空=全开；"none"=全关。
+	contentService.SetStyleEnabledTenants(os.Getenv("CONTENT_STYLE_ENABLED_TENANTS"))
 	contentHandler := content.NewHandler(contentService)
 	contentHandler.RegisterRoutes(mux, cfg.JWT.Secret)
 
 	// Content-center external analysis contract. The Worker (or another
 	// external producer) pushes analysis here; this module never reads or
 	// mutates Worker, follow-up, EMR or deal-expert tables.
+	// 兜底租户缺失不再致命（信号自带 tenant_id 时链路仍可工作），但必须在启动日志里
+	// 显性暴露：生产曾因漏配该项导致洞察静默断流 5 周。
+	if cfg.External.ContentAnalysisTenantID <= 0 {
+		slog.Warn("content_analysis_tenant_id is not configured; content insight signals without tenant_id (or unknown recording) will be rejected",
+			"env", cfg.App.Env)
+	}
 	contentExternalHandler := content.NewExternalHandler(pool, cfg.External.ContentAnalysisTenantID, contentService)
 	contentExternalHandler.RegisterInternalRoutes(mux, cfg.External.InternalWorkerToken)
 
