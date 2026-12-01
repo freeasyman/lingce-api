@@ -15,6 +15,8 @@ var AllAbilities = []string{
 	"record.export",
 	"template.manage",
 	"quality.manage",
+	"consultation.start",
+	"consultation.read",
 }
 
 // DefaultAdminAssignment 返回机构管理员的生效权限视图。
@@ -36,7 +38,7 @@ func DefaultAdminAssignment(tenantID, employeeID int64) *Assignment {
 }
 
 type Access struct {
-	UserID       int64
+	UserID        int64
 	TenantID      int64
 	DepartmentIDs []int64
 	Scope         string
