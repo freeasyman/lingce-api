@@ -48,7 +48,14 @@ func (s *Service) GenerateAll(ctx context.Context, tenantID int64, req GenerateA
 	if err != nil {
 		return 0, err
 	}
-	_ = s.store.setContentGenerationStatus(ctx, tenantID, contentID, "writing", -1)
+	// 同一内容同时只允许一个生成任务。
+	ok, err := s.store.claimContentGeneration(ctx, tenantID, contentID, "writing")
+	if err != nil {
+		return 0, err
+	}
+	if !ok {
+		return 0, NewBizError("generation_in_progress", "该内容正在生成中，请稍后再试")
+	}
 	go s.runGenerateAll(context.Background(), tenantID, contentID, req, form)
 	return contentID, nil
 }

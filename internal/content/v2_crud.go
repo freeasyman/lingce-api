@@ -2,6 +2,7 @@ package content
 
 import (
 	"context"
+	"errors"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -907,7 +908,30 @@ func (s *Store) overwriteContentItemBody(ctx context.Context, tenantID, id int64
 }
 
 // setContentGenerationStatus 持久化生图状态（running / 空=完成）。
+// claimContentGeneration 原子抢占生成权：仅当当前状态为空时置为 stage 并返回 true。
+// 用于同一内容只允许一个生成任务（避免多个 goroutine 互相覆盖状态与图片）。
+func (s *Store) claimContentGeneration(ctx context.Context, tenantID, id int64, stage string) (bool, error) {
+	if s == nil || s.pool == nil {
+		return true, nil // 测试桩：无存储时视为抢占成功
+	}
+	var got int64
+	err := s.pool.QueryRow(ctx, `
+		UPDATE content_items SET generation_status = $3, generation_shot_index = -1, updated_at = now()
+		WHERE id = $1 AND tenant_id = $2 AND COALESCE(generation_status, '') = ''
+		RETURNING id`, id, tenantID, stage).Scan(&got)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, nil
+		}
+		return false, err
+	}
+	return got > 0, nil
+}
+
 func (s *Store) setContentGenerationStatus(ctx context.Context, tenantID, id int64, status string, shotIndex int) error {
+	if s == nil || s.pool == nil {
+		return nil
+	}
 	_, err := s.pool.Exec(ctx, `UPDATE content_items SET generation_status = $3, generation_shot_index = $4, updated_at = now() WHERE id = $1 AND tenant_id = $2`, id, tenantID, status, shotIndex)
 	return err
 }

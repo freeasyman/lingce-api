@@ -62,8 +62,18 @@ func (h *Handler) GenerateImageAsync(w http.ResponseWriter, r *http.Request) {
 		httputil.WriteBadRequest(w, "content_id and prompt are required")
 		return
 	}
+	// 同一内容同时只允许一个生成任务。
+	if ok, err := h.service.store.claimContentGeneration(r.Context(), tenantID, req.ContentID, "running"); err != nil || !ok {
+		if err != nil {
+			writeContentError(w, err)
+		} else {
+			httputil.WriteJSON(w, http.StatusConflict, map[string]any{"error": "该内容正在生成中，请稍后再试", "code": "generation_in_progress"})
+		}
+		return
+	}
 	// 图片生成入口的交付前预检：单图 shot 1 张。额度不足拒绝开始生成。
 	if err := h.service.ensureAsyncImageQuota(r.Context(), tenantID, 1); err != nil {
+		_ = h.service.store.setContentGenerationStatus(r.Context(), tenantID, req.ContentID, "", -1)
 		writeContentError(w, err)
 		return
 	}
@@ -85,13 +95,14 @@ func (s *Service) generateImagesAsync(ctx context.Context, tenantID, contentID i
 		slog.Error("async images: load content", "error", err, "content_id", contentID)
 		return
 	}
-	var imgs []string
-	if err := json.Unmarshal(rec.Images, &imgs); err != nil {
-		imgs = []string{}
+	// 出图前先把图位清成 N 个空位：进度从 0/N 开始，且不会残留上一轮的图。
+	imgs := make([]string, len(prompts))
+	if raw, _ := json.Marshal(imgs); len(raw) > 0 {
+		if err := s.store.updateContentItemV2(ctx, tenantID, contentID, "", rec.Title, rec.Body, rec.PublishPackage, raw); err != nil {
+			slog.Error("async images: reset slots", "error", err, "content_id", contentID)
+		}
 	}
-	for len(imgs) < len(prompts) {
-		imgs = append(imgs, "")
-	}
+	failed := 0
 	for i, prompt := range prompts {
 		// 注入锁死（服务端兜底）：提示词里的图上文字强制换成该卡当前字段值。
 		cardTitle, cardBody := draftCardFields(rec.Body, i)
@@ -100,9 +111,12 @@ func (s *Service) generateImagesAsync(ctx context.Context, tenantID, contentID i
 		if strings.TrimSpace(prompt) == "" {
 			continue
 		}
-		urls, err := s.GenerateCardImage(ctx, tenantID, prompt, referenceImage, logoURL, qrURL, 1, size)
+		imgCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
+		urls, err := s.GenerateCardImage(imgCtx, tenantID, prompt, referenceImage, logoURL, qrURL, 1, size)
+		cancel()
 		if err != nil {
-			slog.Error("async images: generate", "error", err, "index", i)
+			failed++
+			slog.Error("async images: generate", "error", err, "index", i, "content_id", contentID)
 			continue
 		}
 		if len(urls) > 0 {
@@ -116,6 +130,9 @@ func (s *Service) generateImagesAsync(ctx context.Context, tenantID, contentID i
 			s.chargeImageSlot(ctx, tenantID, contentID, i)
 		}
 		time.Sleep(3 * time.Second)
+	}
+	if failed > 0 {
+		slog.Warn("async images: finished with failures", "content_id", contentID, "failed", failed, "total", len(prompts))
 	}
 }
 
@@ -156,9 +173,19 @@ func (h *Handler) GenerateImagesAsync(w http.ResponseWriter, r *http.Request) {
 		httputil.WriteBadRequest(w, "content_id and prompts are required")
 		return
 	}
+	// 同一内容同时只允许一个生成任务。
+	if ok, err := h.service.store.claimContentGeneration(r.Context(), tenantID, req.ContentID, "running"); err != nil || !ok {
+		if err != nil {
+			writeContentError(w, err)
+		} else {
+			httputil.WriteJSON(w, http.StatusConflict, map[string]any{"error": "该内容正在生成中，请稍后再试", "code": "generation_in_progress"})
+		}
+		return
+	}
 	// 图片生成入口的交付前预检：按本次实际要生成的图位数（prompts 数量）检查 shot。
 	// 余额不足整单拒绝，避免只生成一部分图、留下半成品内容。
 	if err := h.service.ensureAsyncImageQuota(r.Context(), tenantID, imageCount); err != nil {
+		_ = h.service.store.setContentGenerationStatus(r.Context(), tenantID, req.ContentID, "", -1)
 		writeContentError(w, err)
 		return
 	}
