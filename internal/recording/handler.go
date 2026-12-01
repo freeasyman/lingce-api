@@ -382,6 +382,16 @@ func (h *Handler) ListRecordings(w http.ResponseWriter, r *http.Request) {
 		req.TenantIDs = scope.TenantIDs
 	}
 
+	// 接诊记录属于听写病历的可见数据：需要 emr 的 consultation.read，
+	// 或赢客专家等价的 deal.consultation.read；管理员/机构管理员放行。
+	if allowed, err := h.canListRecordings(r.Context(), claims, req.TenantID, req.TenantIDs); err != nil {
+		httputil.WriteInternalError(w, err.Error())
+		return
+	} else if !allowed {
+		httputil.WriteForbidden(w, "查看接诊记录需要「查看接诊记录」权限")
+		return
+	}
+
 	// Parse optional filters
 	defaultIncludeShort := false
 	req.IncludeShort = &defaultIncludeShort
