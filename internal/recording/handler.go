@@ -619,6 +619,13 @@ func (h *Handler) GetRecording(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if allowed, err := h.canAccessRecordingDetail(r.Context(), claims, recording); err != nil {
+		httputil.WriteInternalError(w, err.Error())
+		return
+	} else if !allowed {
+		httputil.WriteForbidden(w, "无权查看该接诊记录")
+		return
+	}
 
 	httputil.WriteSuccess(w, recording)
 }
@@ -657,6 +664,13 @@ func (h *Handler) GetRecordingEMR(w http.ResponseWriter, r *http.Request) {
 			httputil.WriteForbidden(w, err.Error())
 			return
 		}
+	}
+	if allowed, err := h.canAccessRecordingDetail(r.Context(), claims, recording); err != nil {
+		httputil.WriteInternalError(w, err.Error())
+		return
+	} else if !allowed {
+		httputil.WriteForbidden(w, "无权查看该接诊记录")
+		return
 	}
 
 	draft := recording.EMRDraft

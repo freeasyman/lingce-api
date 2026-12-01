@@ -47,6 +47,51 @@ func (h *Handler) resolveConsultationListScope(ctx context.Context, claims *auth
 	return consultationListScope{}, nil
 }
 
+// canAccessRecordingDetail 判断能否按 id 访问单条接诊记录（详情/回看/关联病历）。
+// 只收紧“纯 EMR 用户”：有 consultation.read、且没有 deal/合规能力的调用方，按 EMR 数据范围校验；
+// 其他调用方（合规、赢客专家、机构端等）维持原有校验，避免误伤。
+func (h *Handler) canAccessRecordingDetail(ctx context.Context, claims *auth.Claims, recording *RecordingResponse) (bool, error) {
+	if claims == nil || recording == nil {
+		return false, nil
+	}
+	if claims.UserType == auth.UserTypeAdmin {
+		return true, nil
+	}
+	tenantID := recording.TenantID
+	if h.isTenantRecordingAdmin(ctx, tenantID, claims.UserID) {
+		return true, nil
+	}
+	hasEmr, err := h.service.store.EmployeeHasEmrAbility(ctx, tenantID, claims.UserID, "consultation.read")
+	if err != nil || !hasEmr {
+		// 没有 EMR 查看能力：不是本次收紧的对象，维持现状。
+		return true, err
+	}
+	dealOK, err := h.service.store.EmployeeHasDealAbility(ctx, tenantID, claims.UserID, "deal.consultation.read")
+	if err != nil || dealOK {
+		return true, err
+	}
+	complianceOK, err := h.service.store.EmployeeHasComplianceAssignment(ctx, tenantID, claims.UserID)
+	if err != nil || complianceOK {
+		return true, err
+	}
+	scope, err := h.service.store.EmployeeConsultationScope(ctx, tenantID, claims.UserID)
+	if err != nil || !scope.OK {
+		return true, err
+	}
+	switch scope.Scope {
+	case "self":
+		return recording.EmployeeID == claims.UserID, nil
+	case "department":
+		if len(scope.DepartmentIDs) == 0 {
+			return false, nil
+		}
+		return h.service.store.EmployeeInDepartments(ctx, tenantID, recording.EmployeeID, scope.DepartmentIDs)
+	case "tenant":
+		return true, nil
+	}
+	return false, nil
+}
+
 // applyConsultationListScope 把听写病历的数据范围套到录音列表过滤条件上。
 func applyConsultationListScope(req *RecordingListRequest, claims *auth.Claims, scope consultationListScope) {
 	if claims == nil {

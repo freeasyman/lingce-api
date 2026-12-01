@@ -40,3 +40,40 @@ func (s *Store) EmployeeConsultationScope(ctx context.Context, tenantID, employe
 	}
 	return EmployeeConsultationScope{OK: enabled, Scope: scope, DepartmentIDs: departmentIDs}, nil
 }
+
+// EmployeeInDepartments 判断员工是否属于给定科室之一。
+func (s *Store) EmployeeInDepartments(ctx context.Context, tenantID, employeeID int64, departmentIDs []int64) (bool, error) {
+	if len(departmentIDs) == 0 {
+		return false, nil
+	}
+	var found int
+	err := s.pool.QueryRow(ctx, `
+		SELECT 1 FROM employee_departments
+		WHERE tenant_id = $1 AND employee_id = $2 AND department_id = ANY($3)
+		LIMIT 1
+	`, tenantID, employeeID, departmentIDs).Scan(&found)
+	if err == pgx.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return found == 1, nil
+}
+
+// EmployeeHasComplianceAssignment 判断员工是否启用了质检合规权限（合规端有自己的数据范围模型）。
+func (s *Store) EmployeeHasComplianceAssignment(ctx context.Context, tenantID, employeeID int64) (bool, error) {
+	var found int
+	err := s.pool.QueryRow(ctx, `
+		SELECT 1 FROM compliance_permission_assignments
+		WHERE tenant_id = $1 AND employee_id = $2 AND enabled = TRUE
+		LIMIT 1
+	`, tenantID, employeeID).Scan(&found)
+	if err == pgx.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return found == 1, nil
+}

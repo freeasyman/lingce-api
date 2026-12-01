@@ -1360,6 +1360,11 @@ func (h *Handler) assertRecordingAccess(r *http.Request, recordingID int64) (*Re
 			return nil, fmt.Errorf("access denied")
 		}
 	}
+	if allowed, err := h.canAccessRecordingDetail(r.Context(), claims, recording); err != nil {
+		return nil, err
+	} else if !allowed {
+		return nil, fmt.Errorf("access denied")
+	}
 	return recording, nil
 }
 
