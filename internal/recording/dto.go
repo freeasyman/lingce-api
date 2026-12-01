@@ -260,12 +260,14 @@ type ResetCodeDictionaryResponse struct {
 
 // RecordingListRequest represents a request to list medical recordings
 type RecordingListRequest struct {
-	TenantID            int64            `json:"tenant_id"`
-	TenantIDs           []int64          `json:"tenant_ids,omitempty"`
-	RecordingID         *int64           `json:"recording_id,omitempty"`
-	CustomerID          *int64           `json:"customer_id,omitempty"`
-	Scope               *RecordingScope  `json:"recording_scope,omitempty"`
-	EmployeeID          *int64           `json:"employee_id,omitempty"`
+	TenantID    int64           `json:"tenant_id"`
+	TenantIDs   []int64         `json:"tenant_ids,omitempty"`
+	RecordingID *int64          `json:"recording_id,omitempty"`
+	CustomerID  *int64          `json:"customer_id,omitempty"`
+	Scope       *RecordingScope `json:"recording_scope,omitempty"`
+	EmployeeID  *int64          `json:"employee_id,omitempty"`
+	// DepartmentIDs 用于听写病历「本科室」数据范围：只返回这些科室成员的录音。
+	DepartmentIDs       []int64          `json:"department_ids,omitempty"`
 	BusinessScope       *string          `json:"business_scope,omitempty"`
 	PatientName         *string          `json:"patient_name,omitempty"`
 	Status              *RecordingStatus `json:"status,omitempty"`

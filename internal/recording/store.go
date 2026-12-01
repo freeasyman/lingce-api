@@ -515,6 +515,17 @@ func (s *Store) ListRecordings(ctx context.Context, req RecordingListRequest) ([
 		argIndex++
 	}
 
+	if len(req.DepartmentIDs) > 0 {
+		conditions = append(conditions, fmt.Sprintf(`EXISTS (
+			SELECT 1 FROM employee_departments ed
+			WHERE ed.tenant_id = r.tenant_id
+			  AND ed.employee_id = r.employee_id
+			  AND ed.department_id = ANY($%d)
+		)`, argIndex))
+		args = append(args, req.DepartmentIDs)
+		argIndex++
+	}
+
 	if req.BusinessScope != nil && strings.TrimSpace(*req.BusinessScope) != "" {
 		conditions = append(conditions, fmt.Sprintf("lower(coalesce(r.business_scope, '')) = lower($%d)", argIndex))
 		args = append(args, strings.TrimSpace(*req.BusinessScope))
