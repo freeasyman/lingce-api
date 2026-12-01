@@ -222,3 +222,20 @@ func toInt(value interface{}) (int, bool) {
 		return 0, false
 	}
 }
+
+// RecoverStaleGeneration 进程启动时清理残留的生成状态（进程被杀导致 goroutine 中断、
+// defer 没跑到时，状态会永远停在 writing/running/redoing）。
+// 单实例部署下安全；多实例部署需改成按 owner/心跳判定。
+func (s *Service) RecoverStaleGeneration(ctx context.Context) (int64, error) {
+	if s.store == nil || s.store.pool == nil {
+		return 0, nil
+	}
+	tag, err := s.store.pool.Exec(ctx, `
+		UPDATE content_items
+		SET generation_status = '', generation_shot_index = -1, updated_at = now()
+		WHERE COALESCE(generation_status, '') <> ''`)
+	if err != nil {
+		return 0, err
+	}
+	return tag.RowsAffected(), nil
+}

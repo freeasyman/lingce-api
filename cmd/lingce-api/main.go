@@ -540,6 +540,15 @@ func main() {
 	contentService.SetStyleDisabledTenants(os.Getenv("CONTENT_STYLE_DISABLED_TENANTS"))
 	contentHandler := content.NewHandler(contentService)
 	contentHandler.RegisterRoutes(mux, cfg.JWT.Secret)
+	// 启动自愈：进程被杀会让后台出图任务中断，残留 writing/running/redoing 状态，
+	// 导致前端一直显示"生成中"。启动时统一清掉。
+	go func() {
+		if n, err := contentService.RecoverStaleGeneration(context.Background()); err != nil {
+			slog.Warn("recover stale generation failed", "error", err)
+		} else if n > 0 {
+			slog.Info("recovered stale generation status", "rows", n)
+		}
+	}()
 
 	// Content-center external analysis contract. The Worker (or another
 	// external producer) pushes analysis here; this module never reads or
