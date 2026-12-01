@@ -228,14 +228,9 @@ func (s *Service) defaultRecipientIDs(ctx context.Context, event *EmailEvent, ev
 	if eventType != "manager" {
 		return []int64{ownerID}, nil
 	}
-	managerID, err := s.emailStore.DefaultManager(ctx, event.TenantID, ownerID)
-	if err != nil {
-		return nil, err
-	}
-	if managerID <= 0 {
-		return nil, nil
-	}
-	return []int64{managerID}, nil
+	// 负责人提醒默认不发：必须由管理员按员工显式指定收件人。
+	// 不指定人就不发，不再自动兜底给直属主管/机构管理员。
+	return nil, nil
 }
 
 // buildRecipients 读取员工邮箱并按白名单过滤；被过滤的收件人保留原因用于记录 skipped。
