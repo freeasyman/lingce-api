@@ -401,8 +401,8 @@ func (s *Store) DueTrials(ctx context.Context, start, end time.Time) ([]DueTrial
 func (s *Store) RecordingCount(ctx context.Context, tenantID int64, from, to time.Time) (int, error) {
 	var n int
 	err := s.pool.QueryRow(ctx, `SELECT count(*) FROM recordings WHERE tenant_id=$1 AND deleted_at IS NULL
-		AND recorded_at >= $2 AND recorded_at < $3
-		AND COALESCE(file_name,'') NOT LIKE '示范录音%' AND COALESCE(source,'') <> 'demo'`, tenantID, from, to).Scan(&n)
+		AND COALESCE(recorded_at, created_at) >= $2 AND COALESCE(recorded_at, created_at) < $3
+		AND COALESCE(is_demo,false) = false`, tenantID, from, to).Scan(&n)
 	return n, err
 }
 

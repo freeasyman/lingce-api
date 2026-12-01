@@ -33,29 +33,30 @@ func (g *Generator) DataPackSections(ctx context.Context, tenantID int64, from, 
 	var n, dur, tasks, insights, questions, risks, customers, followups int
 	// 示范录音（file_name 以「示范录音」开头 / source=demo）是提供给机构的演示素材，不算患者数据
 	_ = g.pool.QueryRow(ctx, `SELECT count(*), COALESCE(sum(duration),0) FROM recordings
-		WHERE tenant_id=$1 AND deleted_at IS NULL AND recorded_at >= $2 AND recorded_at < $3
-		  AND COALESCE(file_name,'') NOT LIKE '示范录音%' AND COALESCE(source,'') <> 'demo'`,
+		WHERE tenant_id=$1 AND deleted_at IS NULL
+		  AND COALESCE(recorded_at, created_at) >= $2 AND COALESCE(recorded_at, created_at) < $3
+		  AND COALESCE(is_demo,false) = false`,
 		tenantID, from, to).Scan(&n, &dur)
 	_ = g.pool.QueryRow(ctx, `SELECT count(*) FROM recording_tasks t
 		JOIN recordings r ON r.id = t.recording_id
 		WHERE t.tenant_id=$1 AND r.deleted_at IS NULL
-		  AND r.recorded_at >= $2 AND r.recorded_at < $3
-		  AND COALESCE(r.file_name,'') NOT LIKE '示范录音%' AND COALESCE(r.source,'') <> 'demo'`,
+		  AND COALESCE(r.recorded_at, r.created_at) >= $2 AND COALESCE(r.recorded_at, r.created_at) < $3
+		  AND COALESCE(r.is_demo,false) = false`,
 		tenantID, from, to).Scan(&tasks)
 	_ = g.pool.QueryRow(ctx, `SELECT count(*) FROM content_insights i
 		JOIN recordings r ON r.id = i.recording_id
 		WHERE i.tenant_id=$1 AND r.deleted_at IS NULL
-		  AND r.recorded_at >= $2 AND r.recorded_at < $3
-		  AND COALESCE(r.file_name,'') NOT LIKE '示范录音%' AND COALESCE(r.source,'') <> 'demo'`,
+		  AND COALESCE(r.recorded_at, r.created_at) >= $2 AND COALESCE(r.recorded_at, r.created_at) < $3
+		  AND COALESCE(r.is_demo,false) = false`,
 		tenantID, from, to).Scan(&insights)
 	_ = g.pool.QueryRow(ctx, `SELECT count(*) FROM content_frequent_questions WHERE tenant_id=$1`, tenantID).Scan(&questions)
 	_ = g.pool.QueryRow(ctx, `SELECT count(*) FROM compliance_findings f
 		WHERE f.tenant_id=$1
 		  AND NOT EXISTS (SELECT 1 FROM recordings r WHERE r.id::text=f.source_id
-			AND (COALESCE(r.file_name,'') LIKE '示范录音%' OR COALESCE(r.source,'')='demo'))
+			AND COALESCE(r.is_demo,false) = true)
 		  AND (
 			EXISTS (SELECT 1 FROM recordings r2 WHERE r2.id::text=f.source_id
-				AND r2.recorded_at >= $2 AND r2.recorded_at < $3)
+				AND COALESCE(r2.recorded_at, r2.created_at) >= $2 AND COALESCE(r2.recorded_at, r2.created_at) < $3)
 			OR (NOT EXISTS (SELECT 1 FROM recordings r3 WHERE r3.id::text=f.source_id)
 				AND f.created_at >= $2 AND f.created_at < $3)
 		  )`,
@@ -66,13 +67,15 @@ func (g *Generator) DataPackSections(ctx context.Context, tenantID int64, from, 
 	// 数据完备性：本期录音里有多少条真正可分析（有转写 / 已完成分析）
 	var transcribed, analyzed int
 	_ = g.pool.QueryRow(ctx, `SELECT count(*) FROM recordings
-		WHERE tenant_id=$1 AND deleted_at IS NULL AND recorded_at >= $2 AND recorded_at < $3
-		  AND COALESCE(file_name,'') NOT LIKE '示范录音%' AND COALESCE(source,'') <> 'demo'
+		WHERE tenant_id=$1 AND deleted_at IS NULL
+		  AND COALESCE(recorded_at, created_at) >= $2 AND COALESCE(recorded_at, created_at) < $3
+		  AND COALESCE(is_demo,false) = false
 		  AND LENGTH(COALESCE(transcription_text,'')) > 50`,
 		tenantID, from, to).Scan(&transcribed)
 	_ = g.pool.QueryRow(ctx, `SELECT count(*) FROM recordings
-		WHERE tenant_id=$1 AND deleted_at IS NULL AND recorded_at >= $2 AND recorded_at < $3
-		  AND COALESCE(file_name,'') NOT LIKE '示范录音%' AND COALESCE(source,'') <> 'demo'
+		WHERE tenant_id=$1 AND deleted_at IS NULL
+		  AND COALESCE(recorded_at, created_at) >= $2 AND COALESCE(recorded_at, created_at) < $3
+		  AND COALESCE(is_demo,false) = false
 		  AND analysis_status = 'completed' AND LENGTH(COALESCE(transcription_text,'')) > 50`,
 		tenantID, from, to).Scan(&analyzed)
 
@@ -87,7 +90,7 @@ func (g *Generator) DataPackSections(ctx context.Context, tenantID int64, from, 
 	rows, err := g.pool.Query(ctx, `SELECT rule_code, evidence::text FROM compliance_findings f
 		WHERE f.tenant_id=$1
 		  AND EXISTS (SELECT 1 FROM recordings r2 WHERE r2.id::text=f.source_id
-			AND r2.recorded_at >= $2 AND r2.recorded_at < $3)
+			AND COALESCE(r2.recorded_at, r2.created_at) >= $2 AND COALESCE(r2.recorded_at, r2.created_at) < $3)
 		ORDER BY f.created_at DESC LIMIT 10`, tenantID, from, to)
 	if err == nil {
 		idx := 0
@@ -105,7 +108,7 @@ func (g *Generator) DataPackSections(ctx context.Context, tenantID int64, from, 
 	b.WriteString("## 随访任务\n\n")
 	rows, err = g.pool.Query(ctx, `SELECT t.id, t.title, t.status, COALESCE(NULLIF(t.script,''), t.phone_script, ''), COALESCE(t.next_contact_at::text,'')
 		FROM recording_tasks t JOIN recordings r ON r.id = t.recording_id
-		WHERE t.tenant_id=$1 AND r.recorded_at >= $2 AND r.recorded_at < $3
+		WHERE t.tenant_id=$1 AND COALESCE(r.recorded_at, r.created_at) >= $2 AND COALESCE(r.recorded_at, r.created_at) < $3
 		ORDER BY t.id LIMIT 25`, tenantID, from, to)
 	if err == nil {
 		for rows.Next() {
@@ -122,7 +125,7 @@ func (g *Generator) DataPackSections(ctx context.Context, tenantID int64, from, 
 	b.WriteString("## 灵感清单\n\n")
 	rows, err = g.pool.Query(ctx, `SELECT i.type, i.topic FROM content_insights i
 		JOIN recordings r ON r.id = i.recording_id
-		WHERE i.tenant_id=$1 AND r.recorded_at >= $2 AND r.recorded_at < $3
+		WHERE i.tenant_id=$1 AND COALESCE(r.recorded_at, r.created_at) >= $2 AND COALESCE(r.recorded_at, r.created_at) < $3
 		ORDER BY i.id LIMIT 40`, tenantID, from, to)
 	if err == nil {
 		for rows.Next() {
@@ -137,9 +140,10 @@ func (g *Generator) DataPackSections(ctx context.Context, tenantID int64, from, 
 
 	sections := map[int64]string{}
 	rows, err = g.pool.Query(ctx, `SELECT r.id, COALESCE(r.transcription_text,'')
-		FROM recordings r WHERE r.tenant_id=$1 AND r.deleted_at IS NULL AND r.recorded_at >= $2 AND r.recorded_at < $3
-		  AND COALESCE(r.file_name,'') NOT LIKE '示范录音%' AND COALESCE(r.source,'') <> 'demo'
-		ORDER BY r.recorded_at DESC, r.id DESC LIMIT 12`, tenantID, from, to)
+		FROM recordings r WHERE r.tenant_id=$1 AND r.deleted_at IS NULL
+		  AND COALESCE(r.recorded_at, r.created_at) >= $2 AND COALESCE(r.recorded_at, r.created_at) < $3
+		  AND COALESCE(r.is_demo,false) = false
+		ORDER BY COALESCE(r.recorded_at, r.created_at) DESC, r.id DESC LIMIT 12`, tenantID, from, to)
 	if err == nil {
 		for rows.Next() {
 			var id int64
