@@ -663,19 +663,26 @@ func (s *Service) BuildStylePrompts(ctx context.Context, tenantID int64, req Sty
 		return nil, err
 	}
 	styles, layouts, colors := splitCandidates(all)
+	if strings.TrimSpace(req.StyleCode) == "" {
+		return nil, NewBizError("style_required", "请先选择一款画风")
+	}
 	style := resolveStyleCandidate(styles, req.StyleCode, "")
 	if style == nil {
-		return nil, NewBizError("style_not_found", "画风不在候选集内")
+		return nil, NewBizError("style_not_found", "所选画风已经不可用，请重新选一款")
 	}
-	color := resolveColorCandidate(colors, req.ColorCode, "")
-	if color == nil {
-		return nil, NewBizError("color_not_found", "配色不在候选集内")
+	// 主题色 / 排版留空表示"自动，不指定"，不是错误。
+	var color *StyleCandidate
+	if strings.TrimSpace(req.ColorCode) != "" {
+		color = resolveColorCandidate(colors, req.ColorCode, "")
+		if color == nil {
+			return nil, NewBizError("color_not_found", "所选主题色已经不可用，请重新选一个")
+		}
 	}
 	var layout *StyleCandidate
-	if formUsesLayout(form) {
+	if formUsesLayout(form) && strings.TrimSpace(req.LayoutCode) != "" {
 		layout = resolveLayoutCandidate(layouts, req.LayoutCode, "")
 		if layout == nil {
-			return nil, NewBizError("layout_not_found", "版式不在候选集内")
+			return nil, NewBizError("layout_not_found", "所选排版已经不可用，请重新选一个")
 		}
 	}
 	copyBlock, err := s.styleCopyBlock(ctx, tenantID, req.TopicID, req.Copy)
@@ -700,7 +707,7 @@ func (s *Service) BuildStylePrompts(ctx context.Context, tenantID int64, req Sty
 		"form":       form,
 		"count":      strconv.Itoa(count),
 		"style":      fmt.Sprintf("%s（%s）｜特征：%s｜垫图：%s", style.Code, style.Name, style.Traits, boolLabel(style.NeedRef, "必须", "不需要")),
-		"color":      fmt.Sprintf("%s（%s）｜%s", color.Code, color.Name, color.Motto),
+		"color":      colorLabel(color),
 		"layout":     layoutLabel,
 		"copy_block": copyBlock,
 		// 与文稿生成同源：机构知识库 / 品牌素材 / 合规硬规则
@@ -736,8 +743,11 @@ func (s *Service) BuildStylePrompts(ctx context.Context, tenantID int64, req Sty
 	}
 	plan := StylePlan{
 		StyleCode: style.Code, StyleName: style.Name,
-		ColorCode: color.Code, ColorName: color.Name,
+		ColorCode: "", ColorName: "自动配色",
 		LayoutCode: layoutCode, LayoutName: layoutName,
+	}
+	if color != nil {
+		plan.ColorCode, plan.ColorName = color.Code, color.Name
 	}
 	return &StylePromptsResult{
 		Prompts:   prompts,
@@ -746,6 +756,14 @@ func (s *Service) BuildStylePrompts(ctx context.Context, tenantID int64, req Sty
 		RefURL:    refURL,
 		Plan:      plan,
 	}, nil
+}
+
+// colorLabel 主题色描述；为空表示"自动"，交给模型按画风自选。
+func colorLabel(color *StyleCandidate) string {
+	if color == nil {
+		return "自动（按画风与内容自选主色，不加指定主题色）"
+	}
+	return fmt.Sprintf("%s（%s）｜%s", color.Code, color.Name, color.Motto)
 }
 
 func boolLabel(v bool, yes, no string) string {
