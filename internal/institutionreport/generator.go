@@ -37,31 +37,58 @@ func (g *Generator) DataPackSections(ctx context.Context, tenantID int64, from, 
 		  AND COALESCE(file_name,'') NOT LIKE '示范录音%' AND COALESCE(source,'') <> 'demo'`,
 		tenantID, from, to).Scan(&n, &dur)
 	_ = g.pool.QueryRow(ctx, `SELECT count(*) FROM recording_tasks t
-		LEFT JOIN recordings r ON r.id = t.recording_id
-		WHERE t.tenant_id=$1 AND COALESCE(r.file_name,'') NOT LIKE '示范录音%' AND COALESCE(r.source,'') <> 'demo'`,
-		tenantID).Scan(&tasks)
+		JOIN recordings r ON r.id = t.recording_id
+		WHERE t.tenant_id=$1 AND r.deleted_at IS NULL
+		  AND r.recorded_at >= $2 AND r.recorded_at < $3
+		  AND COALESCE(r.file_name,'') NOT LIKE '示范录音%' AND COALESCE(r.source,'') <> 'demo'`,
+		tenantID, from, to).Scan(&tasks)
 	_ = g.pool.QueryRow(ctx, `SELECT count(*) FROM content_insights i
-		LEFT JOIN recordings r ON r.id = i.recording_id
-		WHERE i.tenant_id=$1 AND COALESCE(r.file_name,'') NOT LIKE '示范录音%' AND COALESCE(r.source,'') <> 'demo'`,
-		tenantID).Scan(&insights)
+		JOIN recordings r ON r.id = i.recording_id
+		WHERE i.tenant_id=$1 AND r.deleted_at IS NULL
+		  AND r.recorded_at >= $2 AND r.recorded_at < $3
+		  AND COALESCE(r.file_name,'') NOT LIKE '示范录音%' AND COALESCE(r.source,'') <> 'demo'`,
+		tenantID, from, to).Scan(&insights)
 	_ = g.pool.QueryRow(ctx, `SELECT count(*) FROM content_frequent_questions WHERE tenant_id=$1`, tenantID).Scan(&questions)
 	_ = g.pool.QueryRow(ctx, `SELECT count(*) FROM compliance_findings f
-		WHERE f.tenant_id=$1 AND NOT EXISTS (
-			SELECT 1 FROM recordings r WHERE r.id::text=f.source_id
-			  AND (COALESCE(r.file_name,'') LIKE '示范录音%' OR COALESCE(r.source,'')='demo'))`,
-		tenantID).Scan(&risks)
+		WHERE f.tenant_id=$1
+		  AND NOT EXISTS (SELECT 1 FROM recordings r WHERE r.id::text=f.source_id
+			AND (COALESCE(r.file_name,'') LIKE '示范录音%' OR COALESCE(r.source,'')='demo'))
+		  AND (
+			EXISTS (SELECT 1 FROM recordings r2 WHERE r2.id::text=f.source_id
+				AND r2.recorded_at >= $2 AND r2.recorded_at < $3)
+			OR (NOT EXISTS (SELECT 1 FROM recordings r3 WHERE r3.id::text=f.source_id)
+				AND f.created_at >= $2 AND f.created_at < $3)
+		  )`,
+		tenantID, from, to).Scan(&risks)
 	_ = g.pool.QueryRow(ctx, `SELECT count(*) FROM customers WHERE tenant_id=$1`, tenantID).Scan(&customers)
 	_ = g.pool.QueryRow(ctx, `SELECT count(*) FROM customer_follow_ups WHERE tenant_id=$1`, tenantID).Scan(&followups)
 
-	fmt.Fprintf(&b, "## 基础指标\n\n- 接诊录音：%d 通，总时长 %d 分钟\n- 随访任务：%d 条\n- 灵感：%d 条\n- 候选问题：%d 条\n- 合规预警：%d 次（AI 识别、待人工核实）\n- 客户：%d 名；随访记录：%d 次\n\n",
-		n, dur/60, tasks, insights, questions, risks, customers, followups)
+	// 数据完备性：本期录音里有多少条真正可分析（有转写 / 已完成分析）
+	var transcribed, analyzed int
+	_ = g.pool.QueryRow(ctx, `SELECT count(*) FROM recordings
+		WHERE tenant_id=$1 AND deleted_at IS NULL AND recorded_at >= $2 AND recorded_at < $3
+		  AND COALESCE(file_name,'') NOT LIKE '示范录音%' AND COALESCE(source,'') <> 'demo'
+		  AND LENGTH(COALESCE(transcription_text,'')) > 50`,
+		tenantID, from, to).Scan(&transcribed)
+	_ = g.pool.QueryRow(ctx, `SELECT count(*) FROM recordings
+		WHERE tenant_id=$1 AND deleted_at IS NULL AND recorded_at >= $2 AND recorded_at < $3
+		  AND COALESCE(file_name,'') NOT LIKE '示范录音%' AND COALESCE(source,'') <> 'demo'
+		  AND analysis_status = 'completed' AND LENGTH(COALESCE(transcription_text,'')) > 50`,
+		tenantID, from, to).Scan(&analyzed)
+
+	fmt.Fprintf(&b, "## 基础指标（仅统计观察期内）\n\n- 接诊录音：%d 通，总时长 %d 分钟\n- 其中已完成转写：%d 通；已完成分析：%d 通\n- 本期回访任务：%d 条\n- 本期灵感：%d 条\n- 候选问题：%d 条\n- 本期合规预警：%d 次（AI 识别、待人工核实）\n- 客户总数：%d 名；随访记录：%d 次\n\n",
+		n, dur/60, transcribed, analyzed, tasks, insights, questions, risks, customers, followups)
+	if transcribed < n {
+		fmt.Fprintf(&b, "> 数据完备性提示：本期 %d 通录音中，%d 通无有效转写，%d 通未完成分析。报告中涉及这些录音的判断只能基于已有转写，缺失部分不要臆测。\n\n",
+			n, n-transcribed, n-analyzed)
+	}
 
 	b.WriteString("## 合规预警\n\n")
 	rows, err := g.pool.Query(ctx, `SELECT rule_code, evidence::text FROM compliance_findings f
-		WHERE f.tenant_id=$1 AND NOT EXISTS (
-			SELECT 1 FROM recordings r WHERE r.id::text=f.source_id
-			  AND (COALESCE(r.file_name,'') LIKE '示范录音%' OR COALESCE(r.source,'')='demo'))
-		ORDER BY f.created_at DESC LIMIT 10`, tenantID)
+		WHERE f.tenant_id=$1
+		  AND EXISTS (SELECT 1 FROM recordings r2 WHERE r2.id::text=f.source_id
+			AND r2.recorded_at >= $2 AND r2.recorded_at < $3)
+		ORDER BY f.created_at DESC LIMIT 10`, tenantID, from, to)
 	if err == nil {
 		idx := 0
 		for rows.Next() {
@@ -76,8 +103,10 @@ func (g *Generator) DataPackSections(ctx context.Context, tenantID int64, from, 
 	b.WriteString("\n")
 
 	b.WriteString("## 随访任务\n\n")
-	rows, err = g.pool.Query(ctx, `SELECT id, title, status, COALESCE(NULLIF(script,''), phone_script, ''), COALESCE(next_contact_at::text,'')
-		FROM recording_tasks WHERE tenant_id=$1 ORDER BY id LIMIT 25`, tenantID)
+	rows, err = g.pool.Query(ctx, `SELECT t.id, t.title, t.status, COALESCE(NULLIF(t.script,''), t.phone_script, ''), COALESCE(t.next_contact_at::text,'')
+		FROM recording_tasks t JOIN recordings r ON r.id = t.recording_id
+		WHERE t.tenant_id=$1 AND r.recorded_at >= $2 AND r.recorded_at < $3
+		ORDER BY t.id LIMIT 25`, tenantID, from, to)
 	if err == nil {
 		for rows.Next() {
 			var id int64
@@ -91,7 +120,10 @@ func (g *Generator) DataPackSections(ctx context.Context, tenantID int64, from, 
 	b.WriteString("\n")
 
 	b.WriteString("## 灵感清单\n\n")
-	rows, err = g.pool.Query(ctx, `SELECT type, topic FROM content_insights WHERE tenant_id=$1 ORDER BY id LIMIT 40`, tenantID)
+	rows, err = g.pool.Query(ctx, `SELECT i.type, i.topic FROM content_insights i
+		JOIN recordings r ON r.id = i.recording_id
+		WHERE i.tenant_id=$1 AND r.recorded_at >= $2 AND r.recorded_at < $3
+		ORDER BY i.id LIMIT 40`, tenantID, from, to)
 	if err == nil {
 		for rows.Next() {
 			var t, topic string
@@ -143,7 +175,7 @@ func (g *Generator) analysisCard(ctx context.Context, recordingID int64) (string
 func ChapterHint(chapter string) string {
 	switch chapter {
 	case "basics":
-		return "写数据基础：1 段，80–120 字，只陈述事实。"
+		return "写数据基础：1–2 段，80–160 字，只陈述事实；若数据包给了数据完备性提示（无转写/未分析的通数），必须如实写出，不得省略。"
 	case "holes":
 		return "写“这些发现，分别该怎么应对”：一段归类 + 一张表 + 一段收尾。"
 	case "products":
