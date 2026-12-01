@@ -34,7 +34,9 @@ var formJsonContract = map[string]string{
 	"storyboard": `{"shots":[{"scene":"景别(特写/中景/全景)","camera":"运镜(固定/推/摇)","dialogue":"台词","duration":"时长","subtitle":"字幕","description":"画面描述(给手绘分镜用)"}]}`,
 	"poster":     `{"title":"主标题","subtitle":"副标题","bullets":["信息点1","信息点2","信息点3"],"publish_package":{"copy":"发布配文","tags":["#话题"],"cta":"行动号召"}}`,
 	"moments":    `{"copy":"朋友圈配文(注意分行和emoji)","image_points":["图片要点1","图片要点2","图片要点3"],"publish_package":{"mention":"@提醒(可空)","visibility_note":"可见范围提醒"}}`,
-	"graphic": `{"cover_title":"封面标题（≤20字，有钩子）","cover_subtitle":"封面副标题","cards":["卡片1文案","卡片2文案","卡片3文案"],` +
+	"graphic": `{"title":"封面标题（≤20字，有钩子，画在第一张图上）","cards":[` +
+		`{"card_title":"卡片标题（图上的大字）","body":"卡片正文","ratio":"3:4","image_prompt":"生图提示词，含图上文字"},` +
+		`{"card_title":"…","body":"…","ratio":"3:4","image_prompt":"…"},{"card_title":"…","body":"…","ratio":"3:4","image_prompt":"…"}],` +
 		`"publish_package":{"title":"发布标题","copy":"发布正文（小红书正文，2~3段口语，含软引导）","tags":["#话题1","#话题2"],"pinned_comment":"首条评论（补充信息或CTA）"}}`,
 }
 
