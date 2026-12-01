@@ -763,6 +763,7 @@ func (h *Handler) registerV2Routes(mux *http.ServeMux, deps router.RouteDeps) {
 		{Method: "DELETE", Path: "/api/v1/content-items/{id}", Handler: h.DeleteContentItemV2, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
 		{Method: "POST", Path: "/api/v1/content-items/{id}/actions/restore", Handler: h.RestoreContentItemV2, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
 		{Method: "POST", Path: "/api/v1/content-items/actions/get-or-create", Handler: h.GetOrCreateContentItemV2, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
+		{Method: "POST", Path: "/api/v1/content-items/actions/generate-all", Handler: h.GenerateAllHandler, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
 		{Method: "DELETE", Path: "/api/v1/content-items/{id}/permanent", Handler: h.HardDeleteContentItemV2, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
 		{Method: "GET", Path: "/api/v1/content-style-templates", Handler: h.ListStyleTemplatesV2, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
 		{Method: "GET", Path: "/api/v1/content-org-knowledge", Handler: h.GetOrgKnowledge, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},

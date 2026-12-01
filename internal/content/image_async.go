@@ -93,6 +93,9 @@ func (s *Service) generateImagesAsync(ctx context.Context, tenantID, contentID i
 		imgs = append(imgs, "")
 	}
 	for i, prompt := range prompts {
+		// 注入锁死（服务端兜底）：提示词里的图上文字强制换成该卡当前字段值。
+		cardTitle, cardBody := draftCardFields(rec.Body, i)
+		prompt = syncPromptText(prompt, cardTitle, cardBody)
 		// 空白 prompt 不会产出图片，也从未计入预检；跳过它保持图位下标不变。
 		if strings.TrimSpace(prompt) == "" {
 			continue
