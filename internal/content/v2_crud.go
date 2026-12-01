@@ -319,6 +319,7 @@ type insightListFilter struct {
 	EmployeeID     int64
 	DepartmentCode string // 临床科室代码（medical_department_code）
 	Status         string // 处理状态：pending / accepted / dismissed（空=全部）
+	ValueLevel     string // 价值等级：高 / 中 / 低（空=全部）
 	Limit          int
 	Offset         int
 }
@@ -378,8 +379,9 @@ func (s *Store) listInsightsFiltered(ctx context.Context, tenantID int64, f insi
 		  AND ($2 = '' OR ci.type = $2)
 		  AND ($3 = 0 OR COALESCE(ci.employee_id,0) = $3)
 		  AND ($4 = '' OR ci.medical_department_code = $4)
+		  AND ($6 = '' OR COALESCE(ci.payload->>'value_level','') = $6)
 		  AND (CASE $5 WHEN 'dismissed' THEN ci.status='dismissed' WHEN 'accepted' THEN EXISTS (SELECT 1 FROM content_topics t WHERE t.insight_ids @> to_jsonb(ci.id) AND t.tenant_id=ci.tenant_id) WHEN 'pending' THEN COALESCE(ci.status,'new')='new' AND NOT EXISTS (SELECT 1 FROM content_topics t WHERE t.insight_ids @> to_jsonb(ci.id) AND t.tenant_id=ci.tenant_id) ELSE TRUE END)`,
-		tenantID, f.Type, f.EmployeeID, f.DepartmentCode, f.Status).Scan(&total); err != nil {
+		tenantID, f.Type, f.EmployeeID, f.DepartmentCode, f.Status, f.ValueLevel).Scan(&total); err != nil {
 		return nil, 0, nil, nil, err
 	}
 
@@ -395,10 +397,13 @@ func (s *Store) listInsightsFiltered(ctx context.Context, tenantID int64, f insi
 		  AND ($2 = '' OR ci.type = $2)
 		  AND ($3 = 0 OR COALESCE(ci.employee_id,0) = $3)
 		  AND ($4 = '' OR ci.medical_department_code = $4)
+		  AND ($6 = '' OR COALESCE(ci.payload->>'value_level','') = $6)
 		  AND (CASE $5 WHEN 'dismissed' THEN ci.status='dismissed' WHEN 'accepted' THEN EXISTS (SELECT 1 FROM content_topics t WHERE t.insight_ids @> to_jsonb(ci.id) AND t.tenant_id=ci.tenant_id) WHEN 'pending' THEN COALESCE(ci.status,'new')='new' AND NOT EXISTS (SELECT 1 FROM content_topics t WHERE t.insight_ids @> to_jsonb(ci.id) AND t.tenant_id=ci.tenant_id) ELSE TRUE END)
-		ORDER BY ci.id DESC
-		LIMIT $6 OFFSET $7`,
-		tenantID, f.Type, f.EmployeeID, f.DepartmentCode, f.Status, f.Limit, f.Offset)
+		ORDER BY CASE COALESCE(ci.payload->>'value_level','')
+		           WHEN '高' THEN 0 WHEN '中' THEN 1 WHEN '低' THEN 2 ELSE 3 END,
+		         ci.id DESC
+		LIMIT $7 OFFSET $8`,
+		tenantID, f.Type, f.EmployeeID, f.DepartmentCode, f.Status, f.ValueLevel, f.Limit, f.Offset)
 	if err != nil {
 		return nil, 0, nil, nil, err
 	}
@@ -430,14 +435,23 @@ func (s *Store) listInsightsFiltered(ctx context.Context, tenantID int64, f insi
 	return out, total, employees, departments, nil
 }
 
-// listInsightEmployeeOptions 本租户所有医生（有 medical_department_code 的活跃员工）。
+// listInsightEmployeeOptions 本租户可提供录音的员工（医生、咨询师等）+
+// 已经产生过洞察的员工。不能只取「有科室的医生」：咨询师没有科室，
+// 但他们的录音同样会产出灵感；按医生过滤会让这批灵感在筛选器里永远选不到。
 func (s *Store) listInsightEmployeeOptions(ctx context.Context, tenantID int64) ([]insightEmployeeOption, error) {
 	rows, err := s.pool.Query(ctx, `
 		SELECT e.id, COALESCE(NULLIF(e.full_name,''), NULLIF(e.name,''), NULLIF(e.username,''), '')
 		FROM employees e
 		WHERE e.tenant_id = $1
-		  AND e.is_active = 1
-		  AND COALESCE(e.medical_department_code,'') <> ''
+		  AND (
+		        (COALESCE(e.deleted_at, NULL) IS NULL AND COALESCE(e.is_active, 1) = 1)
+		     OR EXISTS (SELECT 1 FROM content_insights ci WHERE ci.tenant_id = $1 AND ci.employee_id = e.id)
+		      )
+		  AND (
+		        COALESCE(e.medical_department_code,'') <> ''
+		     OR COALESCE(e.role,'') IN ('doctor','consultant','therapist','nurse','assistant','trainee','operating_manager')
+		     OR EXISTS (SELECT 1 FROM content_insights ci WHERE ci.tenant_id = $1 AND ci.employee_id = e.id)
+		      )
 		ORDER BY e.id`, tenantID)
 	if err != nil {
 		return nil, err
@@ -451,7 +465,7 @@ func (s *Store) listInsightEmployeeOptions(ctx context.Context, tenantID int64) 
 		}
 		o.Name = maskPhoneNumber(o.Name)
 		if o.Name == "" {
-			o.Name = "未命名医生"
+			o.Name = "未命名员工"
 		}
 		out = append(out, o)
 	}
