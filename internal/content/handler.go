@@ -26,4 +26,5 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux, jwtSecret string) {
 	h.registerJudgeEngineRoutes(mux, deps)
 	h.registerV2Routes(mux, deps)
 	h.registerDraftRoutes(mux, deps)
+	h.registerStyleRoutes(mux, deps)
 }

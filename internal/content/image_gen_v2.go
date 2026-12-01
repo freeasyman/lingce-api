@@ -142,7 +142,7 @@ func sanitizeHeaderValue(v string) string {
 // normalizeImageSize 只放行已知可用的尺寸，避免传怪尺寸把上游打挂。
 func normalizeImageSize(size string) string {
 	switch strings.TrimSpace(size) {
-	case "768x1024", "1024x768", "1280x720", "1024x1024", "720x1280":
+	case "768x1024", "1024x768", "1280x720", "1024x1024", "720x1280", "1328x1770":
 		return strings.TrimSpace(size)
 	default:
 		return "768x1024"

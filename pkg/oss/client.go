@@ -89,6 +89,14 @@ func (c *Client) DeleteFile(ctx context.Context, objectKey string) error {
 	return nil
 }
 
+// SetBucketPublicRead 把桶设为公共读（仅开发/测试桶用；生产桶禁止调用）。
+func (c *Client) SetBucketPublicRead() error {
+	if err := c.client.SetBucketACL(c.bucket.BucketName, oss.ACLPublicRead); err != nil {
+		return fmt.Errorf("failed to set bucket acl public-read: %w", err)
+	}
+	return nil
+}
+
 // GetSignedURL generates a signed URL for temporary access
 func (c *Client) GetSignedURL(objectKey string, expireSeconds int64) (string, error) {
 	url, err := c.bucket.SignURL(objectKey, oss.HTTPGet, expireSeconds)

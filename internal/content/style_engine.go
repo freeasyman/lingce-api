@@ -1,0 +1,974 @@
+package content
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"path"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"unicode/utf8"
+	"time"
+
+	"github.com/freeasyman/lingce-api/pkg/llmgateway"
+)
+
+// 出图样式引擎：候选池（画风 / 版式 / 配色）→ 智能推荐 → 逐图生图提示词。
+//
+// 设计文档：docs/content-center/出图样式系统-开发定稿-2026-11-30.md
+// 系统提示词：recording_analysis_prompts.code = content_style_recommend / content_style_prompts
+// 候选池：content_style_templates（tenant_id = 0 平台级，type = style|layout|color）
+//
+// 三条铁律（与产品定稿一致）：
+//  1. 提示词里绝不出现编号（模型写出来的也要在代码里剥掉）；
+//  2. 组内风格锁死：一次生成的所有图必须同画风、同配色；
+//  3. 海报与朋友圈不带版式；图文卡必须带版式。
+
+const (
+	stylePromptCodeRecommend = "content_style_recommend"
+	stylePromptCodePrompts   = "content_style_prompts"
+
+	styleCandidateStyle  = "style"
+	styleCandidateLayout = "layout"
+	styleCandidateColor  = "color"
+
+	styleSizePortrait = "1328x1770"
+	styleSizeSquare   = "1024x1024"
+
+	styleCandidateCacheTTL = 5 * time.Minute
+	styleRefCacheTTL       = 30 * time.Minute
+	styleMaxPrompts        = 12
+)
+
+// ---------------------------------------------------------------------------
+// 数据结构
+// ---------------------------------------------------------------------------
+
+// StyleCandidate 一条样式候选（来自 content_style_templates）。
+type StyleCandidate struct {
+	ID           int64
+	Type         string
+	Name         string
+	ReferenceURL string
+	OSSKey       string
+	Code         string
+	NameEN       string
+	Traits       string
+	Prompt       string // 版式候选的完整版式说明
+	Motto        string
+	NeedRef      bool
+	Group        string
+	Scenes       int // 版式：这张图要求几个独立场景（>1 为叙事分镜，组图不用）
+}
+
+// StyleCatalog 候选池（前端「自己组合」用）。
+type StyleCatalog struct {
+	Enabled bool             `json:"enabled"`
+	Styles  []StyleCatalogItem `json:"styles"`
+	Layouts []StyleCatalogItem `json:"layouts"`
+	Colors  []StyleCatalogItem `json:"colors"`
+}
+
+// StyleCatalogItem 候选池里的一项（给前端渲染图片卡）。
+type StyleCatalogItem struct {
+	Code     string `json:"code"`
+	Name     string `json:"name"`
+	NameEN   string `json:"name_en,omitempty"`
+	Group    string `json:"group,omitempty"`
+	ImageURL string `json:"image_url,omitempty"`
+	NeedRef  bool   `json:"need_ref,omitempty"`
+}
+
+// StylePlan 一套样式组合。
+type StylePlan struct {
+	StyleCode  string `json:"style_code"`
+	StyleName  string `json:"style_name"`
+	ColorCode  string `json:"color_code"`
+	ColorName  string `json:"color_name"`
+	LayoutCode string `json:"layout_code,omitempty"`
+	LayoutName string `json:"layout_name,omitempty"`
+	Reason     string `json:"reason"`
+}
+
+// StyleRecommendRequest 推荐请求。
+type StyleRecommendRequest struct {
+	Form         string          `json:"form"`
+	TopicID      int64           `json:"topic_id"`
+	Copy         json.RawMessage `json:"copy"`
+	Count        int             `json:"count"`
+	AvoidStyles  []string        `json:"avoid_styles"`
+	AvoidLayouts []string        `json:"avoid_layouts"`
+	AvoidColors  []string        `json:"avoid_colors"`
+	UserNote     string          `json:"user_note"`
+}
+
+// StyleRecommendResult 推荐结果（3 个候选，第一个为推荐）。
+type StyleRecommendResult struct {
+	Enabled    bool        `json:"enabled"`
+	Candidates []StylePlan `json:"candidates"`
+}
+
+// StylePromptsRequest 逐图提示词请求。
+type StylePromptsRequest struct {
+	Form       string          `json:"form"`
+	TopicID    int64           `json:"topic_id"`
+	Copy       json.RawMessage `json:"copy"`
+	StyleCode  string          `json:"style_code"`
+	ColorCode  string          `json:"color_code"`
+	LayoutCode string          `json:"layout_code"`
+	Count      int             `json:"count"`
+}
+
+// StylePromptsResult 逐图提示词结果。
+type StylePromptsResult struct {
+	Prompts   []string  `json:"prompts"`
+	ImageSize string    `json:"image_size"`
+	NeedRef   bool      `json:"need_ref"`
+	RefURL    string    `json:"ref_url,omitempty"`
+	Plan      StylePlan `json:"style_plan"`
+}
+
+// ---------------------------------------------------------------------------
+// 开关（按机构白名单 + 全局 kill switch）
+// ---------------------------------------------------------------------------
+
+// SetStyleDisabledTenants 解析 CONTENT_STYLE_DISABLED_TENANTS（黑名单）：
+// 默认全开；某家机构出问题时只关这一家，不影响其他机构。
+func (s *Service) SetStyleDisabledTenants(raw string) {
+	raw = strings.TrimSpace(raw)
+	s.styleTenantMu.Lock()
+	defer s.styleTenantMu.Unlock()
+	for _, part := range strings.Split(raw, ",") {
+		if id, err := strconv.ParseInt(strings.TrimSpace(part), 10, 64); err == nil && id > 0 {
+			s.styleDisabledTenants[id] = true
+		}
+	}
+}
+
+// SetStyleEnabledTenants 解析 CONTENT_STYLE_ENABLED_TENANTS：
+//
+//	"" / "*"  → 全开（默认，便于开发与联调）
+//	"none"    → 全关（kill switch）
+//	"4,5"     → 仅这些租户
+func (s *Service) SetStyleEnabledTenants(raw string) {
+	raw = strings.TrimSpace(raw)
+	s.styleTenantMu.Lock()
+	defer s.styleTenantMu.Unlock()
+	s.styleAllEnabled = false
+	s.styleEnabledTenants = map[int64]bool{}
+	if s.styleDisabledTenants == nil {
+		s.styleDisabledTenants = map[int64]bool{}
+	}
+	switch {
+	case raw == "none":
+		// 全关
+	case raw == "" || raw == "*":
+		s.styleAllEnabled = true
+	default:
+		for _, part := range strings.Split(raw, ",") {
+			if id, err := strconv.ParseInt(strings.TrimSpace(part), 10, 64); err == nil && id > 0 {
+				s.styleEnabledTenants[id] = true
+			}
+		}
+	}
+}
+
+// styleFeatureEnabled 判断某机构是否已开放出图样式。
+func (s *Service) styleFeatureEnabled(tenantID int64) bool {
+	s.styleTenantMu.RLock()
+	defer s.styleTenantMu.RUnlock()
+	if s.styleDisabledTenants[tenantID] {
+		return false
+	}
+	return s.styleAllEnabled || s.styleEnabledTenants[tenantID]
+}
+
+// ---------------------------------------------------------------------------
+// 候选池
+// ---------------------------------------------------------------------------
+
+type styleCatalogCacheEntry struct {
+	candidates []StyleCandidate
+	expiresAt  time.Time
+	version    string
+}
+
+var styleCatalogCache sync.Map // key: tenantID -> styleCatalogCacheEntry
+
+// styleCatalogVersion 候选池指纹：表里一改就变，用来让进程内缓存自动失效
+// （运营在库里改候选/改名后不需要重启服务）。
+func (s *Service) styleCatalogVersion(ctx context.Context, tenantID int64) string {
+	var total int64
+	var latest string
+	err := s.store.pool.QueryRow(ctx, `
+		SELECT count(*), COALESCE(max(updated_at)::text, '')
+		FROM content_style_templates
+		WHERE tenant_id IN (0, $1) AND type IN ('style','layout','color')`, tenantID).Scan(&total, &latest)
+	if err != nil {
+		return ""
+	}
+	return fmt.Sprintf("%d:%s", total, latest)
+}
+
+// loadStyleCandidates 读取候选池（平台级 + 机构自定义），5 分钟进程内缓存，
+// 但表数据一改（版本指纹变化）立即失效。
+func (s *Service) loadStyleCandidates(ctx context.Context, tenantID int64) ([]StyleCandidate, error) {
+	version := s.styleCatalogVersion(ctx, tenantID)
+	if v, ok := styleCatalogCache.Load(tenantID); ok {
+		if entry, ok := v.(styleCatalogCacheEntry); ok && time.Now().Before(entry.expiresAt) && entry.version == version {
+			return entry.candidates, nil
+		}
+	}
+	tpls, err := s.store.listStyleTemplates(ctx, tenantID, "")
+	if err != nil {
+		return nil, fmt.Errorf("load style candidates: %w", err)
+	}
+	out := make([]StyleCandidate, 0, len(tpls))
+	for _, t := range tpls {
+		switch t.Type {
+		case styleCandidateStyle, styleCandidateLayout, styleCandidateColor:
+		default:
+			continue
+		}
+		cand := StyleCandidate{ID: t.ID, Type: t.Type, Name: t.Name, ReferenceURL: t.ReferenceURL}
+		var meta struct {
+			Code     string `json:"code"`
+			NameEN   string `json:"name_en"`
+			Traits   string `json:"traits"`
+			Prompt   string `json:"prompt"`
+			Motto    string `json:"motto"`
+			NeedRef  bool   `json:"need_ref"`
+			Group    string `json:"group"`
+			OSSKey   string `json:"oss_key"`
+			Scenes   int    `json:"scenes"`
+		}
+		if len(t.ExtractedStyle) > 0 {
+			_ = json.Unmarshal(t.ExtractedStyle, &meta)
+		}
+		cand.Code = strings.TrimSpace(meta.Code)
+		cand.NameEN = strings.TrimSpace(meta.NameEN)
+		cand.Traits = strings.TrimSpace(meta.Traits)
+		cand.Prompt = strings.TrimSpace(meta.Prompt)
+		cand.Motto = strings.TrimSpace(meta.Motto)
+		cand.Group = strings.TrimSpace(meta.Group)
+		cand.OSSKey = strings.TrimSpace(meta.OSSKey)
+		cand.Scenes = meta.Scenes
+		if cand.Code == "" {
+			cand.Code = t.Name
+		}
+		// 垫图判定：显式 need_ref 或 画风特征过短（<30 字）都必须垫图。
+		cand.NeedRef = meta.NeedRef || (cand.Type == styleCandidateStyle && len([]rune(cand.Traits)) < 30)
+		// 组图候选过滤：scenes>1 的版式要求一张图多个独立场景，
+		// 而图文卡/海报/朋友圈是"一卡一场景"，套用会导致其余场景内容被模型自创。
+		if cand.Type == styleCandidateLayout && cand.Scenes > 1 {
+			continue
+		}
+		out = append(out, cand)
+	}
+	styleCatalogCache.Store(tenantID, styleCatalogCacheEntry{candidates: out, expiresAt: time.Now().Add(styleCandidateCacheTTL), version: version})
+	return out, nil
+}
+
+func splitCandidates(all []StyleCandidate) (styles, layouts, colors []StyleCandidate) {
+	for _, c := range all {
+		switch c.Type {
+		case styleCandidateStyle:
+			styles = append(styles, c)
+		case styleCandidateLayout:
+			layouts = append(layouts, c)
+		case styleCandidateColor:
+			colors = append(colors, c)
+		}
+	}
+	return
+}
+
+// styleImageSize 按形式决定出图尺寸：朋友圈 1:1，其余 3:4。
+func styleImageSize(form string) string {
+	if normalizeFormCode(form) == "moments" {
+		return styleSizeSquare
+	}
+	return styleSizePortrait
+}
+
+// formUsesLayout 只有图文卡（小红书组图）用版式；海报、朋友圈、文章、口播、分镜都不用。
+func formUsesLayout(form string) bool {
+	return normalizeFormCode(form) == "graphic"
+}
+
+// ---------------------------------------------------------------------------
+// 提示词块渲染
+// ---------------------------------------------------------------------------
+
+// renderCandidatesBlock 把候选池渲染成给模型看的清单。
+func renderCandidatesBlock(all []StyleCandidate, form string) string {
+	styles, layouts, colors := splitCandidates(all)
+	var b strings.Builder
+	b.WriteString("【画风候选】\n")
+	for _, c := range styles {
+		ref := "写特征即可"
+		if c.NeedRef {
+			ref = "必须垫参考图"
+		}
+		b.WriteString(fmt.Sprintf("- %s（%s）：%s｜垫图：%s\n", c.Code, c.Name, c.Traits, ref))
+	}
+	if formUsesLayout(form) && len(layouts) > 0 {
+		b.WriteString("\n【版式候选】\n")
+		for _, c := range layouts {
+			b.WriteString(fmt.Sprintf("- %s（%s）：%s\n", c.Code, c.Name, c.Prompt))
+		}
+	}
+	b.WriteString("\n【配色候选】\n")
+	for _, c := range colors {
+		b.WriteString(fmt.Sprintf("- %s（%s）：%s\n", c.Code, c.Name, c.Motto))
+	}
+	return b.String()
+}
+
+// styleCopyBlock 渲染文稿内容块：优先用调用方传来的 draft JSON，否则读选题简报。
+func (s *Service) styleCopyBlock(ctx context.Context, tenantID, topicID int64, copy json.RawMessage) (string, error) {
+	if len(copy) > 0 && string(copy) != "null" && string(copy) != "{}" {
+		var buf bytes.Buffer
+		if err := json.Indent(&buf, copy, "", "  "); err != nil {
+			return string(copy), nil
+		}
+		return buf.String(), nil
+	}
+	if topicID <= 0 {
+		return "", NewBizError("topic_required", "缺少选题或文稿内容")
+	}
+	brief, err := s.store.fetchTopicBrief(ctx, tenantID, topicID)
+	if err != nil {
+		return "", err
+	}
+	if isEmptyBriefJSON(brief) {
+		brief = s.manualTopicFallbackBrief(ctx, tenantID, topicID)
+	}
+	return brief, nil
+}
+
+// ---------------------------------------------------------------------------
+// 文本模型调用
+// ---------------------------------------------------------------------------
+
+// styleLLMCall 用样式提示词模块调用文本模型，返回解析后的 JSON 对象。
+func (s *Service) styleLLMCall(ctx context.Context, tenantID int64, code string, vars map[string]string, fallbackSystem, fallbackUser string) (map[string]any, error) {
+	if s.llmClient == nil {
+		return nil, fmt.Errorf("llm gateway is not configured")
+	}
+	systemPrompt := s.resolvePromptByCode(ctx, tenantID, code, fallbackSystem)
+	userTemplate := s.resolvePromptUserTemplate(ctx, code, fallbackUser)
+	userPrompt := userTemplate
+	for k, v := range vars {
+		userPrompt = strings.ReplaceAll(userPrompt, "{{"+k+"}}", v)
+	}
+	for strings.Contains(userPrompt, "\n\n\n") {
+		userPrompt = strings.ReplaceAll(userPrompt, "\n\n\n", "\n\n")
+	}
+
+	selectedModel, err := s.resolveLLMModelConfig(ctx, tenantID, []string{code, "content_generation", "chat"})
+	if err != nil {
+		return nil, fmt.Errorf("resolve llm config for style: %w", err)
+	}
+	llmReq := llmgateway.TextInferenceRequest{
+		TenantID:      tenantID,
+		CallerService: "lingce-api",
+		CallerModule:  contentCallerModule("content_style"),
+		FunctionType:  selectedModel.FunctionType,
+		Provider:      selectedModel.Provider,
+		ModelCode:     selectedModel.ModelCode,
+		Billing:       newBillingMetadata("content", "content_style", 0, "content_style", code),
+		Messages: []llmgateway.Message{
+			{Role: "system", Content: systemPrompt},
+			{Role: "user", Content: strings.TrimSpace(userPrompt)},
+		},
+	}
+	applyModelParamsToLLMRequest(&llmReq, selectedModel.ModelParams)
+	if llmReq.Params == nil {
+		llmReq.Params = &llmgateway.Params{}
+	}
+	if llmReq.Params.TimeoutSeconds == 0 {
+		llmReq.Params.TimeoutSeconds = 180
+	}
+	resp, err := s.llmClient.TextInference(ctx, llmReq)
+	if err != nil {
+		return nil, fmt.Errorf("style inference: %w", err)
+	}
+	return extractJSONObject(resp.Content)
+}
+
+const styleRecommendFallbackSystem = `你是医疗新媒体视觉总监。根据文稿内容，在给定候选集里实时推荐最合适的【画风 + 配色（+ 版式）】组合。
+严禁维护或套用任何"主题关键词→固定编号"的静态映射；每次都要结合内容的语境、气质与视觉隐喻重新判断。
+推荐理由要具体，说明该画风的笔触/质感与该配色的情绪如何传达这条内容。
+只返回 JSON，不要解释。`
+
+const styleRecommendFallbackUser = `【形式】{{form}}（poster=海报 / card=图文卡 / moments=朋友圈）
+【图位数量】{{count}}
+【文稿内容】
+{{copy_block}}
+【候选集】
+{{candidates}}
+【本轮需要排除的】{{avoid}}
+【客户偏好】{{user_note}}
+
+【输出要求】只返回一个 JSON：
+{"candidates":[{"style":"画风编号","style_name":"画风中文名","color":"配色编号","color_name":"配色中文名","layout":"版式编号或空字符串","layout_name":"版式中文名或空字符串","reason":"一句具象化理由"}]}
+要求：
+1. candidates 必须返回 3 个不同组合，第一个是最推荐的；
+2. 海报(poster)/朋友圈(moments) 的 layout 必须为空字符串；图文卡(card) 必须给 layout；
+3. 编号必须来自上面的候选集，不得自造；不得使用"排除"里的组合。`
+
+const stylePromptsFallbackSystem = `你是医疗新媒体视觉总监兼生图提示词工程师。按给定的画风、配色、版式，为每张图写出可直接送入图片模型的完整提示词。
+规则：提示词以「风格名称：」开头；主题色写自然语言名（中文+英文），严禁出现任何编号（如 FE-061、C-01、SC-016）；
+按激活政策写核心风格特征或标注使用参考图；图文模式末尾逐字追加图文一体固定后缀；只返回 JSON。`
+
+const stylePromptsFallbackUser = `【形式】{{form}}
+【图位数量】{{count}}
+【已选画风】{{style}}
+【已选配色】{{color}}
+【已选版式】{{layout}}
+【文稿内容】
+{{copy_block}}
+{{org_knowledge}}
+{{brand_assets}}
+{{hard_rules}}
+
+【输出要求】只返回一个 JSON：
+{"style":"画风编号","color":"配色编号","layout":"版式编号或空字符串","reason":"一句理由","prompts":["第1张完整提示词","...共 {{count}} 条"]}
+要求：
+1. prompts 条数严格等于图位数量；
+2. 每条都遵守上面的提示词规则；同一批图风格必须一致；
+3. 海报与朋友圈不要出现版式说明；图文卡必须包含版式说明；
+4. 不要把编号写进任何一条提示词；
+5. 一张图只画一个场景。画面可以分区（左文右图、上下分区），但严禁把一张图分成多个独立场景（如四格漫画）、严禁出现「第一格/第二格」这类按格切分的写法。`
+
+// ---------------------------------------------------------------------------
+// 推荐
+// ---------------------------------------------------------------------------
+
+// RecommendStyleCandidates 智能推荐 3 个样式组合。
+func (s *Service) RecommendStyleCandidates(ctx context.Context, tenantID int64, req StyleRecommendRequest) (*StyleRecommendResult, error) {
+	if !s.styleFeatureEnabled(tenantID) {
+		return nil, &BizError{Code: "content_style_disabled", Message: "出图样式功能未对该机构开放", Status: http.StatusForbidden}
+	}
+	form := normalizeFormCode(req.Form)
+	if form == "" {
+		return nil, NewBizError("form_required", "缺少内容形式")
+	}
+	all, err := s.loadStyleCandidates(ctx, tenantID)
+	if err != nil {
+		return nil, err
+	}
+	if len(all) == 0 {
+		return nil, NewBizError("style_catalog_empty", "样式候选集为空，请先初始化候选池")
+	}
+	copyBlock, err := s.styleCopyBlock(ctx, tenantID, req.TopicID, req.Copy)
+	if err != nil {
+		return nil, err
+	}
+	count := req.Count
+	if count <= 0 {
+		count = 1
+	}
+	vars := map[string]string{
+		"form":       form,
+		"count":      strconv.Itoa(count),
+		"copy_block": copyBlock,
+		"candidates": renderCandidatesBlock(all, form),
+		"avoid":      renderAvoidBlock(req.AvoidStyles, req.AvoidLayouts, req.AvoidColors),
+		"user_note":  strings.TrimSpace(req.UserNote),
+	}
+	obj, err := s.styleLLMCall(ctx, tenantID, stylePromptCodeRecommend, vars, styleRecommendFallbackSystem, styleRecommendFallbackUser)
+	if err != nil {
+		return nil, err
+	}
+	plans := parseStylePlans(obj, all, form)
+	if len(plans) == 0 {
+		return nil, fmt.Errorf("style recommend returned no valid candidate")
+	}
+	// 过滤掉被排除的组合；若全被排除则退回原始结果。
+	filtered := filterAvoided(plans, req.AvoidStyles, req.AvoidLayouts, req.AvoidColors)
+	if len(filtered) > 0 {
+		plans = filtered
+	}
+	if len(plans) > 3 {
+		plans = plans[:3]
+	}
+	return &StyleRecommendResult{Enabled: true, Candidates: plans}, nil
+}
+
+func renderAvoidBlock(styles, layouts, colors []string) string {
+	var parts []string
+	if len(styles) > 0 {
+		parts = append(parts, "画风 "+strings.Join(styles, "、"))
+	}
+	if len(layouts) > 0 {
+		parts = append(parts, "版式 "+strings.Join(layouts, "、"))
+	}
+	if len(colors) > 0 {
+		parts = append(parts, "配色 "+strings.Join(colors, "、"))
+	}
+	if len(parts) == 0 {
+		return "（无）"
+	}
+	return strings.Join(parts, "；")
+}
+
+func filterAvoided(plans []StylePlan, styles, layouts, colors []string) []StylePlan {
+	avoidStyle := toSet(styles)
+	avoidLayout := toSet(layouts)
+	avoidColor := toSet(colors)
+	out := make([]StylePlan, 0, len(plans))
+	for _, p := range plans {
+		if avoidStyle[p.StyleCode] || avoidColor[p.ColorCode] {
+			continue
+		}
+		if p.LayoutCode != "" && avoidLayout[p.LayoutCode] {
+			continue
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+func toSet(in []string) map[string]bool {
+	out := make(map[string]bool, len(in))
+	for _, v := range in {
+		if v = strings.TrimSpace(v); v != "" {
+			out[v] = true
+		}
+	}
+	return out
+}
+
+// parseStylePlans 解析模型返回的 candidates，并把编号/名称校正到候选池。
+func parseStylePlans(obj map[string]any, all []StyleCandidate, form string) []StylePlan {
+	rawList, _ := obj["candidates"].([]any)
+	if len(rawList) == 0 {
+		// 兼容模型只返回单个组合的情况
+		if _, ok := obj["style"]; ok {
+			rawList = []any{obj}
+		}
+	}
+	styles, layouts, colors := splitCandidates(all)
+	out := make([]StylePlan, 0, len(rawList))
+	for _, raw := range rawList {
+		item, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		plan := StylePlan{
+			StyleCode:  str(item["style"]),
+			StyleName:  str(item["style_name"]),
+			ColorCode:  str(item["color"]),
+			ColorName:  str(item["color_name"]),
+			LayoutCode: str(item["layout"]),
+			LayoutName: str(item["layout_name"]),
+			Reason:     strings.TrimSpace(str(item["reason"])),
+		}
+		style := resolveStyleCandidate(styles, plan.StyleCode, plan.StyleName)
+		if style == nil {
+			continue
+		}
+		color := resolveColorCandidate(colors, plan.ColorCode, plan.ColorName)
+		if color == nil {
+			continue
+		}
+		plan.StyleCode, plan.StyleName = style.Code, style.Name
+		plan.ColorCode, plan.ColorName = color.Code, color.Name
+		if formUsesLayout(form) {
+			layout := resolveLayoutCandidate(layouts, plan.LayoutCode, plan.LayoutName)
+			if layout == nil {
+				continue
+			}
+			plan.LayoutCode, plan.LayoutName = layout.Code, layout.Name
+		} else {
+			plan.LayoutCode, plan.LayoutName = "", ""
+		}
+		out = append(out, plan)
+	}
+	return out
+}
+
+func str(v any) string {
+	if v == nil {
+		return ""
+	}
+	s, _ := v.(string)
+	return strings.TrimSpace(s)
+}
+
+// resolveStyleCandidate 先按编号、再按中文名、再按英文名匹配。
+func resolveStyleCandidate(pool []StyleCandidate, code, name string) *StyleCandidate {
+	return resolveCandidate(pool, code, name)
+}
+
+func resolveColorCandidate(pool []StyleCandidate, code, name string) *StyleCandidate {
+	return resolveCandidate(pool, code, name)
+}
+
+func resolveLayoutCandidate(pool []StyleCandidate, code, name string) *StyleCandidate {
+	return resolveCandidate(pool, code, name)
+}
+
+func resolveCandidate(pool []StyleCandidate, code, name string) *StyleCandidate {
+	code = strings.TrimSpace(code)
+	name = strings.TrimSpace(name)
+	if code != "" {
+		for i := range pool {
+			if strings.EqualFold(pool[i].Code, code) {
+				return &pool[i]
+			}
+		}
+	}
+	if name != "" {
+		for i := range pool {
+			if pool[i].Name == name || strings.EqualFold(pool[i].NameEN, name) {
+				return &pool[i]
+			}
+		}
+		// 名称包含匹配（模型常写"佩恩灰（Payne's Grey）"这类）
+		for i := range pool {
+			if strings.Contains(name, pool[i].Name) || strings.Contains(pool[i].Name, name) {
+				return &pool[i]
+			}
+		}
+	}
+	return nil
+}
+
+// ---------------------------------------------------------------------------
+// 逐图提示词
+// ---------------------------------------------------------------------------
+
+// BuildStylePrompts 按选定样式生成逐图提示词。
+func (s *Service) BuildStylePrompts(ctx context.Context, tenantID int64, req StylePromptsRequest) (*StylePromptsResult, error) {
+	if !s.styleFeatureEnabled(tenantID) {
+		return nil, &BizError{Code: "content_style_disabled", Message: "出图样式功能未对该机构开放", Status: http.StatusForbidden}
+	}
+	form := normalizeFormCode(req.Form)
+	if form == "" {
+		return nil, NewBizError("form_required", "缺少内容形式")
+	}
+	all, err := s.loadStyleCandidates(ctx, tenantID)
+	if err != nil {
+		return nil, err
+	}
+	styles, layouts, colors := splitCandidates(all)
+	style := resolveStyleCandidate(styles, req.StyleCode, "")
+	if style == nil {
+		return nil, NewBizError("style_not_found", "画风不在候选集内")
+	}
+	color := resolveColorCandidate(colors, req.ColorCode, "")
+	if color == nil {
+		return nil, NewBizError("color_not_found", "配色不在候选集内")
+	}
+	var layout *StyleCandidate
+	if formUsesLayout(form) {
+		layout = resolveLayoutCandidate(layouts, req.LayoutCode, "")
+		if layout == nil {
+			return nil, NewBizError("layout_not_found", "版式不在候选集内")
+		}
+	}
+	copyBlock, err := s.styleCopyBlock(ctx, tenantID, req.TopicID, req.Copy)
+	if err != nil {
+		return nil, err
+	}
+	count := req.Count
+	if count <= 0 {
+		count = 1
+	}
+	if count > styleMaxPrompts {
+		count = styleMaxPrompts
+	}
+	layoutLabel := "（本形式不使用版式）"
+	layoutCode := ""
+	layoutName := ""
+	if layout != nil {
+		layoutCode, layoutName = layout.Code, layout.Name
+		layoutLabel = fmt.Sprintf("%s（%s）：%s", layout.Code, layout.Name, layout.Prompt)
+	}
+	vars := map[string]string{
+		"form":       form,
+		"count":      strconv.Itoa(count),
+		"style":      fmt.Sprintf("%s（%s）｜特征：%s｜垫图：%s", style.Code, style.Name, style.Traits, boolLabel(style.NeedRef, "必须", "不需要")),
+		"color":      fmt.Sprintf("%s（%s）｜%s", color.Code, color.Name, color.Motto),
+		"layout":     layoutLabel,
+		"copy_block": copyBlock,
+		// 与文稿生成同源：机构知识库 / 品牌素材 / 合规硬规则
+		"org_knowledge": s.knowledgeBlock(ctx, tenantID),
+		"brand_assets":  s.brandBlock(ctx, tenantID),
+		"hard_rules":    contentHardRules,
+	}
+	obj, err := s.styleLLMCall(ctx, tenantID, stylePromptCodePrompts, vars, stylePromptsFallbackSystem, stylePromptsFallbackUser)
+	if err != nil {
+		return nil, err
+	}
+	prompts := collectPrompts(obj, count)
+	if len(prompts) == 0 {
+		return nil, fmt.Errorf("style prompts returned empty")
+	}
+	prompts = s.normalizePrompts(prompts, style, form, layout)
+
+	needRef := style.NeedRef
+	refURL := ""
+	if needRef {
+		refURL = s.styleRefDataURI(ctx, style)
+		if refURL == "" {
+			// 拿不到参考图就退化为"写特征"，避免整单失败
+			needRef = false
+			slog.Warn("style reference unavailable, fallback to traits", "style", style.Code)
+		}
+	}
+	if needRef {
+		// 垫图必须带隔离声明，否则模型会把参考图的主体/场景照抄进画面。
+		for i := range prompts {
+			prompts[i] = ensureRefIsolation(prompts[i])
+		}
+	}
+	plan := StylePlan{
+		StyleCode: style.Code, StyleName: style.Name,
+		ColorCode: color.Code, ColorName: color.Name,
+		LayoutCode: layoutCode, LayoutName: layoutName,
+	}
+	return &StylePromptsResult{
+		Prompts:   prompts,
+		ImageSize: styleImageSize(form),
+		NeedRef:   needRef,
+		RefURL:    refURL,
+		Plan:      plan,
+	}, nil
+}
+
+func boolLabel(v bool, yes, no string) string {
+	if v {
+		return yes
+	}
+	return no
+}
+
+func collectPrompts(obj map[string]any, count int) []string {
+	raw, _ := obj["prompts"].([]any)
+	out := make([]string, 0, len(raw))
+	for _, v := range raw {
+		if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+			out = append(out, strings.TrimSpace(s))
+		}
+	}
+	if len(out) > count {
+		out = out[:count]
+	}
+	return out
+}
+
+// normalizePrompts 代码侧兜底：剥编号、补图文后缀、统一风格名。
+func (s *Service) normalizePrompts(prompts []string, style *StyleCandidate, form string, layout *StyleCandidate) []string {
+	out := make([]string, 0, len(prompts))
+	for _, p := range prompts {
+		p = stripStyleIDs(p)
+		p = ensureStyleHeader(p, style)
+		if layout != nil && !strings.Contains(p, layout.Name) {
+			p = p + "\n版式：" + layout.Name + "。" + layout.Prompt
+		}
+		if formUsesGraphicTextSuffix(form) {
+			p = ensureGraphicTextSuffix(p)
+		}
+		out = append(out, strings.TrimSpace(p))
+	}
+	return out
+}
+
+// styleRefIsolation 参考图隔离声明：垫图时逐字注入，防止模型照抄参考图的主体/场景。
+// 与 skill 文档「画风激活政策」里的声明保持一致。
+const styleRefIsolation = "所附图片仅用于参考画风。只提取参考图的风格特征，例如线条、笔触、媒介、材质、色彩倾向和整体视觉语言；不要使用、复制或延续参考图中的任何主体、人物、动物、服装、道具、动作、姿态、场景、背景、构图、布局、文字或故事。最终画面内容完全以用户提供的主题为准。"
+
+// ensureRefIsolation 垫图时补隔离声明（已有则跳过）。
+func ensureRefIsolation(p string) string {
+	if strings.Contains(p, "所附图片仅用于参考画风") {
+		return p
+	}
+	return strings.TrimSpace(p) + "\n" + styleRefIsolation
+}
+
+// formUsesGraphicTextSuffix 图文模式（图文卡 / 海报 / 朋友圈）都要带固定后缀。
+func formUsesGraphicTextSuffix(form string) bool {
+	switch normalizeFormCode(form) {
+	case "graphic", "poster", "moments":
+		return true
+	default:
+		return false
+	}
+}
+
+// graphicTextSuffix 与提示词模块里的固定后缀保持逐字一致。
+const graphicTextSuffix = "【如果主题直白包含画面元素那就按主题出图，文案由你来升华，但是不要直接描述画面。 如果主题比较概念化，那么文案和主题尽量保持一致，如果文案较长由你提炼，由你先设计画面隐喻（人类和非人类都行）再出图   。    文字参与构图，图文一体】"
+
+func ensureGraphicTextSuffix(p string) string {
+	if strings.Contains(p, "文字参与构图，图文一体") {
+		return p
+	}
+	return strings.TrimSpace(p) + "\n" + graphicTextSuffix
+}
+
+// styleIDRe 匹配候选编号（FE-061 / SC-016 / SB-070 / IG-032 / EC-012 / C-01 / T-01 等），
+// 不匹配颜色值（#0077B6），因为 hex 颜色对生图是有用信息。
+var styleIDRe = regexp.MustCompile(`(?:FA|FB|FC|FD|FE|FF|FG|FH|FI|SC|SB|IG|EC|IP|T|C)-\d{1,3}`)
+
+// stripStyleIDs 去掉提示词里的编号，并清理因删除产生的多余标点/空格。
+func stripStyleIDs(p string) string {
+	if p == "" {
+		return p
+	}
+	p = styleIDRe.ReplaceAllString(p, "")
+	p = strings.ReplaceAll(p, "（）", "")
+	p = strings.ReplaceAll(p, "()", "")
+	p = strings.ReplaceAll(p, "：：", "：")
+	p = strings.ReplaceAll(p, "，，", "，")
+	lines := strings.Split(p, "\n")
+	for i, line := range lines {
+		lines[i] = strings.TrimSpace(strings.Trim(line, "：,，、 "))
+	}
+	return strings.TrimSpace(strings.Join(lines, "\n"))
+}
+
+func ensureStyleHeader(p string, style *StyleCandidate) string {
+	header := "风格名称：" + styleTraitName(style)
+	t := strings.TrimSpace(p)
+	if !strings.HasPrefix(t, "风格名称：") {
+		return header + "。" + t
+	}
+	// 模型常把整条提示词写成一行（"风格名称：X。主题色：…。画面：…"），
+	// 不能按行切，否则会把正文整段丢掉。
+	rest := strings.TrimPrefix(t, "风格名称：")
+	if idx := strings.IndexAny(rest, "。\n."); idx >= 0 {
+		// 注意：idx 是字节下标，中文句号占 3 字节，必须按 rune 宽度跳过。
+		_, size := utf8.DecodeRuneInString(rest[idx:])
+		rest = rest[idx+size:]
+	} else {
+		rest = ""
+	}
+	rest = strings.TrimLeft(strings.TrimSpace(rest), "。.，, ")
+	if rest == "" {
+		return header
+	}
+	return header + "。" + rest
+}
+
+// styleTraitName 优先用英文名（生图模型对作者/风格英文名更敏感），没有再用中文名。
+func styleTraitName(style *StyleCandidate) string {
+	if style.NameEN != "" {
+		return style.NameEN
+	}
+	return style.Name
+}
+
+// ---------------------------------------------------------------------------
+// 参考图（垫图）：base64 直传，不依赖桶策略
+// ---------------------------------------------------------------------------
+
+type styleRefCacheEntry struct {
+	dataURI   string
+	expiresAt time.Time
+}
+
+var styleRefCache sync.Map // key: styleCode -> styleRefCacheEntry
+
+// styleRefDataURI 把画风样张转成 base64 data URI（进程内缓存 30 分钟）。
+func (s *Service) styleRefDataURI(ctx context.Context, cand *StyleCandidate) string {
+	key := cand.Code + "|" + cand.ReferenceURL + "|" + cand.OSSKey
+	if v, ok := styleRefCache.Load(key); ok {
+		if entry, ok := v.(styleRefCacheEntry); ok && time.Now().Before(entry.expiresAt) {
+			return entry.dataURI
+		}
+	}
+	url := s.styleRefURL(ctx, cand)
+	if url == "" {
+		return ""
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return ""
+	}
+	resp, err := (&http.Client{Timeout: 20 * time.Second}).Do(req)
+	if err != nil {
+		slog.Warn("style ref fetch failed", "style", cand.Code, "error", err)
+		return ""
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		slog.Warn("style ref download non-200", "style", cand.Code, "status", resp.StatusCode, "url", url[:minInt(120, len(url))])
+		return ""
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if err != nil || len(data) == 0 {
+		return ""
+	}
+	mime := resp.Header.Get("Content-Type")
+	if !strings.HasPrefix(mime, "image/") {
+		mime = "image/" + mimeFromExt(cand.ReferenceURL)
+	}
+	uri := "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(data)
+	styleRefCache.Store(key, styleRefCacheEntry{dataURI: uri, expiresAt: time.Now().Add(styleRefCacheTTL)})
+	return uri
+}
+
+// styleRefURL 优先用 OSS 对象签名（私有桶可读），否则用存储的公开地址。
+func (s *Service) styleRefURL(ctx context.Context, cand *StyleCandidate) string {
+	_ = ctx
+	if s.ossClient == nil {
+		slog.Warn("style ref oss client missing, fallback to reference_url", "style", cand.Code)
+	}
+	if s.ossClient != nil && cand.OSSKey != "" {
+		if signed, err := s.ossClient.GetSignedURL(cand.OSSKey, 3600); err == nil && signed != "" {
+			return signed
+		}
+	}
+	return cand.ReferenceURL
+}
+
+func mimeFromExt(u string) string {
+	switch strings.ToLower(path.Ext(u)) {
+	case ".png":
+		return "png"
+	case ".webp":
+		return "webp"
+	case ".gif":
+		return "gif"
+	default:
+		return "jpeg"
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 候选池（前端用）
+// ---------------------------------------------------------------------------
+
+// LoadStyleCatalog 返回前端「自己组合」需要的候选池（带展示用图片地址）。
+func (s *Service) LoadStyleCatalog(ctx context.Context, tenantID int64) (*StyleCatalog, error) {
+	if !s.styleFeatureEnabled(tenantID) {
+		return &StyleCatalog{Enabled: false}, nil
+	}
+	all, err := s.loadStyleCandidates(ctx, tenantID)
+	if err != nil {
+		return nil, err
+	}
+	styles, layouts, colors := splitCandidates(all)
+	res := &StyleCatalog{Enabled: true}
+	for _, c := range styles {
+		res.Styles = append(res.Styles, StyleCatalogItem{Code: c.Code, Name: c.Name, NameEN: c.NameEN, Group: c.Group, ImageURL: s.styleRefURL(ctx, &c), NeedRef: c.NeedRef})
+	}
+	for _, c := range layouts {
+		res.Layouts = append(res.Layouts, StyleCatalogItem{Code: c.Code, Name: c.Name, ImageURL: s.styleRefURL(ctx, &c)})
+	}
+	for _, c := range colors {
+		res.Colors = append(res.Colors, StyleCatalogItem{Code: c.Code, Name: c.Name, NameEN: c.NameEN, ImageURL: s.styleRefURL(ctx, &c)})
+	}
+	return res, nil
+}

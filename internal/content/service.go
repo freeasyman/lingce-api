@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/freeasyman/lingce-api/pkg/llmgateway"
 	"github.com/freeasyman/lingce-api/pkg/oss"
@@ -24,6 +25,12 @@ type Service struct {
 	billing billingService
 	// lookupRecordingDuration 是录音时长查询的单测注入点，生产环境走 DB。
 	lookupRecordingDuration func(ctx context.Context, tenantID, recordingID int64) (int64, error)
+
+	// 出图样式功能开关：按机构白名单 + 全局全开/全关（见 style_engine.go）。
+	styleTenantMu        sync.RWMutex
+	styleAllEnabled      bool
+	styleEnabledTenants  map[int64]bool
+	styleDisabledTenants map[int64]bool
 }
 
 // SetSearchAPIKey 注入 DeepSeek 搜索 API key（供 AI 可见性取真实信源）。

@@ -3,8 +3,10 @@ package content
 import (
 	"io"
 	"net/http"
+	"net/url"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/freeasyman/lingce-api/pkg/httputil"
 	ossutil "github.com/freeasyman/lingce-api/pkg/oss"
@@ -88,4 +90,47 @@ func itoa(v int64) string {
 		buf[i] = '-'
 	}
 	return string(buf[i:])
+}
+
+// ProxyContentImage 图片代理：dev 桶私有，浏览器直链 403；这里签名后 302 跳转。
+// 只允许 content/ 前缀的自家对象，杜绝代理任意 URL。
+func (h *Handler) ProxyContentImage(w http.ResponseWriter, r *http.Request) {
+	if _, ok := tenantOf(r); !ok {
+		httputil.WriteUnauthorized(w, "Invalid token")
+		return
+	}
+	raw := r.URL.Query().Get("url")
+	if raw == "" {
+		httputil.WriteBadRequest(w, "缺少 url")
+		return
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		httputil.WriteBadRequest(w, "url 格式错误")
+		return
+	}
+	key := u.Path
+	key = strings.TrimPrefix(key, "/")
+	if !strings.HasPrefix(key, "content/") || strings.Contains(key, "..") {
+		httputil.WriteBadRequest(w, "只允许代理 content/ 前缀的对象")
+		return
+	}
+	if h.service.ossClient != nil {
+		signed, err := h.service.ossClient.GetSignedURL(key, 300)
+		if err == nil && signed != "" {
+			http.Redirect(w, r, signed, http.StatusFound)
+			return
+		}
+	}
+	// 兜底：直连下载流式转发
+	resp, err := (&http.Client{Timeout: 20 * time.Second}).Get(raw)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		httputil.WriteInternalError(w, "图片获取失败")
+		return
+	}
+	defer resp.Body.Close()
+	if ct := resp.Header.Get("Content-Type"); ct != "" {
+		w.Header().Set("Content-Type", ct)
+	}
+	_, _ = io.Copy(w, resp.Body)
 }

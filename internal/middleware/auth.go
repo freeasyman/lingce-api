@@ -47,7 +47,7 @@ func Auth(jwtSecret string) func(http.Handler) http.Handler {
 			// Extract token from Authorization header
 			authHeader := r.Header.Get("Authorization")
 			// 下载类接口 / websocket 允许用 query 里的 access_token（导航式下载无法带 header）
-			if authHeader == "" && (strings.EqualFold(r.Header.Get("Upgrade"), "websocket") || strings.Contains(r.URL.Path, "/actions/export")) {
+			if authHeader == "" && (strings.EqualFold(r.Header.Get("Upgrade"), "websocket") || strings.Contains(r.URL.Path, "/actions/export") || strings.Contains(r.URL.Path, "/content-images/proxy")) {
 				if token := strings.TrimSpace(r.URL.Query().Get("access_token")); token != "" {
 					authHeader = "Bearer " + token
 				}
