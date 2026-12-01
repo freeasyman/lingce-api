@@ -1043,7 +1043,7 @@ func (s *Store) listStyleTemplates(ctx context.Context, tenantID int64, tplType 
 		       COALESCE(reference_url,''), COALESCE(extracted_style,'{}'::jsonb), created_at
 		FROM content_style_templates
 		WHERE (tenant_id = $1 OR tenant_id = 0) AND ($2 = '' OR type = $2)
-		ORDER BY (tenant_id = $1) DESC, id DESC`,
+		ORDER BY (tenant_id = $1) DESC, COALESCE(NULLIF(extracted_style->>'code', ''), name) ASC, id ASC`,
 		tenantID, tplType)
 	if err != nil {
 		return nil, err
