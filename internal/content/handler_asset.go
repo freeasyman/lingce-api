@@ -94,6 +94,25 @@ func itoa(v int64) string {
 
 // ProxyContentImage 图片代理：dev 桶私有，浏览器直链 403；这里签名后 302 跳转。
 // 只允许 content/ 前缀的自家对象，杜绝代理任意 URL。
+// signOSSURL 把 OSS 私有 bucket 的直链换成本服务签名的临时链接（导出打包用）。
+func (s *Service) signOSSURL(raw string) string {
+	if s.ossClient == nil || strings.TrimSpace(raw) == "" {
+		return raw
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || !strings.Contains(u.Host, "aliyuncs.com") {
+		return raw
+	}
+	key := strings.TrimPrefix(u.Path, "/")
+	if !strings.HasPrefix(key, "content/") {
+		return raw
+	}
+	if signed, err := s.ossClient.GetSignedURL(key, 600); err == nil && signed != "" {
+		return signed
+	}
+	return raw
+}
+
 func (h *Handler) ProxyContentImage(w http.ResponseWriter, r *http.Request) {
 	if _, ok := tenantOf(r); !ok {
 		httputil.WriteUnauthorized(w, "Invalid token")

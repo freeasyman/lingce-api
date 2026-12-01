@@ -33,7 +33,7 @@ func (h *Handler) ExportImagesZip(w http.ResponseWriter, r *http.Request) {
 		httputil.WriteBadRequest(w, "urls is required")
 		return
 	}
-	buf, ok := buildImagesZip(r.Context(), req.URLs)
+	buf, ok := buildImagesZip(r.Context(), req.URLs, h.service.signOSSURL)
 	if !ok {
 		httputil.WriteInternalError(w, "所有图片下载失败")
 		return
@@ -50,7 +50,7 @@ func (h *Handler) ExportImagesZip(w http.ResponseWriter, r *http.Request) {
 }
 
 // buildImagesZip 逐张下载并打包，返回 (zip buffer, 是否至少成功一张)。
-func buildImagesZip(ctx context.Context, urls []string) (*bytes.Buffer, bool) {
+func buildImagesZip(ctx context.Context, urls []string, sign func(string) string) (*bytes.Buffer, bool) {
 	buf := new(bytes.Buffer)
 	zw := zip.NewWriter(buf)
 	client := &http.Client{}
@@ -59,6 +59,9 @@ func buildImagesZip(ctx context.Context, urls []string) (*bytes.Buffer, bool) {
 		u = strings.TrimSpace(u)
 		if u == "" {
 			continue
+		}
+		if sign != nil {
+			u = sign(u)
 		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 		if err != nil {
@@ -205,7 +208,7 @@ func (h *Handler) ExportImagesZipGet(w http.ResponseWriter, r *http.Request) {
 		httputil.WriteBadRequest(w, "Invalid urls json")
 		return
 	}
-	buf, ok := buildImagesZip(r.Context(), urls)
+	buf, ok := buildImagesZip(r.Context(), urls, h.service.signOSSURL)
 	if !ok {
 		httputil.WriteInternalError(w, "所有图片下载失败")
 		return
