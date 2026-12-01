@@ -118,12 +118,14 @@ func (h *Handler) ListInsightsV2(w http.ResponseWriter, r *http.Request) {
 	employeeID, _ := strconv.ParseInt(q.Get("employee_id"), 10, 64)
 	departmentCode := q.Get("department_code")
 	status := q.Get("status")
+	valueLevel := normalizeInsightValueLevel(q.Get("value_level"))
 
 	items, total, employees, departments, err := h.service.store.listInsightsFiltered(r.Context(), tenantID, insightListFilter{
 		Type:           q.Get("type"),
 		EmployeeID:     employeeID,
 		DepartmentCode: departmentCode,
 		Status:         status,
+		ValueLevel:     valueLevel,
 		Limit:          limit,
 		Offset:         offset,
 	})
@@ -835,4 +837,19 @@ func (h *Handler) GetInsightV2(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httputil.WriteSuccess(w, ins)
+}
+
+// normalizeInsightValueLevel 统一价值等级入参：既接受前端用的 high/medium/low，
+// 也接受库里存的中文 高/中/低；无法识别时按「全部」处理。
+func normalizeInsightValueLevel(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "high", "高", "高价值":
+		return "高"
+	case "medium", "mid", "中", "中价值":
+		return "中"
+	case "low", "低", "低价值":
+		return "低"
+	default:
+		return ""
+	}
 }
