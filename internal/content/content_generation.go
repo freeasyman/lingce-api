@@ -591,18 +591,32 @@ func (s *Service) renderContentUserPrompt(ctx context.Context, tenantID, topicID
 	return strings.TrimSpace(result), nil
 }
 
-// publishPackageProperties 发布包（所有形式都要，完整 6 项）。
-func publishPackageProperties(includeCover bool, noCTA bool) map[string]any {
-	props := map[string]any{
-		"copy":           map[string]any{"type": "string"},
-		"tags":           map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-		"pinned_comment": map[string]any{"type": "string"},
-	}
-	required := []string{"copy", "tags", "pinned_comment"}
-	if !noCTA {
-		props["cta"] = map[string]any{"type": "string"}
-		props["publish_time"] = map[string]any{"type": "string"}
-		required = append(required, "cta", "publish_time")
+// publishPackageFields 各形式发布包的字段表（唯一事实源：生成 schema、编辑器、导出都读它）。
+// graphic：小红书图文 = 标题 + 正文 + 标签 + 置顶评论
+// article：公众号 = 正文 + 标签 + 置顶评论 + CTA
+// moments/poster/script/storyboard：正文 + 标签 + 置顶评论
+// 发布时间不属于发布包（进发布计划），任何形式都不再生成 publish_time。
+var publishPackageFields = map[string][]string{
+	"graphic":    {"title", "copy", "tags", "pinned_comment"},
+	"article":    {"copy", "tags", "pinned_comment", "cta"},
+	"moments":    {"copy", "tags", "pinned_comment"},
+	"poster":     {"copy", "tags", "pinned_comment"},
+	"script":     {"copy", "tags", "pinned_comment"},
+	"storyboard": {"copy", "tags", "pinned_comment"},
+}
+
+// publishPackageProperties 按形式的字段表构造发布包 schema。
+func publishPackageProperties(form string, includeCover bool) map[string]any {
+	props := map[string]any{}
+	required := []string{}
+	for _, f := range publishPackageFields[form] {
+		switch f {
+		case "tags":
+			props["tags"] = map[string]any{"type": "array", "items": map[string]any{"type": "string"}}
+		default:
+			props[f] = map[string]any{"type": "string"}
+		}
+		required = append(required, f)
 	}
 	if includeCover {
 		props["cover"] = map[string]any{"type": "string"}
@@ -792,7 +806,7 @@ func buildContentOutputSchema(form string) (*llmgateway.OutputSchema, error) {
 		return nil, fmt.Errorf("unsupported form: %s", form)
 	}
 
-	bodyProps["publish_package"] = publishPackageProperties(hasCover, form == "script" || form == "storyboard" || form == "poster" || form == "moments")
+	bodyProps["publish_package"] = publishPackageProperties(form, hasCover)
 	bodyRequired = append(bodyRequired, "publish_package")
 
 	schema := map[string]any{
