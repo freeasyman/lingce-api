@@ -84,6 +84,7 @@ type StyleCatalogItem struct {
 	Group    string `json:"group,omitempty"`
 	ImageURL string `json:"image_url,omitempty"`
 	NeedRef  bool   `json:"need_ref,omitempty"`
+	Motto    string `json:"motto,omitempty"`
 }
 
 // StylePlan 一套样式组合。
@@ -968,7 +969,7 @@ func (s *Service) LoadStyleCatalog(ctx context.Context, tenantID int64) (*StyleC
 		res.Layouts = append(res.Layouts, StyleCatalogItem{Code: c.Code, Name: c.Name, ImageURL: s.styleRefURL(ctx, &c)})
 	}
 	for _, c := range colors {
-		res.Colors = append(res.Colors, StyleCatalogItem{Code: c.Code, Name: c.Name, NameEN: c.NameEN, ImageURL: s.styleRefURL(ctx, &c)})
+		res.Colors = append(res.Colors, StyleCatalogItem{Code: c.Code, Name: c.Name, NameEN: c.NameEN, ImageURL: s.styleRefURL(ctx, &c), Motto: c.Motto})
 	}
 	return res, nil
 }
