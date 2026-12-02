@@ -46,19 +46,17 @@ table{width:100%;border-collapse:collapse;margin:3mm 0;font-size:9pt;page-break-
 th,td{border:0.4pt solid #D8D4E4;padding:1.6mm 2mm;text-align:left;vertical-align:top}
 th{background:#F7F5FC;font-weight:600}
 .cover{page:cover;width:210mm;height:297mm;position:relative;overflow:hidden;background:#fbfcfa;page-break-after:always}
-.cover .title{position:absolute;top:84mm;left:0;width:100%;text-align:center;font-family:'Source Han Serif CN',serif;font-weight:700;font-size:33pt;letter-spacing:.02em}
-.cover .org{position:absolute;top:106mm;left:0;width:100%;text-align:center;font-size:11pt;font-weight:600;letter-spacing:.14em}
-.cover .sub{position:absolute;top:116mm;left:0;width:100%;text-align:center;color:#6E6A87;font-size:10pt;letter-spacing:.08em}
-.cover .rule{position:absolute;top:134mm;left:calc(50% - 15mm);width:30mm;height:2px;background:#BC1F9D}
+.cover .title{position:absolute;top:62mm;left:0;width:100%;text-align:center;font-family:'Source Han Serif CN',serif;font-weight:700;font-size:33pt;letter-spacing:.02em}
+.cover .org{position:absolute;top:86mm;left:0;width:100%;text-align:center;font-size:11pt;font-weight:600;letter-spacing:.14em}
+.cover .sub{position:absolute;top:95mm;left:0;width:100%;text-align:center;color:#6E6A87;font-size:10pt;letter-spacing:.08em}
+.cover .rule{position:absolute;top:110mm;left:calc(50% - 15mm);width:30mm;height:2px;background:#BC1F9D}
+.cover .meta{position:absolute;top:118mm;left:0;width:100%;text-align:center;font-size:11pt;letter-spacing:.14em}
+.cover .adv{position:absolute;top:129mm;left:0;width:100%;text-align:center;color:#6E6A87;font-size:9.5pt;letter-spacing:.06em}
 .cover .slab{position:absolute;inset:0;z-index:0}
 .cover .slab .fill{position:absolute;inset:0;background:#2A2447;clip-path:polygon(0 100%,0 77%,100% 31%,100% 100%)}
 .cover .slab .mag{position:absolute;inset:0;background:#BC1F9D;clip-path:polygon(0 77%,100% 31%,100% 33%,0 79%)}
 .cover .slab .ind{position:absolute;inset:0;background:#4B4284;clip-path:polygon(0 82%,100% 36%,100% 100%,0 100%);opacity:.55}
 .cover .sign{position:absolute;right:16mm;bottom:17mm;color:#fff;font-family:'Source Han Serif CN',serif;font-weight:600;font-size:13pt;letter-spacing:.1em;z-index:2}
-.cover .foot{position:absolute;left:0;bottom:0;width:100%;height:31mm;background:#fbfcfa;z-index:2;border-top:1px solid #ECEAF3}
-.cover .foot .dates{position:absolute;left:24mm;top:7mm;font-size:10.5pt;color:#2A2447;letter-spacing:.04em}
-.cover .foot .adv{position:absolute;left:24mm;top:15mm;font-size:10pt;color:#6E6A87;letter-spacing:.06em}
-.cover .foot .brand{position:absolute;right:24mm;top:15mm;font-family:'Source Han Serif CN',serif;font-weight:600;font-size:12pt;color:#2A2447;letter-spacing:.1em}
 .showcase{page-break-inside:avoid;margin:6mm 0}
 .showcase h1{font-family:'Source Han Serif CN',serif;font-weight:700;font-size:17pt;color:#2A2447;margin:8mm 0 5mm}
 .showcase-lead{color:#6E6A87;font-size:9.5pt}
@@ -67,9 +65,15 @@ th{background:#F7F5FC;font-weight:600}
 .showcase-quote{font-size:9.5pt;margin-top:1.2mm;color:#8A85A0}
 .showcase-hook{font-size:10pt;font-weight:600;color:#2A2447;margin-top:1.2mm}
 .back{page:back;width:210mm;height:297mm;background:#2A2447;color:#fff;position:relative;page-break-before:always}
-.back .name{position:absolute;top:120mm;left:0;width:100%;text-align:center;font-family:'Source Han Serif CN',serif;font-size:22pt;letter-spacing:.28em}
-.back .rule{position:absolute;top:150mm;left:calc(50% - 14mm);width:28mm;height:0.7pt;background:#BC1F9D}
-.back .advisor{position:absolute;top:170mm;left:0;width:100%;text-align:center;font-size:10pt;line-height:2}
+.back .inner{position:absolute;top:112mm;left:0;width:100%;text-align:center}
+.back .name{font-family:'Source Han Serif CN',serif;font-size:20pt;font-weight:700;letter-spacing:.24em;color:#fff}
+.back .rule{margin:11mm auto 9mm;width:26mm;height:.7pt;background:#BC1F9D}
+.back .aline{font-size:10pt;color:#E6E2F0;letter-spacing:.06em;margin-bottom:3mm}
+.back .aline .sep{display:inline-block;width:6mm}
+.back .aname2{font-family:'Source Han Serif CN',serif;font-size:16pt;letter-spacing:.2em;color:#fff;margin-bottom:0}
+.back .aphone{font-size:11pt;color:#D8D4E8;letter-spacing:.08em;font-variant-numeric:tabular-nums}
+.back .disclaimer{position:absolute;bottom:10mm;left:0;width:100%;text-align:center;font-size:8pt;color:#8F89A8;letter-spacing:.04em}
+.disclaimer-top{margin:0 20mm 8mm;text-align:center;font-size:8.5pt;color:#8F89A8;letter-spacing:.05em;line-height:1.7}
 `
 
 // ShowcaseSet 三个体验段的展台条目。
@@ -122,23 +126,13 @@ func (r *Renderer) buildHTML(cover Cover, chapters map[string]string, sc Showcas
 	fmt.Fprintf(&b, `<div class="title">%s</div>`, esc(title))
 	fmt.Fprintf(&b, `<div class="org">%s</div><div class="sub">%s</div>`, esc(orgName), esc(subtitle))
 	b.WriteString(`<div class="rule"></div>`)
-	b.WriteString(`<div class="foot">`)
 	if dateText != "" {
-		fmt.Fprintf(&b, `<div class="dates">观察期：%s</div>`, esc(dateText))
+		fmt.Fprintf(&b, `<div class="meta">%s</div>`, esc(dateText))
 	}
-	adv := strings.TrimSpace(cover.AdvisorName)
-	phone := strings.TrimSpace(cover.AdvisorPhone)
-	if adv != "" || phone != "" {
-		parts := "专属顾问："
-		if adv != "" {
-			parts += esc(adv)
-		}
-		if phone != "" {
-			parts += "　联系电话：" + esc(phone)
-		}
-		fmt.Fprintf(&b, `<div class="adv">%s</div>`, parts)
-	}
-	b.WriteString(`<div class="brand">灵策智能医疗</div></div></div>`)
+	b.WriteString(`<div class="sign">灵策智能医疗</div></div>`)
+
+	// 正文顶部免责声明（固定文案，无引用样式）
+	b.WriteString(`<div class="disclaimer-top">本报告由灵策智能系统基于观察期内的沟通录音自动生成，仅供参考，不构成医疗或经营决策建议</div>`)
 
 	// 正文
 	heads := map[string]string{
@@ -182,12 +176,18 @@ func (r *Renderer) buildHTML(cover Cover, chapters map[string]string, sc Showcas
 	}
 
 	// 封底
-	b.WriteString(`<div class="back"><div class="name">灵策智能医疗</div><div class="rule"></div>`)
-	advisor := strings.TrimSpace(strings.TrimSpace(cover.AdvisorName) + "　" + strings.TrimSpace(cover.AdvisorPhone))
-	if advisor != "" {
-		fmt.Fprintf(&b, `<div class="advisor">您的专属顾问　%s</div>`, esc(advisor))
+	b.WriteString(`<div class="back"><div class="inner">`)
+	b.WriteString(`<div class="name">灵策智能医疗</div><div class="rule"></div>`)
+	advName := strings.TrimSpace(cover.AdvisorName)
+	advPhone := strings.TrimSpace(cover.AdvisorPhone)
+	b.WriteString(`<div class="aline">专属顾问</div>`)
+	if advName != "" {
+		fmt.Fprintf(&b, `<div class="aname2">%s</div>`, esc(advName))
 	}
-	b.WriteString(`</div></body></html>`)
+	if advPhone != "" {
+		fmt.Fprintf(&b, `<div class="aphone">%s</div>`, esc(advPhone))
+	}
+	b.WriteString(`</div><div class="disclaimer">本报告由灵策智能系统自动生成，仅供参考，不构成医疗或经营决策建议</div></div></body></html>`)
 	return b.String()
 }
 

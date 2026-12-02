@@ -599,7 +599,14 @@ func (s *Service) Render(ctx context.Context, tenantID, id int64, operator *int6
 		cover.AdvisorPhone = advisorPhone
 	}
 	if cover.DateText == "" {
-		cover.DateText = snapshot
+		// 封面只写生成日期（不写统计周期）
+		if t, err := time.Parse("2006-01-02 15:04", snapshot); err == nil {
+			cover.DateText = fmt.Sprintf("%d年%d月%d日", t.Year(), int(t.Month()), t.Day())
+		} else if t, err := time.Parse("2006-01-02", snapshot); err == nil {
+			cover.DateText = fmt.Sprintf("%d年%d月%d日", t.Year(), int(t.Month()), t.Day())
+		} else {
+			cover.DateText = rep.CreatedAt.Format("2006年1月2日")
+		}
 	}
 	// 三个体验段展台：渲染时从库中取勾选条目，逐字排版（不经过模型）
 	from, to := rep.PeriodFrom.Format("2006-01-02"), rep.PeriodTo.Format("2006-01-02")
