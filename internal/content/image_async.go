@@ -43,6 +43,10 @@ func (s *Service) generateImageAsync(ctx context.Context, tenantID, contentID in
 	}
 }
 
+// imageGenerateTimeout 单张生图的硬超时。provider 正常 40–120 秒，慢的时候 150 秒以上，
+// 网关侧上限是 300 秒；这里取 200 秒，既不误杀慢但成功的请求，也不会无限等。
+const imageGenerateTimeout = 200 * time.Second
+
 // GenerateImageAsync 触发后台生成单张内容图片，立即返回，不阻塞请求。
 func (h *Handler) GenerateImageAsync(w http.ResponseWriter, r *http.Request) {
 	tenantID, ok := tenantOf(r)
@@ -114,7 +118,7 @@ func (s *Service) generateImagesAsync(ctx context.Context, tenantID, contentID i
 		if strings.TrimSpace(prompt) == "" {
 			continue
 		}
-		imgCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
+		imgCtx, cancel := context.WithTimeout(ctx, imageGenerateTimeout)
 		urls, err := s.GenerateCardImage(imgCtx, tenantID, prompt, referenceImage, logoURL, qrURL, 1, size)
 		cancel()
 		if err != nil {
