@@ -91,7 +91,8 @@ func (s *InsightSelector) Candidates(ctx context.Context, tenantID int64, from, 
 		JOIN recordings r ON r.id = i.recording_id
 		WHERE i.tenant_id=$1 AND r.deleted_at IS NULL
 		  AND COALESCE(r.recorded_at, r.created_at) >= $2::date AND COALESCE(r.recorded_at, r.created_at) < $3::date
-		  AND COALESCE(r.is_demo,false) = false`,
+		  AND COALESCE(r.is_demo,false) = false
+		ORDER BY i.id DESC LIMIT 1000`,
 		tenantID, from, to)
 	if err != nil {
 		return nil, err
