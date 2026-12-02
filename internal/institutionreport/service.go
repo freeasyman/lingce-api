@@ -437,6 +437,7 @@ func (s *Service) runGeneration(ctx context.Context, tenantID int64, rep *Report
 func (s *Service) qaAsync(ctx context.Context, tenantID int64, system string, chapters map[string]string, reportID int64) {
 	go func() {
 		bg := context.Background()
+		_ = s.store.EnsureJob(bg, reportID, "qa")
 		_ = s.store.StartJob(bg, reportID, "qa")
 		qa, err := s.runQA(bg, tenantID, system, chapters)
 		if err == nil {
@@ -834,10 +835,16 @@ func parseQA(raw string) map[string]any {
 	if err := dec.Decode(&parsed); err != nil {
 		return nil
 	}
-	if _, ok := parsed["sentences"]; !ok {
-		return nil
+	if _, ok := parsed["sentences"]; ok {
+		return parsed
 	}
-	return parsed
+	// 新格式（只报问题）：unsourced/conflicts/violations/structure/fixes/summary
+	for _, k := range []string{"unsourced", "conflicts", "violations", "structure", "fixes", "summary"} {
+		if _, ok := parsed[k]; ok {
+			return parsed
+		}
+	}
+	return nil
 }
 
 // reusedQuote 找出本章是否复用了其它章节里出现过的长引语。
