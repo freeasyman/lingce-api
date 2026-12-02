@@ -417,7 +417,7 @@ const styleRecommendFallbackSystem = `你是医疗新媒体视觉总监。根据
 推荐理由要具体，说明该画风的笔触/质感与该配色的情绪如何传达这条内容。
 只返回 JSON，不要解释。`
 
-const styleRecommendFallbackUser = `【形式】{{form}}（poster=海报 / card=图文卡 / moments=朋友圈）
+const styleRecommendFallbackUser = `【形式】{{form}}（graphic=图文卡 / article=公众号文章 / poster=知识海报 / moments=朋友圈 / script=口播稿 / storyboard=分镜）
 【图位数量】{{count}}
 【文稿内容】
 {{copy_block}}
@@ -430,7 +430,8 @@ const styleRecommendFallbackUser = `【形式】{{form}}（poster=海报 / card=
 {"candidates":[{"style":"画风编号","style_name":"画风中文名","color":"配色编号","color_name":"配色中文名","layout":"版式编号或空字符串","layout_name":"版式中文名或空字符串","reason":"一句具象化理由"}]}
 要求：
 1. candidates 必须返回 3 个不同组合，第一个是最推荐的；
-2. 海报(poster)/朋友圈(moments) 的 layout 必须为空字符串；图文卡(card) 必须给 layout；
+2. graphic（图文卡）/ article（文章）/ poster（海报）/ moments（朋友圈）必须给 layout，且必须来自上面的【版式候选】；
+   只有候选集里没有【版式候选】时（分镜/口播）才允许 layout 为空字符串；
 3. 编号必须来自上面的候选集，不得自造；不得使用"排除"里的组合。`
 
 const stylePromptsFallbackSystem = `你是医疗新媒体视觉总监兼生图提示词工程师。按给定的画风、配色、版式，为每张图写出可直接送入图片模型的完整提示词。
@@ -594,9 +595,13 @@ func parseStylePlans(obj map[string]any, all []StyleCandidate, form string) []St
 		if formUsesLayout(form) {
 			layout := resolveLayoutCandidate(layouts, plan.LayoutCode, plan.LayoutName)
 			if layout == nil {
-				continue
+				// 版式没解析出来只降级为"自动版式"，不整条丢弃（否则候选被清空 → 500）
+				slog.Warn("style plan layout unresolved, fallback to auto",
+					"form", form, "layout_raw", plan.LayoutCode, "layout_name", plan.LayoutName)
+				plan.LayoutCode, plan.LayoutName = "", ""
+			} else {
+				plan.LayoutCode, plan.LayoutName = layout.Code, layout.Name
 			}
-			plan.LayoutCode, plan.LayoutName = layout.Code, layout.Name
 		} else {
 			plan.LayoutCode, plan.LayoutName = "", ""
 		}
@@ -629,6 +634,17 @@ func resolveLayoutCandidate(pool []StyleCandidate, code, name string) *StyleCand
 func resolveCandidate(pool []StyleCandidate, code, name string) *StyleCandidate {
 	code = strings.TrimSpace(code)
 	name = strings.TrimSpace(name)
+	// 模型常写成 "SC-025（漫画型社媒卡）" / "SC-025 (漫画型社媒卡)"：拆成 code + name 再匹配
+	if code != "" {
+		if i := strings.IndexAny(code, "（("); i > 0 {
+			inner := strings.TrimRight(code[i:], "）) ")
+			inner = strings.TrimLeft(inner, "（( ")
+			if name == "" {
+				name = strings.TrimSpace(inner)
+			}
+			code = strings.TrimSpace(code[:i])
+		}
+	}
 	if code != "" {
 		for i := range pool {
 			if strings.EqualFold(pool[i].Code, code) {
