@@ -1,6 +1,7 @@
 package content
 
 import (
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/url"
@@ -95,6 +96,29 @@ func itoa(v int64) string {
 // ProxyContentImage 图片代理：dev 桶私有，浏览器直链 403；这里签名后 302 跳转。
 // 只允许 content/ 前缀的自家对象，杜绝代理任意 URL。
 // signOSSURL 把 OSS 私有 bucket 的直链换成本服务签名的临时链接（导出打包用）。
+// signOSSURLWithExpiry 与 signOSSURL 相同，但指定有效期（秒）。
+// 用于"复制到公众号"：微信编辑器要抓外链图，必须给足有效期（默认 2 小时）。
+func (s *Service) signOSSURLWithExpiry(raw string, expires int64) string {
+	if s.ossClient == nil || strings.TrimSpace(raw) == "" {
+		return raw
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || !strings.Contains(u.Host, "aliyuncs.com") {
+		return raw
+	}
+	key := strings.TrimPrefix(u.Path, "/")
+	if !strings.HasPrefix(key, "content/") {
+		return raw
+	}
+	if expires <= 0 {
+		expires = 7200
+	}
+	if signed, err := s.ossClient.GetSignedURL(key, expires); err == nil && signed != "" {
+		return signed
+	}
+	return raw
+}
+
 func (s *Service) signOSSURL(raw string) string {
 	if s.ossClient == nil || strings.TrimSpace(raw) == "" {
 		return raw
@@ -152,4 +176,25 @@ func (h *Handler) ProxyContentImage(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", ct)
 	}
 	_, _ = io.Copy(w, resp.Body)
+}
+
+// SignContentURLs 把内容图片 URL 换成可公网访问的临时签名链接（复制到公众号时用）。
+func (h *Handler) SignContentURLs(w http.ResponseWriter, r *http.Request) {
+	if _, ok := tenantOf(r); !ok {
+		httputil.WriteUnauthorized(w, "Invalid token")
+		return
+	}
+	var req struct {
+		URLs    []string `json:"urls"`
+		Expires int64    `json:"expires"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.URLs) == 0 {
+		httputil.WriteBadRequest(w, "urls are required")
+		return
+	}
+	out := make([]string, 0, len(req.URLs))
+	for _, u := range req.URLs {
+		out = append(out, h.service.signOSSURLWithExpiry(u, req.Expires))
+	}
+	httputil.WriteSuccess(w, map[string]any{"urls": out})
 }
