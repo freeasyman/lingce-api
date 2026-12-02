@@ -385,6 +385,13 @@ func (s *Service) runGeneration(ctx context.Context, tenantID int64, rep *Report
 				chapterPack = pack[:strings.Index(pack, "### 录音")] + sections[rid]
 			}
 		}
+		if strings.HasPrefix(ch, "case_") {
+			numCN := "一"
+			if strings.HasSuffix(ch, "2") {
+				numCN = "二"
+			}
+			chapterTask = task + fmt.Sprintf("\n\n第一行必须写小节标题：### 案例%s：<对句标题>（≤22 字，判断+代价）\n允许全章 1–2 处 **加粗**（关键数字或代价句）。\n", numCN)
+		}
 		if strings.HasPrefix(ch, "finding_") && len(issues) > 0 {
 			idx := int(ch[len(ch)-1] - '1')
 			if idx >= 0 && idx < len(issues) {
@@ -423,6 +430,13 @@ func (s *Service) runGeneration(ctx context.Context, tenantID int64, rep *Report
 			if idx >= 0 && idx < len(issues) {
 				md = forceFindingTitle(md, ch[len("finding_"):], issues[idx].Title)
 			}
+		}
+		if strings.HasPrefix(ch, "case_") {
+			numCN := "一"
+			if strings.HasSuffix(ch, "2") {
+				numCN = "二"
+			}
+			md = forceCaseTitle(md, numCN)
 		}
 		_ = s.store.SetChapter(ctx, rep.ID, ch, md)
 		chapters[ch] = md
@@ -808,6 +822,41 @@ func stripThesisLead(md string) string {
 }
 
 // parseQA 解析质检 JSON（模型可能夹带说明文字，取第一个完整对象）。
+// forceCaseTitle 保证案例章第一行是「### 案例X：<标题>」；没有标题就用首句兜底。
+func forceCaseTitle(md, numCN string) string {
+	lines := strings.Split(md, "\n")
+	firstIdx := -1
+	for i, line := range lines {
+		t := strings.TrimSpace(line)
+		if t == "" || strings.HasPrefix(t, "<!--") {
+			continue
+		}
+		firstIdx = i
+		break
+	}
+	if firstIdx < 0 {
+		return md
+	}
+	first := strings.TrimSpace(lines[firstIdx])
+	if strings.HasPrefix(first, "### ") {
+		return md
+	}
+	title := strings.TrimSpace(first)
+	title = strings.TrimPrefix(title, "## ")
+	title = strings.TrimPrefix(title, "# ")
+	if strings.HasPrefix(title, "案例") {
+		// 已是「案例一：…」这种纯文本标题，补上 ### 即可
+		lines[firstIdx] = "### " + title
+		return strings.Join(lines, "\n")
+	}
+	title = strings.TrimSuffix(title, "。")
+	if r := []rune(title); len(r) > 22 {
+		title = string(r[:22])
+	}
+	lines[firstIdx] = fmt.Sprintf("### 案例%s：%s\n\n%s", numCN, title, lines[firstIdx])
+	return strings.Join(lines, "\n")
+}
+
 func parseQA(raw string) map[string]any {
 	raw = strings.TrimSpace(raw)
 	if strings.HasPrefix(raw, "```") {
