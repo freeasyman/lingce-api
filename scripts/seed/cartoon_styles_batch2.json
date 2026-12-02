@@ -1,0 +1,62 @@
+[
+ {
+  "code": "FB-021",
+  "name": "复古暖调儿童绘本",
+  "name_en": "Charming Vintage Storybook Illustration",
+  "traits": "复古暖调手绘儿童绘本插画风、质感蜡笔与彩铅颗粒肌理、松弛粗糙的墨水轮廓线、夸张生动的大眼睛与古怪可爱角色造型、复古纸本留边边框、明亮温暖的欧式复古动画叙事感。"
+ },
+ {
+  "code": "FB-023",
+  "name": "水彩贴纸卡通",
+  "name_en": "Whimsical Watercolor Die-Cut Sticker Cartoon",
+  "traits": "手绘水彩贴纸风、圆形模切与干净白边边框、明亮灵动的大眼睛与微卷发丝、温润水彩与不透明水粉质感、治愈可爱的现代儿童插画与潮玩贴纸美学。"
+ },
+ {
+  "code": "FB-026",
+  "name": "温暖水粉彩铅绘本",
+  "name_en": "Warm Gouache & Colored Pencil Storybook Character",
+  "traits": "温暖水粉与彩色铅笔手绘绘本风、细腻柔和的铅笔颗粒质感与排线肌理、圆润饱满的卡通面部轮廓、大黑框眼镜与可爱红鼻头、治愈温馨的现代儿童插画质感。"
+ },
+ {
+  "code": "FB-018",
+  "name": "欧洲清线漫画人物",
+  "name_en": "European Clear-Line Adventure Figure",
+  "traits": "欧洲清线漫画语言、整洁闭合轮廓、平涂配色、人物可读性极高；造型简洁、动作明确，脸部结构控制在少量特征之内，带轻冒险叙事感，避免直接滑向某个经典固定角色。"
+ },
+ {
+  "code": "FB-016",
+  "name": "速写夸张人物卡通",
+  "name_en": "Expressive Character Sketch Cartoon",
+  "traits": "速写式手绘线条、夸张但亲切的人物表演、清楚外轮廓与鲜明性格；脸部结构简化，眉眼嘴主导情绪，动作有动画草图般弹性和节奏，适合做高人格角色，避免过度逼近具体作者角色设计。"
+ },
+ {
+  "code": "FC-031",
+  "name": "现代复古橡皮管卡通",
+  "name_en": "Modern Retro Rubber-Hose Cartoon Illustration",
+  "traits": "灵感来自美式现代复古 Rubber-Hose 插画风格。但整体更加现代、明亮、干净、可爱。角色采用圆润、简洁、夸张的卡通造型，四肢像柔软的橡皮管一样自然弯曲和延伸，弱化真实关节与人体结构，让动作更自由、更有节奏感。整体以粗而流畅的黑色轮廓线"
+ },
+ {
+  "code": "FE-036",
+  "name": "新国风冷幽默萌宠",
+  "name_en": "Chinese Pet Deadpan Cartoon",
+  "traits": "新国风冷幽默萌系手绘、纸上手绘墨线停顿笔压、透明国画水色叠染与纸纹肌理、留白透气、诙谐解构的轻中式日常趣味。"
+ },
+ {
+  "code": "FF-001",
+  "name": "风格化3D卡通",
+  "name_en": "Stylized 3D Cartoon Personality",
+  "traits": "奇想风格化3D卡通美学、夸张头身比例、富有表现力的大眼、独特剪影轮廓与精细触感材质纹理；具有现代动画长片质感。"
+ },
+ {
+  "code": "FF-003",
+  "name": "羊毛毡定格人偶",
+  "name_en": "Tactile Felt & Knitted 3D Puppet",
+  "traits": "定格动画微缩实体质感、温润质朴的手工羊毛毡与微毛绒纤维肌理、童趣复古粉彩低饱和色系、柔和漫射影棚柔光。"
+ },
+ {
+  "code": "FF-008",
+  "name": "毛绒玩具3D角色",
+  "name_en": "Fuzzy Plush Toy 3D Character",
+  "traits": "蓬松柔软的雪尼尔毛绒纤维触感、明快马卡龙粉彩配色、圆润几何微缩体块感、温和无影柔光照明、潮流艺术玩具立体质感。"
+ }
+]
