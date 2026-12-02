@@ -3,6 +3,7 @@ package institutionreport
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -81,13 +82,51 @@ func (g *Generator) DataPackSections(ctx context.Context, tenantID int64, from, 
 
 	fmt.Fprintf(&b, "## 基础指标（仅统计观察期内）\n\n- 接诊录音：%d 通，总时长 %d 分钟\n- 其中已完成转写：%d 通；已完成分析：%d 通\n- 本期回访任务：%d 条\n- 本期灵感：%d 条\n- 候选问题：%d 条\n- 本期合规预警：%d 次（AI 识别、待人工核实）\n- 客户总数：%d 名；随访记录：%d 次\n\n",
 		n, dur/60, transcribed, analyzed, tasks, insights, questions, risks, customers, followups)
+	// 灵感类型分布（归一化后）与价值计数
+	b.WriteString("## 灵感盘点（本期，按所属录音时间统计）\n\n")
+	rows, err := g.pool.Query(ctx, `SELECT type, count(*), count(*) FILTER (WHERE payload->>'value_level'='高'),
+		count(*) FILTER (WHERE payload->>'value_level'='中')
+		FROM content_insights i JOIN recordings r ON r.id = i.recording_id
+		WHERE i.tenant_id=$1 AND COALESCE(r.recorded_at, r.created_at) >= $2 AND COALESCE(r.recorded_at, r.created_at) < $3
+		  AND COALESCE(r.is_demo,false)=false
+		GROUP BY type ORDER BY count(*) DESC`, tenantID, from, to)
+	if err == nil {
+		dist := map[string][3]int{}
+		total, high, mid := 0, 0, 0
+		for rows.Next() {
+			var t string
+			var c, h, m int
+			if rows.Scan(&t, &c, &h, &m) == nil {
+				nt := normalizeInsightType(t)
+				d := dist[nt]
+				d[0] += c
+				d[1] += h
+				d[2] += m
+				dist[nt] = d
+			}
+		}
+		rows.Close()
+		keys := make([]string, 0, len(dist))
+		for k := range dist {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			d := dist[k]
+			total += d[0]
+			high += d[1]
+			mid += d[2]
+			fmt.Fprintf(&b, "- %s：%d 条（高价值 %d / 中价值 %d）\n", k, d[0], d[1], d[2])
+		}
+		fmt.Fprintf(&b, "\n合计：灵感 %d 条，其中高价值 %d 条、中价值 %d 条；已发布 0 条。\n\n", total, high, mid)
+	}
 	if transcribed < n {
 		fmt.Fprintf(&b, "> 数据完备性提示：本期 %d 通录音中，%d 通无有效转写，%d 通未完成分析。报告中涉及这些录音的判断只能基于已有转写，缺失部分不要臆测。\n\n",
 			n, n-transcribed, n-analyzed)
 	}
 
 	b.WriteString("## 合规预警\n\n")
-	rows, err := g.pool.Query(ctx, `SELECT rule_code, evidence::text FROM compliance_findings f
+	rows, err = g.pool.Query(ctx, `SELECT rule_code, evidence::text FROM compliance_findings f
 		WHERE f.tenant_id=$1
 		  AND EXISTS (SELECT 1 FROM recordings r2 WHERE r2.id::text=f.source_id
 			AND COALESCE(r2.recorded_at, r2.created_at) >= $2 AND COALESCE(r2.recorded_at, r2.created_at) < $3)
@@ -180,6 +219,8 @@ func ChapterHint(chapter string) string {
 	switch chapter {
 	case "basics":
 		return "写数据基础：1–2 段，80–160 字，只陈述事实；若数据包给了数据完备性提示（无转写/未分析的通数），必须如实写出，不得省略。"
+	case "insight_review":
+		return "写「获客先锋·评述」：350–550 字。先定量总账（本期灵感 N 条、高价值 M 条、类型分布、已发布 0 条），再多平台叙事（朋友圈/海报/图文/短视频/公众号，用户主动刷这些平台；AI 回答只是其中一条渠道，一句话带过），结尾一句钩子。禁止复述或改写「入选灵感」里的原话，引用用指代（如“展台里那条『薄不等于轻』”）；展台由系统自动排版在你这段之后；结尾不要写"下面就是展台"之类的过渡句，直接收束。"
 	case "holes":
 		return "写“这些发现，分别该怎么应对”：一段归类 + 一张表 + 一段收尾。"
 	case "products":
@@ -229,4 +270,26 @@ func orNone(s string) string {
 		return "未设置"
 	}
 	return s
+}
+
+// normalizeInsightType 老英文类型归一化（与选材一致，仅统计用）。
+func normalizeInsightType(t string) string {
+	switch strings.ToLower(strings.TrimSpace(t)) {
+	case "question":
+		return "问题"
+	case "concern", "objection":
+		return "顾虑"
+	case "scene":
+		return "共鸣场景"
+	case "aha":
+		return "认知瞬间"
+	case "quote":
+		return "金句"
+	case "conversion":
+		return "认知瞬间"
+	case "exercise_guide":
+		return "医生讲解"
+	default:
+		return t
+	}
 }

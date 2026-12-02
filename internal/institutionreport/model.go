@@ -17,6 +17,7 @@ const (
 var Chapters = []string{
 	"basics",
 	"finding_1", "finding_2", "finding_3", "finding_4", "finding_5",
+	"insight_review",
 	"case_1", "case_2",
 	"holes", "products", "closing",
 }

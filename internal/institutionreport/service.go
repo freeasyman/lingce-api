@@ -280,7 +280,7 @@ func (s *Service) runGeneration(ctx context.Context, tenantID int64, rep *Report
 	for i := range issues {
 		expected = append(expected, fmt.Sprintf("finding_%d", i+1))
 	}
-	expected = append(expected, "case_1", "case_2", "holes", "products", "closing", "qa")
+	expected = append(expected, "insight_review", "case_1", "case_2", "holes", "products", "closing", "qa")
 	_ = s.store.PrepareJobs(ctx, rep.ID, expected)
 
 	chapters := map[string]string{}
