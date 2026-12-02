@@ -50,12 +50,15 @@ th{background:#F7F5FC;font-weight:600}
 .cover .org{position:absolute;top:106mm;left:0;width:100%;text-align:center;font-size:11pt;font-weight:600;letter-spacing:.14em}
 .cover .sub{position:absolute;top:116mm;left:0;width:100%;text-align:center;color:#6E6A87;font-size:10pt;letter-spacing:.08em}
 .cover .rule{position:absolute;top:134mm;left:calc(50% - 15mm);width:30mm;height:2px;background:#BC1F9D}
-.cover .meta{position:absolute;top:143mm;left:0;width:100%;text-align:center;font-size:11pt;letter-spacing:.14em}
 .cover .slab{position:absolute;inset:0;z-index:0}
 .cover .slab .fill{position:absolute;inset:0;background:#2A2447;clip-path:polygon(0 100%,0 77%,100% 31%,100% 100%)}
 .cover .slab .mag{position:absolute;inset:0;background:#BC1F9D;clip-path:polygon(0 77%,100% 31%,100% 33%,0 79%)}
 .cover .slab .ind{position:absolute;inset:0;background:#4B4284;clip-path:polygon(0 82%,100% 36%,100% 100%,0 100%);opacity:.55}
 .cover .sign{position:absolute;right:16mm;bottom:17mm;color:#fff;font-family:'Source Han Serif CN',serif;font-weight:600;font-size:13pt;letter-spacing:.1em;z-index:2}
+.cover .foot{position:absolute;left:0;bottom:0;width:100%;height:31mm;background:#fbfcfa;z-index:2;border-top:1px solid #ECEAF3}
+.cover .foot .dates{position:absolute;left:24mm;top:7mm;font-size:10.5pt;color:#2A2447;letter-spacing:.04em}
+.cover .foot .adv{position:absolute;left:24mm;top:15mm;font-size:10pt;color:#6E6A87;letter-spacing:.06em}
+.cover .foot .brand{position:absolute;right:24mm;top:15mm;font-family:'Source Han Serif CN',serif;font-weight:600;font-size:12pt;color:#2A2447;letter-spacing:.1em}
 .showcase{page-break-inside:avoid;margin:6mm 0}
 .showcase h1{font-family:'Source Han Serif CN',serif;font-weight:700;font-size:17pt;color:#2A2447;margin:8mm 0 5mm}
 .showcase-lead{color:#6E6A87;font-size:9.5pt}
@@ -119,8 +122,23 @@ func (r *Renderer) buildHTML(cover Cover, chapters map[string]string, sc Showcas
 	fmt.Fprintf(&b, `<div class="title">%s</div>`, esc(title))
 	fmt.Fprintf(&b, `<div class="org">%s</div><div class="sub">%s</div>`, esc(orgName), esc(subtitle))
 	b.WriteString(`<div class="rule"></div>`)
-	fmt.Fprintf(&b, `<div class="meta">%s</div>`, esc(dateText))
-	b.WriteString(`<div class="sign">灵策智能医疗</div></div>`)
+	b.WriteString(`<div class="foot">`)
+	if dateText != "" {
+		fmt.Fprintf(&b, `<div class="dates">观察期：%s</div>`, esc(dateText))
+	}
+	adv := strings.TrimSpace(cover.AdvisorName)
+	phone := strings.TrimSpace(cover.AdvisorPhone)
+	if adv != "" || phone != "" {
+		parts := "专属顾问："
+		if adv != "" {
+			parts += esc(adv)
+		}
+		if phone != "" {
+			parts += "　联系电话：" + esc(phone)
+		}
+		fmt.Fprintf(&b, `<div class="adv">%s</div>`, parts)
+	}
+	b.WriteString(`<div class="brand">灵策智能医疗</div></div></div>`)
 
 	// 正文
 	heads := map[string]string{
