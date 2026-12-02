@@ -1,6 +1,7 @@
 package content
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 )
@@ -204,5 +205,22 @@ func TestStyleFeatureFlag(t *testing.T) {
 	svc.SetStyleEnabledTenants("*")
 	if !svc.styleFeatureEnabled(6) {
 		t.Fatal("全开失效")
+	}
+}
+
+func TestStyleCatalogEmptyCollectionsSerializeAsArrays(t *testing.T) {
+	c := newStyleCatalog(true)
+	b, err := json.Marshal(c)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	got := string(b)
+	for _, field := range []string{`"styles":[]`, `"layouts":[]`, `"colors":[]`} {
+		if !strings.Contains(got, field) {
+			t.Fatalf("expected %s in %s", field, got)
+		}
+	}
+	if strings.Contains(got, `"styles":null`) || strings.Contains(got, `"layouts":null`) || strings.Contains(got, `"colors":null`) {
+		t.Fatalf("empty catalog must not contain null arrays: %s", got)
 	}
 }

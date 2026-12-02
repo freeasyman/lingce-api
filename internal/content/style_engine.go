@@ -14,8 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"unicode/utf8"
 	"time"
+	"unicode/utf8"
 
 	"github.com/freeasyman/lingce-api/pkg/llmgateway"
 )
@@ -73,7 +73,7 @@ type StyleCandidate struct {
 
 // StyleCatalog 候选池（前端「自己组合」用）。
 type StyleCatalog struct {
-	Enabled bool             `json:"enabled"`
+	Enabled bool               `json:"enabled"`
 	Styles  []StyleCatalogItem `json:"styles"`
 	Layouts []StyleCatalogItem `json:"layouts"`
 	Colors  []StyleCatalogItem `json:"colors"`
@@ -243,15 +243,15 @@ func (s *Service) loadStyleCandidates(ctx context.Context, tenantID int64) ([]St
 		}
 		cand := StyleCandidate{ID: t.ID, Type: t.Type, Name: t.Name, ReferenceURL: t.ReferenceURL}
 		var meta struct {
-			Code     string `json:"code"`
-			NameEN   string `json:"name_en"`
-			Traits   string `json:"traits"`
-			Prompt   string `json:"prompt"`
-			Motto    string `json:"motto"`
-			NeedRef  bool   `json:"need_ref"`
-			Group    string `json:"group"`
-			OSSKey   string `json:"oss_key"`
-			Scenes   int    `json:"scenes"`
+			Code    string `json:"code"`
+			NameEN  string `json:"name_en"`
+			Traits  string `json:"traits"`
+			Prompt  string `json:"prompt"`
+			Motto   string `json:"motto"`
+			NeedRef bool   `json:"need_ref"`
+			Group   string `json:"group"`
+			OSSKey  string `json:"oss_key"`
+			Scenes  int    `json:"scenes"`
 		}
 		if len(t.ExtractedStyle) > 0 {
 			_ = json.Unmarshal(t.ExtractedStyle, &meta)
@@ -1000,17 +1000,27 @@ func mimeFromExt(u string) string {
 // 候选池（前端用）
 // ---------------------------------------------------------------------------
 
+// newStyleCatalog 保证空候选池也序列化为 []，而不是 Go nil slice 的 null。
+func newStyleCatalog(enabled bool) *StyleCatalog {
+	return &StyleCatalog{
+		Enabled: enabled,
+		Styles:  make([]StyleCatalogItem, 0),
+		Layouts: make([]StyleCatalogItem, 0),
+		Colors:  make([]StyleCatalogItem, 0),
+	}
+}
+
 // LoadStyleCatalog 返回前端「自己组合」需要的候选池（带展示用图片地址）。
 func (s *Service) LoadStyleCatalog(ctx context.Context, tenantID int64) (*StyleCatalog, error) {
 	if !s.styleFeatureEnabled(tenantID) {
-		return &StyleCatalog{Enabled: false}, nil
+		return newStyleCatalog(false), nil
 	}
 	all, err := s.loadStyleCandidates(ctx, tenantID)
 	if err != nil {
 		return nil, err
 	}
 	styles, layouts, colors := splitCandidates(all)
-	res := &StyleCatalog{Enabled: true}
+	res := newStyleCatalog(true)
 	for _, c := range styles {
 		res.Styles = append(res.Styles, StyleCatalogItem{Code: c.Code, Name: c.Name, NameEN: c.NameEN, Group: c.Group, ImageURL: s.styleRefURL(ctx, &c), NeedRef: c.NeedRef})
 	}
