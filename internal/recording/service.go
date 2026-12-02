@@ -320,6 +320,13 @@ func (s *Service) ValidateBusinessScopeAccess(ctx context.Context, userType auth
 		return err
 	}
 	if !allowed {
+		// 赢客专家（deal）成员可能没有旧版「咨询师录音」菜单，
+		// 但只要产品权限里具备接待查看能力，就允许读取接待录音。
+		if strings.EqualFold(strings.TrimSpace(businessScope), "consultant") {
+			if dealAllowed, dealErr := s.store.EmployeeHasDealConsultationByEmployee(ctx, userID); dealErr == nil && dealAllowed {
+				return nil
+			}
+		}
 		return fmt.Errorf("business scope %s requires menu %s", strings.TrimSpace(businessScope), menuCode)
 	}
 	return nil

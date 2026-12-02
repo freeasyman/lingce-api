@@ -130,6 +130,19 @@ func (s *Store) EmployeeHasEmrAbility(ctx context.Context, tenantID, employeeID 
 // EmployeeHasDealAbility 判断员工是否在赢客专家里具备查看接待的能力。
 // 赢客专家详情页的录音播放与 EMR 共用同一套窗口/本人/名单规则，
 // 但员工不一定有 EMR 权限，因此把 deal.consultation.read 作为等价查看能力。
+// EmployeeHasDealConsultationByEmployee 判断员工是否有赢客专家接待查看能力。
+func (s *Store) EmployeeHasDealConsultationByEmployee(ctx context.Context, employeeID int64) (bool, error) {
+	var tenantID int64
+	err := s.pool.QueryRow(ctx, `SELECT tenant_id FROM employees WHERE id = $1 AND deleted_at IS NULL`, employeeID).Scan(&tenantID)
+	if err != nil {
+		if err == pgx.ErrNoRows {
+			return false, nil
+		}
+		return false, err
+	}
+	return s.EmployeeHasDealAbility(ctx, tenantID, employeeID, "deal.consultation.read")
+}
+
 func (s *Store) EmployeeHasDealAbility(ctx context.Context, tenantID, employeeID int64, ability string) (bool, error) {
 	const query = `
 		SELECT 1
