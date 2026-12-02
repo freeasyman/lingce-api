@@ -21,6 +21,7 @@ type Service struct {
 	gen      *Generator
 	renderer *Renderer
 	llm      *llmgateway.Client
+	selector *InsightSelector
 	// maxChapters 限制 P0 阶段的章节数（0 = 全部）。
 	maxChapters int
 }
@@ -38,6 +39,7 @@ func NewService(pool *pgxpool.Pool, llm *llmgateway.Client, chromePath string) *
 		gen:      NewGenerator(pool, llm),
 		renderer: NewRenderer(chromePath),
 		llm:      llm,
+		selector: NewInsightSelector(pool),
 	}
 }
 
@@ -87,6 +89,29 @@ func (s *Service) Regenerate(ctx context.Context, tenantID, id int64) error {
 		return err
 	}
 	return s.Generate(ctx, tenantID, id)
+}
+
+// Insights 返回选材候选清单。
+func (s *Service) Insights(ctx context.Context, tenantID, id int64) ([]InsightCandidate, error) {
+	rep, err := s.store.Get(ctx, tenantID, id)
+	if err != nil {
+		return nil, err
+	}
+	var sel []int64
+	_ = json.Unmarshal([]byte(rep.SelectedInsights), &sel)
+	return s.selector.Candidates(ctx, tenantID, rep.PeriodFrom.Format("2006-01-02"), rep.PeriodTo.Format("2006-01-02"), sel)
+}
+
+// SelectInsights 保存勾选。
+func (s *Service) SelectInsights(ctx context.Context, tenantID, id int64, ids []int64) error {
+	rep, err := s.store.Get(ctx, tenantID, id)
+	if err != nil {
+		return err
+	}
+	if rep.Status == StatusGenerating || rep.Status == StatusRendered {
+		return fmt.Errorf("当前状态不可修改选材：%s", rep.Status)
+	}
+	return s.store.SetSelectedInsights(ctx, id, ids)
 }
 
 // List 列表。
@@ -241,6 +266,9 @@ func (s *Service) runGeneration(ctx context.Context, tenantID int64, rep *Report
 
 	promptVersion := sysVersion + "|" + findingVersion + "|" + caseVersion + "|" + chapterVersion
 	_ = s.store.SetMeta(ctx, rep.ID, promptVersion, "qwen3.8-max", "")
+
+	// 选材：勾选为空则自动初选前 5；写入素材包供模型评述（展台由渲染器排版）
+	_, pack = s.resolveInsights(ctx, rep, pack)
 
 	// 第一轮：问题识别（拿到本章要写的问题，避免五个发现写同一件事）
 	issues := s.runIssues(ctx, tenantID, system, pack)
@@ -488,7 +516,25 @@ func (s *Service) Render(ctx context.Context, tenantID, id int64, operator *int6
 	if cover.DateText == "" {
 		cover.DateText = snapshot
 	}
-	pdf, err := s.renderer.Render(ctx, cover, chapters)
+	// 灵感展台：渲染时从库中取勾选条目，逐字排版（不经过模型）
+	var sel []int64
+	_ = json.Unmarshal([]byte(rep.SelectedInsights), &sel)
+	var showcase []InsightCandidate
+	if len(sel) > 0 {
+		cands, err := s.selector.Candidates(ctx, tenantID, rep.PeriodFrom.Format("2006-01-02"), rep.PeriodTo.Format("2006-01-02"), sel)
+		if err == nil {
+			for _, c := range cands {
+				for _, id := range sel {
+					if c.ID == id {
+						c.Selected = true
+						showcase = append(showcase, c)
+						break
+					}
+				}
+			}
+		}
+	}
+	pdf, err := s.renderer.Render(ctx, cover, chapters, showcase)
 	if err != nil {
 		return 0, err
 	}
@@ -761,4 +807,41 @@ func sortedRecordingIDs(sections map[int64]string) []int64 {
 	}
 	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
 	return ids
+}
+
+// resolveInsights 确定本期进入报告的灵感：勾选优先，空则初选前 5；返回 picked 与新素材包。
+func (s *Service) resolveInsights(ctx context.Context, rep *Report, pack string) ([]InsightCandidate, string) {
+	var sel []int64
+	_ = json.Unmarshal([]byte(rep.SelectedInsights), &sel)
+	if len(sel) == 0 {
+		top, err := s.selector.TopIDs(ctx, rep.TenantID, rep.PeriodFrom.Format("2006-01-02"), rep.PeriodTo.Format("2006-01-02"), 5)
+		if err == nil && len(top) > 0 {
+			sel = top
+			_ = s.store.SetSelectedInsights(ctx, rep.ID, sel)
+		}
+	}
+	cands, err := s.selector.Candidates(ctx, rep.TenantID, rep.PeriodFrom.Format("2006-01-02"), rep.PeriodTo.Format("2006-01-02"), sel)
+	if err != nil {
+		return nil, pack
+	}
+	picked := make([]InsightCandidate, 0, len(sel))
+	for _, c := range cands {
+		for _, id := range sel {
+			if c.ID == id {
+				c.Selected = true
+				picked = append(picked, c)
+				break
+			}
+		}
+	}
+	if len(picked) > 0 {
+		var b strings.Builder
+		b.WriteString("\n## 入选灵感（展台条目，由系统排版；模型只可引用主题与结论，禁止复述或改写原话）\n\n")
+		for i, c := range picked {
+			fmt.Fprintf(&b, "%d. [%s｜%s] %s（价值：%s；理由：%s）\n   原话：「%s」\n   已写好的%s钩子：「%s」\n",
+				i+1, c.Type, c.Topic, c.Value, c.Reasons, truncate(c.Quote, 120), c.HookKind, truncate(c.Hook, 120))
+		}
+		pack += b.String()
+	}
+	return picked, pack
 }

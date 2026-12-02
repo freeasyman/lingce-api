@@ -36,6 +36,7 @@ type Report struct {
 	DataSnapshot     string     `json:"data_snapshot,omitempty"`
 	Cover            string     `json:"cover,omitempty"`
 	Version          int        `json:"version"`
+	SelectedInsights string     `json:"selected_insights,omitempty"`
 	AdvisorEmployee  *int64     `json:"advisor_employee_id,omitempty"`
 	GeneratedBy      *int64     `json:"generated_by,omitempty"`
 	ReviewedBy       *int64     `json:"reviewed_by,omitempty"`

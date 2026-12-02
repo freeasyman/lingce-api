@@ -56,6 +56,13 @@ th{background:#F7F5FC;font-weight:600}
 .cover .slab .mag{position:absolute;inset:0;background:#BC1F9D;clip-path:polygon(0 77%,100% 31%,100% 33%,0 79%)}
 .cover .slab .ind{position:absolute;inset:0;background:#4B4284;clip-path:polygon(0 82%,100% 36%,100% 100%,0 100%);opacity:.55}
 .cover .sign{position:absolute;right:16mm;bottom:17mm;color:#fff;font-family:'Source Han Serif CN',serif;font-weight:600;font-size:13pt;letter-spacing:.1em;z-index:2}
+.showcase{page-break-inside:avoid;margin:6mm 0}
+.showcase h1{font-family:'Source Han Serif CN',serif;font-weight:700;font-size:17pt;color:#2A2447;margin:8mm 0 5mm}
+.showcase-lead{color:#6E6A87;font-size:9.5pt}
+.showcase-item{border-left:3pt solid #BC1F9D;padding:2.5mm 4mm;margin:3mm 0;background:#FAF8FC}
+.showcase-tag{font-weight:600;font-size:10.5pt;color:#4B4284}
+.showcase-quote{font-size:10pt;margin-top:1mm}
+.showcase-hook{font-size:9.5pt;color:#6E6A87;margin-top:1mm}
 .back{page:back;width:210mm;height:297mm;background:#2A2447;color:#fff;position:relative;page-break-before:always}
 .back .name{position:absolute;top:120mm;left:0;width:100%;text-align:center;font-family:'Source Han Serif CN',serif;font-size:22pt;letter-spacing:.28em}
 .back .rule{position:absolute;top:150mm;left:calc(50% - 14mm);width:28mm;height:0.7pt;background:#BC1F9D}
@@ -63,8 +70,8 @@ th{background:#F7F5FC;font-weight:600}
 `
 
 // Render 渲染报告 PDF。
-func (r *Renderer) Render(ctx context.Context, cover Cover, chapters map[string]string) ([]byte, error) {
-	html := r.buildHTML(cover, chapters)
+func (r *Renderer) Render(ctx context.Context, cover Cover, chapters map[string]string, insights []InsightCandidate) ([]byte, error) {
+	html := r.buildHTML(cover, chapters, insights)
 	dir, err := os.MkdirTemp("", "report-*")
 	if err != nil {
 		return nil, err
@@ -86,7 +93,7 @@ func (r *Renderer) Render(ctx context.Context, cover Cover, chapters map[string]
 	return os.ReadFile(pdfPath)
 }
 
-func (r *Renderer) buildHTML(cover Cover, chapters map[string]string) string {
+func (r *Renderer) buildHTML(cover Cover, chapters map[string]string, insights []InsightCandidate) string {
 	var b strings.Builder
 	title := strings.TrimSpace(cover.Title)
 	if title == "" {
@@ -119,6 +126,9 @@ func (r *Renderer) buildHTML(cover Cover, chapters map[string]string) string {
 		md := strings.TrimSpace(chapters[ch])
 		if md == "" {
 			continue
+		}
+		if ch == "case_1" && len(insights) > 0 {
+			b.WriteString(r.showcaseHTML(insights))
 		}
 		if h := heads[ch]; h != "" {
 			fmt.Fprintf(&b, "<h1>%s</h1>", esc(h))
@@ -248,3 +258,22 @@ func inlineMD(s string) string {
 }
 
 var _ = time.Now
+
+// showcaseHTML 灵感展台：系统直接排版，逐字保真。
+func (r *Renderer) showcaseHTML(insights []InsightCandidate) string {
+	var b strings.Builder
+	b.WriteString(`<div class="showcase"><h1>灵感展台：我们已经替你写好的内容</h1>`)
+	b.WriteString(`<p class="showcase-lead">下面这几条，是从你的真实接诊对话里挖出来的素材——每条都带着患者原话，也写好了可以直接发的钩子。</p>`)
+	for _, c := range insights {
+		fmt.Fprintf(&b, `<div class="showcase-item"><div class="showcase-tag">%s｜%s</div>`, esc(c.Type), esc(c.Topic))
+		if c.Quote != "" {
+			fmt.Fprintf(&b, `<div class="showcase-quote">患者原话：“%s”</div>`, esc(c.Quote))
+		}
+		if c.Hook != "" {
+			fmt.Fprintf(&b, `<div class="showcase-hook">已写好的%s钩子：“%s”</div>`, esc(c.HookKind), esc(c.Hook))
+		}
+		b.WriteString(`</div>`)
+	}
+	b.WriteString(`</div>`)
+	return b.String()
+}

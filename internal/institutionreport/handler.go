@@ -39,6 +39,8 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux, jwtSecret string) {
 		{Method: "POST", Path: "/api/v1/institution-reports/{id}/approve", Handler: h.Approve, Auth: true, AllowedUserTypes: []string{"admin"}},
 		{Method: "POST", Path: "/api/v1/institution-reports/{id}/render", Handler: h.Render, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
 		{Method: "GET", Path: "/api/v1/institution-reports/{id}/progress", Handler: h.Progress, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
+		{Method: "GET", Path: "/api/v1/institution-reports/{id}/insights", Handler: h.Insights, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
+		{Method: "PUT", Path: "/api/v1/institution-reports/{id}/insights", Handler: h.SelectInsights, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
 		{Method: "GET", Path: "/api/v1/institution-reports/{id}/document", Handler: h.Document, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
 		{Method: "DELETE", Path: "/api/v1/institution-reports/{id}", Handler: h.Delete, Auth: true, AllowedUserTypes: []string{"admin"}},
 	}
@@ -293,4 +295,32 @@ func (h *Handler) Regenerate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httputil.WriteSuccess(w, map[string]any{"status": "generating"})
+}
+
+// Insights 返回选材候选清单。
+func (h *Handler) Insights(w http.ResponseWriter, r *http.Request) {
+	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	list, err := h.service.Insights(r.Context(), tenantOf(r), id)
+	if err != nil {
+		httputil.WriteError(w, 500, "internal_error", err.Error(), nil)
+		return
+	}
+	httputil.WriteSuccess(w, list)
+}
+
+// SelectInsights 保存勾选。
+func (h *Handler) SelectInsights(w http.ResponseWriter, r *http.Request) {
+	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	var payload struct {
+		InsightIDs []int64 `json:"insight_ids"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+		httputil.WriteBadRequest(w, "请求格式错误")
+		return
+	}
+	if err := h.service.SelectInsights(r.Context(), tenantOf(r), id, payload.InsightIDs); err != nil {
+		httputil.WriteBadRequest(w, err.Error())
+		return
+	}
+	httputil.WriteSuccess(w, map[string]any{"saved": true})
 }
