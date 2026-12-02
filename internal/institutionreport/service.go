@@ -647,6 +647,18 @@ func (s *Service) Render(ctx context.Context, tenantID, id int64, operator *int6
 	return docID, nil
 }
 
+// Fork 基于已出 PDF 的版本另存新版本（可编辑，旧版冻结）。
+func (s *Service) Fork(ctx context.Context, tenantID, id int64) (int64, error) {
+	rep, err := s.store.Get(ctx, tenantID, id)
+	if err != nil {
+		return 0, err
+	}
+	if rep.Status != StatusRendered && rep.Status != StatusApproved {
+		return 0, fmt.Errorf("当前状态无需另存新版本：%s", rep.Status)
+	}
+	return s.store.CopyAsNewVersion(ctx, tenantID, id)
+}
+
 // Delete 删除报告（已出 PDF 的不允许删，保持交付可回查）。
 func (s *Service) Delete(ctx context.Context, tenantID, id int64) error {
 	rep, err := s.store.Get(ctx, tenantID, id)

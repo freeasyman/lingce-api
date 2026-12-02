@@ -489,3 +489,18 @@ func (s *Store) ListGenerating(ctx context.Context) ([]*Report, error) {
 	}
 	return out, rows.Err()
 }
+
+// CopyAsNewVersion 基于某版本复制出下一版草稿（正文/封面/选材全部沿用）。
+func (s *Store) CopyAsNewVersion(ctx context.Context, tenantID, id int64) (int64, error) {
+	var newID int64
+	err := s.pool.QueryRow(ctx, `INSERT INTO institution_reports
+		(tenant_id, period_from, period_to, status, prompt_version, template_version, model_code,
+		 content, qa, data_snapshot, cover, version, selected_insights, selected_compliance, selected_followup,
+		 advisor_employee_id, generated_by)
+		SELECT tenant_id, period_from, period_to, 'awaiting_review', prompt_version, template_version, model_code,
+		 content, qa, data_snapshot, cover, version + 1, selected_insights, selected_compliance, selected_followup,
+		 advisor_employee_id, generated_by
+		FROM institution_reports WHERE id=$1 AND tenant_id=$2
+		RETURNING id`, id, tenantID).Scan(&newID)
+	return newID, err
+}
