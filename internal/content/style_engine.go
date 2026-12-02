@@ -300,8 +300,15 @@ func styleImageSize(form string) string {
 }
 
 // formUsesLayout 只有图文卡（小红书组图）用版式；海报、朋友圈、文章、口播、分镜都不用。
+// formUsesLayout 单图形式都用版式（版式池全是 scenes=1 的单图版式）：
+// 图文 / 文章（封面+内图）/ 海报 / 朋友圈。
+// 分镜固定"速写"线稿、口播无图，不用版式。
 func formUsesLayout(form string) bool {
-	return normalizeFormCode(form) == "graphic"
+	switch normalizeFormCode(form) {
+	case "graphic", "article", "poster", "moments":
+		return true
+	}
+	return false
 }
 
 // ---------------------------------------------------------------------------

@@ -97,10 +97,15 @@ func TestParseStylePlans(t *testing.T) {
 	if plans[0].StyleCode != "FE-061" || plans[0].LayoutCode != "IG-032" {
 		t.Fatalf("解析错误: %+v", plans[0])
 	}
-	// 海报不带版式 → layout 被清空
+	// 海报也带版式（全集规则：图文/文章/海报/朋友圈都用版式）
 	posterPlans := parseStylePlans(obj, pool, "poster")
-	if len(posterPlans) == 0 || posterPlans[0].LayoutCode != "" {
-		t.Fatalf("海报不应带版式: %+v", posterPlans)
+	if len(posterPlans) == 0 || posterPlans[0].LayoutCode == "" {
+		t.Fatalf("海报应带版式: %+v", posterPlans)
+	}
+	// 分镜固定速写、口播无图 → 不带版式
+	storyboardPlans := parseStylePlans(obj, pool, "storyboard")
+	if len(storyboardPlans) == 0 || storyboardPlans[0].LayoutCode != "" {
+		t.Fatalf("分镜不应带版式: %+v", storyboardPlans)
 	}
 }
 
@@ -122,11 +127,13 @@ func TestStyleImageSizeAndLayout(t *testing.T) {
 	if got := styleImageSize("graphic"); got != styleSizePortrait {
 		t.Fatalf("图文卡应为 3:4: %s", got)
 	}
-	if formUsesLayout("poster") || formUsesLayout("moments") {
-		t.Fatal("海报/朋友圈不应使用版式")
+	for _, f := range []string{"graphic", "article", "poster", "moments"} {
+		if !formUsesLayout(f) {
+			t.Fatalf("%s 应使用版式", f)
+		}
 	}
-	if !formUsesLayout("graphic") {
-		t.Fatal("图文卡必须使用版式")
+	if formUsesLayout("storyboard") || formUsesLayout("script") {
+		t.Fatal("分镜/口播不应使用版式")
 	}
 }
 
