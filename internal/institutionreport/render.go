@@ -36,6 +36,7 @@ const renderCSS = `
 @page cover{size:A4;margin:0;@bottom-right{content:none}}
 @page back{size:A4;margin:0;@bottom-right{content:none}}
 :root{--indigo:#4B4284;--deep:#2A2447;--magenta:#BC1F9D;--line:#D8D4E4;--muted:#6E6A87}
+html,body{margin:0;padding:0}
 *{box-sizing:border-box}
 body{font-family:'Alibaba PuHuiTi 3.0','PingFang SC',sans-serif;font-weight:400;font-size:10pt;line-height:1.95;color:#2A2447}
 h1{font-family:'Source Han Serif CN',serif;font-weight:700;font-size:17pt;color:#2A2447;margin:8mm 0 5mm;page-break-after:avoid}
