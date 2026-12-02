@@ -984,7 +984,7 @@ func (s *Service) LoadStyleCatalog(ctx context.Context, tenantID int64) (*StyleC
 		res.Styles = append(res.Styles, StyleCatalogItem{Code: c.Code, Name: c.Name, NameEN: c.NameEN, Group: c.Group, ImageURL: s.styleRefURL(ctx, &c), NeedRef: c.NeedRef})
 	}
 	for _, c := range layouts {
-		res.Layouts = append(res.Layouts, StyleCatalogItem{Code: c.Code, Name: c.Name, ImageURL: s.styleRefURL(ctx, &c)})
+		res.Layouts = append(res.Layouts, StyleCatalogItem{Code: c.Code, Name: c.Name, NameEN: c.NameEN, ImageURL: s.styleRefURL(ctx, &c)})
 	}
 	for _, c := range colors {
 		res.Colors = append(res.Colors, StyleCatalogItem{Code: c.Code, Name: c.Name, NameEN: c.NameEN, ImageURL: s.styleRefURL(ctx, &c), Motto: c.Motto})
