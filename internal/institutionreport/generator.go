@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/freeasyman/lingce-api/pkg/llmgateway"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -31,28 +32,35 @@ func (g *Generator) DataPack(ctx context.Context, tenantID int64, from, to time.
 // DataPackSections 返回：全局素材（指标/合规/任务/灵感）+ 每通录音的明细（录音号 → markdown）。
 func (g *Generator) DataPackSections(ctx context.Context, tenantID int64, from, to time.Time) (string, map[int64]string, error) {
 	var b strings.Builder
+	// 同一快照：全部查询放进一个 REPEATABLE READ 只读事务，
+	// 避免采集期间新数据写入导致各段数字不一致（如 582 vs 583）。
+	var q querier = g.pool
+	if tx, err := g.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}); err == nil {
+		defer tx.Rollback(ctx)
+		q = tx
+	}
 	var n, dur, tasks, insights, questions, risks, customers, followups int
 	// 示范录音（file_name 以「示范录音」开头 / source=demo）是提供给机构的演示素材，不算患者数据
-	_ = g.pool.QueryRow(ctx, `SELECT count(*), COALESCE(sum(duration),0) FROM recordings
+	_ = q.QueryRow(ctx, `SELECT count(*), COALESCE(sum(duration),0) FROM recordings
 		WHERE tenant_id=$1 AND deleted_at IS NULL
 		  AND COALESCE(recorded_at, created_at) >= $2 AND COALESCE(recorded_at, created_at) < $3
 		  AND COALESCE(is_demo,false) = false
 		  AND COALESCE(duration,0) >= 60`,
 		tenantID, from, to).Scan(&n, &dur)
-	_ = g.pool.QueryRow(ctx, `SELECT count(*) FROM recording_tasks t
+	_ = q.QueryRow(ctx, `SELECT count(*) FROM recording_tasks t
 		JOIN recordings r ON r.id = t.recording_id
 		WHERE t.tenant_id=$1 AND r.deleted_at IS NULL
 		  AND COALESCE(r.recorded_at, r.created_at) >= $2 AND COALESCE(r.recorded_at, r.created_at) < $3
 		  AND COALESCE(r.is_demo,false) = false AND COALESCE(r.duration,0) >= 60`,
 		tenantID, from, to).Scan(&tasks)
-	_ = g.pool.QueryRow(ctx, `SELECT count(*) FROM content_insights i
+	_ = q.QueryRow(ctx, `SELECT count(*) FROM content_insights i
 		JOIN recordings r ON r.id = i.recording_id
 		WHERE i.tenant_id=$1 AND r.deleted_at IS NULL
 		  AND COALESCE(r.recorded_at, r.created_at) >= $2 AND COALESCE(r.recorded_at, r.created_at) < $3
 		  AND COALESCE(r.is_demo,false) = false AND COALESCE(r.duration,0) >= 60`,
 		tenantID, from, to).Scan(&insights)
-	_ = g.pool.QueryRow(ctx, `SELECT count(*) FROM content_frequent_questions WHERE tenant_id=$1`, tenantID).Scan(&questions)
-	_ = g.pool.QueryRow(ctx, `SELECT count(*) FROM compliance_findings f
+	_ = q.QueryRow(ctx, `SELECT count(*) FROM content_frequent_questions WHERE tenant_id=$1`, tenantID).Scan(&questions)
+	_ = q.QueryRow(ctx, `SELECT count(*) FROM compliance_findings f
 		WHERE f.tenant_id=$1
 		  AND NOT EXISTS (SELECT 1 FROM recordings r WHERE r.id::text=f.source_id
 			AND COALESCE(r.is_demo,false) = true)
@@ -64,19 +72,19 @@ func (g *Generator) DataPackSections(ctx context.Context, tenantID int64, from, 
 				AND f.created_at >= $2 AND f.created_at < $3)
 		  )`,
 		tenantID, from, to).Scan(&risks)
-	_ = g.pool.QueryRow(ctx, `SELECT count(*) FROM customers WHERE tenant_id=$1`, tenantID).Scan(&customers)
-	_ = g.pool.QueryRow(ctx, `SELECT count(*) FROM customer_follow_ups WHERE tenant_id=$1`, tenantID).Scan(&followups)
+	_ = q.QueryRow(ctx, `SELECT count(*) FROM customers WHERE tenant_id=$1`, tenantID).Scan(&customers)
+	_ = q.QueryRow(ctx, `SELECT count(*) FROM customer_follow_ups WHERE tenant_id=$1`, tenantID).Scan(&followups)
 
 	// 数据完备性：本期录音里有多少条真正可分析（有转写 / 已完成分析）
 	var transcribed, analyzed int
-	_ = g.pool.QueryRow(ctx, `SELECT count(*) FROM recordings
+	_ = q.QueryRow(ctx, `SELECT count(*) FROM recordings
 		WHERE tenant_id=$1 AND deleted_at IS NULL
 		  AND COALESCE(recorded_at, created_at) >= $2 AND COALESCE(recorded_at, created_at) < $3
 		  AND COALESCE(is_demo,false) = false
 		  AND COALESCE(duration,0) >= 60
 		  AND LENGTH(COALESCE(transcription_text,'')) > 50`,
 		tenantID, from, to).Scan(&transcribed)
-	_ = g.pool.QueryRow(ctx, `SELECT count(*) FROM recordings
+	_ = q.QueryRow(ctx, `SELECT count(*) FROM recordings
 		WHERE tenant_id=$1 AND deleted_at IS NULL
 		  AND COALESCE(recorded_at, created_at) >= $2 AND COALESCE(recorded_at, created_at) < $3
 		  AND COALESCE(is_demo,false) = false
@@ -88,7 +96,7 @@ func (g *Generator) DataPackSections(ctx context.Context, tenantID int64, from, 
 		n, dur/60, transcribed, analyzed, tasks, insights, questions, risks, customers, followups)
 	// 角色结构：医生/咨询师分列（随访只从医生录音生成，此结构决定体验段是否激活）
 	docCnt, conCnt, otherCnt := 0, 0, 0
-	_ = g.pool.QueryRow(ctx, `SELECT
+	_ = q.QueryRow(ctx, `SELECT
 		count(*) FILTER (WHERE business_scope='doctor'),
 		count(*) FILTER (WHERE business_scope='consultant'),
 		count(*) FILTER (WHERE business_scope IS NULL OR business_scope NOT IN ('doctor','consultant'))
@@ -99,7 +107,7 @@ func (g *Generator) DataPackSections(ctx context.Context, tenantID int64, from, 
 	fmt.Fprintf(&b, "- 角色结构：医生录音 %d 通；咨询师录音 %d 通；其它 %d 通（随访任务只从医生录音生成）\n\n", docCnt, conCnt, otherCnt)
 	// 灵感类型分布（归一化后）与价值计数
 	b.WriteString("## 灵感盘点（本期，按所属录音时间统计）\n\n")
-	rows, err := g.pool.Query(ctx, `SELECT type, count(*), count(*) FILTER (WHERE payload->>'value_level'='高'),
+	rows, err := q.Query(ctx, `SELECT type, count(*), count(*) FILTER (WHERE payload->>'value_level'='高'),
 		count(*) FILTER (WHERE payload->>'value_level'='中')
 		FROM content_insights i JOIN recordings r ON r.id = i.recording_id
 		WHERE i.tenant_id=$1 AND COALESCE(r.recorded_at, r.created_at) >= $2 AND COALESCE(r.recorded_at, r.created_at) < $3
@@ -137,7 +145,7 @@ func (g *Generator) DataPackSections(ctx context.Context, tenantID int64, from, 
 	}
 	// 合规盘点（3.2）
 	b.WriteString("## 合规盘点（本期，按所属录音时间统计）\n\n")
-	rows2, err2 := g.pool.Query(ctx, `SELECT f.rule_code, count(*)
+	rows2, err2 := q.Query(ctx, `SELECT f.rule_code, count(*)
 		FROM compliance_findings f
 		WHERE f.tenant_id=$1
 		  AND EXISTS (SELECT 1 FROM recordings r2 WHERE r2.id::text=f.source_id
@@ -160,7 +168,7 @@ func (g *Generator) DataPackSections(ctx context.Context, tenantID int64, from, 
 
 	// 回访盘点（3.3）
 	b.WriteString("## 回访盘点（本期，按所属录音时间统计）\n\n")
-	rows3, err3 := g.pool.Query(ctx, `SELECT count(*),
+	rows3, err3 := q.Query(ctx, `SELECT count(*),
 		count(*) FILTER (WHERE COALESCE(NULLIF(t.script,''), t.phone_script, '') <> ''),
 		count(*) FILTER (WHERE t.status = 'to_execute' OR t.status = 'done')
 		FROM recording_tasks t JOIN recordings r ON r.id = t.recording_id
@@ -181,7 +189,7 @@ func (g *Generator) DataPackSections(ctx context.Context, tenantID int64, from, 
 	}
 
 	b.WriteString("## 合规预警\n\n")
-	rows, err = g.pool.Query(ctx, `SELECT rule_code, evidence::text FROM compliance_findings f
+	rows, err = q.Query(ctx, `SELECT rule_code, evidence::text FROM compliance_findings f
 		WHERE f.tenant_id=$1
 		  AND EXISTS (SELECT 1 FROM recordings r2 WHERE r2.id::text=f.source_id
 			AND COALESCE(r2.recorded_at, r2.created_at) >= $2 AND COALESCE(r2.recorded_at, r2.created_at) < $3
@@ -201,7 +209,7 @@ func (g *Generator) DataPackSections(ctx context.Context, tenantID int64, from, 
 	b.WriteString("\n")
 
 	b.WriteString("## 随访任务\n\n")
-	rows, err = g.pool.Query(ctx, `SELECT t.id, t.title, t.status, COALESCE(NULLIF(t.script,''), t.phone_script, ''), COALESCE(t.next_contact_at::text,'')
+	rows, err = q.Query(ctx, `SELECT t.id, t.title, t.status, COALESCE(NULLIF(t.script,''), t.phone_script, ''), COALESCE(t.next_contact_at::text,'')
 		FROM recording_tasks t JOIN recordings r ON r.id = t.recording_id
 		WHERE t.tenant_id=$1 AND COALESCE(r.recorded_at, r.created_at) >= $2 AND COALESCE(r.recorded_at, r.created_at) < $3
 		ORDER BY t.id LIMIT 25`, tenantID, from, to)
@@ -220,7 +228,7 @@ func (g *Generator) DataPackSections(ctx context.Context, tenantID int64, from, 
 	b.WriteString("\n")
 
 	b.WriteString("## 灵感清单\n\n")
-	rows, err = g.pool.Query(ctx, `SELECT i.type, i.topic FROM content_insights i
+	rows, err = q.Query(ctx, `SELECT i.type, i.topic FROM content_insights i
 		JOIN recordings r ON r.id = i.recording_id
 		WHERE i.tenant_id=$1 AND COALESCE(r.recorded_at, r.created_at) >= $2 AND COALESCE(r.recorded_at, r.created_at) < $3
 		ORDER BY i.id LIMIT 40`, tenantID, from, to)
@@ -236,7 +244,7 @@ func (g *Generator) DataPackSections(ctx context.Context, tenantID int64, from, 
 	b.WriteString("\n")
 
 	sections := map[int64]string{}
-	rows, err = g.pool.Query(ctx, `SELECT r.id, COALESCE(r.transcription_text,''),
+	rows, err = q.Query(ctx, `SELECT r.id, COALESCE(r.transcription_text,''),
 		COALESCE(r.recorded_at, r.created_at)::date, COALESCE(NULLIF(r.business_scope,''),'未知')
 		FROM recordings r WHERE r.tenant_id=$1 AND r.deleted_at IS NULL
 		  AND COALESCE(r.recorded_at, r.created_at) >= $2 AND COALESCE(r.recorded_at, r.created_at) < $3
@@ -279,6 +287,12 @@ func (g *Generator) analysisCard(ctx context.Context, recordingID int64) (string
 		return "", err
 	}
 	return "", nil
+}
+
+// querier 只读查询接口（pgxpool.Pool 与 pgx.Tx 都满足）。
+type querier interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 }
 
 // fallbackHints 兜底默认（DB 缺失时降级；以 DB 为准）。

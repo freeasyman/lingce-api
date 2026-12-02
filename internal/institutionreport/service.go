@@ -454,16 +454,16 @@ func (s *Service) runGeneration(ctx context.Context, tenantID int64, rep *Report
 
 	// 章节写完立即转「待审核」，质检放后台跑（不阻塞报告可用）
 	_ = s.store.SetStatus(ctx, rep.ID, StatusAwaitingReview, "")
-	s.qaAsync(ctx, tenantID, system, chapters, rep.ID)
+	s.qaAsync(ctx, tenantID, system, chapters, pack, rep.ID)
 }
 
 // qaAsync 后台质检：完成回填 qa，失败只记日志（不影响报告状态）。
-func (s *Service) qaAsync(ctx context.Context, tenantID int64, system string, chapters map[string]string, reportID int64) {
+func (s *Service) qaAsync(ctx context.Context, tenantID int64, system string, chapters map[string]string, pack string, reportID int64) {
 	go func() {
 		bg := context.Background()
 		_ = s.store.EnsureJob(bg, reportID, "qa")
 		_ = s.store.StartJob(bg, reportID, "qa")
-		qa, err := s.runQA(bg, tenantID, system, chapters)
+		qa, err := s.runQA(bg, tenantID, system, chapters, pack)
 		if err == nil {
 			_ = s.store.SetQA(bg, reportID, marshalJSON(qa))
 			_ = s.store.FinishJob(bg, reportID, "qa", true, "")
@@ -474,7 +474,7 @@ func (s *Service) qaAsync(ctx context.Context, tenantID int64, system string, ch
 	}()
 }
 
-func (s *Service) runQA(ctx context.Context, tenantID int64, system string, chapters map[string]string) (map[string]any, error) {
+func (s *Service) runQA(ctx context.Context, tenantID int64, system string, chapters map[string]string, pack string) (map[string]any, error) {
 	task, _, err := s.loadPromptText(ctx, "institution_health_report_r5")
 	if err != nil || task == "" {
 		return nil, fmt.Errorf("qa prompt missing")
@@ -494,7 +494,7 @@ func (s *Service) runQA(ctx context.Context, tenantID int64, system string, chap
 		ModelCode:     "qwen3.8-flash",
 		Messages: []llmgateway.Message{
 			{Role: "system", Content: system},
-			{Role: "user", Content: task + "\n\n【成稿】\n" + draft.String()},
+			{Role: "user", Content: task + "\n\n【素材包（判定依据，判断无来源前必须在此检索）】\n" + truncate(pack, 30000) + "\n\n【成稿】\n" + draft.String()},
 		},
 		Params: &llmgateway.Params{Temperature: 0.1, MaxTokens: 4000, TimeoutSeconds: 300},
 	})
