@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strconv"
 	"strings"
 	"sync"
@@ -230,12 +231,26 @@ func (s *Service) RecoverStaleGeneration(ctx context.Context) (int64, error) {
 	if s.store == nil || s.store.pool == nil {
 		return 0, nil
 	}
-	tag, err := s.store.pool.Exec(ctx, `
+	// 回传被清理的内容 id，启动日志里能看到"重启打断了哪些生成"，便于事后补图
+	rows, err := s.store.pool.Query(ctx, `
 		UPDATE content_items
 		SET generation_status = '', generation_shot_index = -1, updated_at = now()
-		WHERE COALESCE(generation_status, '') <> ''`)
+		WHERE COALESCE(generation_status, '') <> ''
+		RETURNING id`)
 	if err != nil {
 		return 0, err
 	}
-	return tag.RowsAffected(), nil
+	defer rows.Close()
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err == nil {
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) > 0 {
+		slog.Warn("cleared stale generation status (process restart interrupted these jobs)",
+			"content_ids", ids)
+	}
+	return int64(len(ids)), nil
 }
