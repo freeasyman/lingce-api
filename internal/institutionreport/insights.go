@@ -91,7 +91,7 @@ func (s *InsightSelector) Candidates(ctx context.Context, tenantID int64, from, 
 		JOIN recordings r ON r.id = i.recording_id
 		WHERE i.tenant_id=$1 AND r.deleted_at IS NULL
 		  AND COALESCE(r.recorded_at, r.created_at) >= $2::date AND COALESCE(r.recorded_at, r.created_at) < $3::date
-		  AND COALESCE(r.is_demo,false) = false
+		  AND COALESCE(r.is_demo,false) = false AND COALESCE(r.duration,0) >= 60
 		ORDER BY i.id DESC LIMIT 1000`,
 		tenantID, from, to)
 	if err != nil {
@@ -299,7 +299,7 @@ func (s *InsightSelector) ComplianceCandidates(ctx context.Context, tenantID int
 		WHERE f.tenant_id=$1
 		  AND EXISTS (SELECT 1 FROM recordings r2 WHERE r2.id::text=f.source_id
 			AND COALESCE(r2.recorded_at, r2.created_at) >= $2::date AND COALESCE(r2.recorded_at, r2.created_at) < $3::date
-			AND COALESCE(r2.is_demo,false)=false)
+			AND COALESCE(r2.is_demo,false)=false AND COALESCE(r2.duration,0) >= 60)
 		ORDER BY f.created_at DESC LIMIT 200`, tenantID, from, to)
 	if err != nil {
 		return nil, err
@@ -371,7 +371,7 @@ func (s *InsightSelector) FollowupCandidates(ctx context.Context, tenantID int64
 	rows, err := s.pool.Query(ctx, `SELECT t.id, t.title, COALESCE(NULLIF(t.script,''), t.phone_script, ''), COALESCE(r.duration,0)
 		FROM recording_tasks t JOIN recordings r ON r.id = t.recording_id
 		WHERE t.tenant_id=$1 AND COALESCE(r.recorded_at, r.created_at) >= $2::date AND COALESCE(r.recorded_at, r.created_at) < $3::date
-		  AND COALESCE(r.is_demo,false)=false
+		  AND COALESCE(r.is_demo,false)=false AND COALESCE(r.duration,0) >= 60
 		ORDER BY t.id DESC LIMIT 300`, tenantID, from, to)
 	if err != nil {
 		return nil, err
