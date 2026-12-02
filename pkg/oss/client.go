@@ -103,6 +103,10 @@ func (c *Client) GetSignedURL(objectKey string, expireSeconds int64) (string, er
 	if err != nil {
 		return "", fmt.Errorf("failed to generate signed URL: %w", err)
 	}
+	// 站点是 HTTPS 时，签名 URL 也必须走 HTTPS，否则浏览器会按混合内容拦截播放。
+	if strings.HasPrefix(c.publicBaseURL, "https://") && strings.HasPrefix(url, "http://") {
+		url = "https://" + strings.TrimPrefix(url, "http://")
+	}
 	return url, nil
 }
 
