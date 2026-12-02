@@ -120,6 +120,46 @@ func (g *Generator) DataPackSections(ctx context.Context, tenantID int64, from, 
 		}
 		fmt.Fprintf(&b, "\n合计：灵感 %d 条，其中高价值 %d 条、中价值 %d 条；已发布 0 条。\n\n", total, high, mid)
 	}
+	// 合规盘点（3.2）
+	b.WriteString("## 合规盘点（本期，按所属录音时间统计）\n\n")
+	rows2, err2 := g.pool.Query(ctx, `SELECT f.rule_code, count(*)
+		FROM compliance_findings f
+		WHERE f.tenant_id=$1
+		  AND EXISTS (SELECT 1 FROM recordings r2 WHERE r2.id::text=f.source_id
+			AND COALESCE(r2.recorded_at, r2.created_at) >= $2 AND COALESCE(r2.recorded_at, r2.created_at) < $3
+			AND COALESCE(r2.is_demo,false)=false)
+		GROUP BY f.rule_code ORDER BY count(*) DESC`, tenantID, from, to)
+	if err2 == nil {
+		total := 0
+		for rows2.Next() {
+			var rule string
+			var c2 int
+			if rows2.Scan(&rule, &c2) == nil {
+				total += c2
+				fmt.Fprintf(&b, "- %s：%d 次\n", complianceRiskLabel(rule), c2)
+			}
+		}
+		rows2.Close()
+		fmt.Fprintf(&b, "\n合计：合规预警 %d 次（AI 识别、待人工核实），已人工核实 0 次。\n\n", total)
+	}
+
+	// 回访盘点（3.3）
+	b.WriteString("## 回访盘点（本期，按所属录音时间统计）\n\n")
+	rows3, err3 := g.pool.Query(ctx, `SELECT count(*),
+		count(*) FILTER (WHERE COALESCE(NULLIF(t.script,''), t.phone_script, '') <> ''),
+		count(*) FILTER (WHERE t.status = 'to_execute' OR t.status = 'done')
+		FROM recording_tasks t JOIN recordings r ON r.id = t.recording_id
+		WHERE t.tenant_id=$1 AND COALESCE(r.recorded_at, r.created_at) >= $2 AND COALESCE(r.recorded_at, r.created_at) < $3
+		  AND COALESCE(r.is_demo,false)=false`, tenantID, from, to)
+	if err3 == nil {
+		if rows3.Next() {
+			var nTask, nScript, nDone int
+			_ = rows3.Scan(&nTask, &nScript, &nDone)
+			fmt.Fprintf(&b, "- 回访任务：%d 条，其中已写好话术 %d 条；已执行 0 条\n\n", nTask, nScript)
+		}
+		rows3.Close()
+	}
+
 	if transcribed < n {
 		fmt.Fprintf(&b, "> 数据完备性提示：本期 %d 通录音中，%d 通无有效转写，%d 通未完成分析。报告中涉及这些录音的判断只能基于已有转写，缺失部分不要臆测。\n\n",
 			n, n-transcribed, n-analyzed)
@@ -214,30 +254,40 @@ func (g *Generator) analysisCard(ctx context.Context, recordingID int64) (string
 	return "", nil
 }
 
-// ChapterHint 章节写作提示（拼在轮次提示词后面）。
-func ChapterHint(chapter string) string {
-	switch chapter {
-	case "basics":
-		return "写数据基础：1–2 段，80–160 字，只陈述事实；若数据包给了数据完备性提示（无转写/未分析的通数），必须如实写出，不得省略。"
-	case "insight_review":
-		return "写第三章「已具备的经营资产」的 3.1 小节：第一行写小节标题「### 获客 · 内容素材」，正文 350–550 字。先定量总账（本期灵感 N 条、高价值 M 条、类型分布、已发布 0 条），再多平台叙事（朋友圈/海报/图文/短视频/公众号，用户主动刷这些平台；AI 回答只是其中一条渠道，一句话带过），结尾一句钩子。\n\n硬约束：\n1. 禁止说「全部在展台里」——展台只放被勾选的那几条（用实际条数，如「其中 5 条摆在了下面的展台里」）；\n2. 灵感是原料，不是成品：只挖出了患者原话、传播点和一条起好的钩子，文案与图片还没有做。定位是「我们已经替你做了前半段，最后一步还需要人来发」；\n3. 禁止复述或改写入选灵感的原话，引用用指代（如“展台里那条『薄不等于轻』”）；\n4. 展台由系统自动排版在你这段之后，结尾不要写「下面就是展台」之类的过渡句，直接收束。"
-	case "holes":
-		return "写「发现与应对」章：一段归类 + 一张表 + 一段收尾。"
-	case "products":
-		return "写「行动建议」章：六个产品块，口号逐字取产品配置。"
-	case "closing":
-		return "写「预期变化」章：6 条以内 + 一句可兑现承诺 + 紧迫感收尾。"
-	default:
-		if strings.HasPrefix(chapter, "finding_") {
-			return "写一个发现：钩子→证据→转折→判断（落到经营后果）。400–700 字。"
-		}
-		return "写一个真实场景案例：四类句子、对句标题、洞察结尾。500–700 字。"
+// fallbackHints 兜底默认（DB 缺失时降级；以 DB 为准）。
+var fallbackHints = map[string]string{
+	"basics":            "写数据基础：1–2 段，80–160 字，只陈述事实；若数据包给了数据完备性提示（无转写/未分析的通数），必须如实写出，不得省略。",
+	"finding":           "写一个发现：钩子→证据→转折→判断（落到经营后果）。400–700 字。",
+	"case":              "写一个真实场景案例：四类句子、对句标题、洞察结尾。500–700 字。",
+	"insight_review":    "写第三章「已具备的经营资产」的 3.1 小节：第一行写小节标题「### 获客 · 内容素材」，正文 350–550 字（以 DB 提示词为准）。",
+	"compliance_review": "写第三章「已具备的经营资产」的 3.2 小节：第一行写小节标题「### 合规 · 风险识别」，正文 300–450 字（以 DB 提示词为准）。",
+	"followup_review":   "写第三章「已具备的经营资产」的 3.3 小节：第一行写小节标题「### 回访 · 随访话术」，正文 300–450 字（以 DB 提示词为准）。",
+	"holes":             "写「发现与应对」章：一段归类 + 一张表 + 一段收尾。",
+	"products":          "写「行动建议」章：六个产品块，口号逐字取产品配置。",
+	"closing":           "写「预期变化」章：6 条以内 + 一句可兑现承诺 + 紧迫感收尾。",
+}
+
+// ChapterHint 章节写作提示：从 DB（recording_analysis_prompts）取激活版本，缺失时用兜底默认。
+func (g *Generator) ChapterHint(ctx context.Context, chapter string) string {
+	code := "institution_health_report_hint_" + chapter
+	var text string
+	err := g.pool.QueryRow(ctx, `SELECT user_prompt_template FROM recording_analysis_prompts
+		WHERE code=$1 AND is_active ORDER BY updated_at DESC LIMIT 1`, code).Scan(&text)
+	if err == nil && strings.TrimSpace(text) != "" {
+		return text
 	}
+	if t, ok := fallbackHints[chapter]; ok {
+		return t
+	}
+	if strings.HasPrefix(chapter, "finding_") {
+		return fallbackHints["finding"]
+	}
+	return fallbackHints["case"]
 }
 
 // GenerateChapter 调网关写一章。
 func (g *Generator) GenerateChapter(ctx context.Context, tenantID int64, system, task, pack, chapter string) (string, error) {
-	user := task + "\n\n【本章】" + ChapterHint(chapter) + "\n\n【数据包】\n" + pack
+	user := task + "\n\n【本章】" + g.ChapterHint(ctx, chapter) + "\n\n【数据包】\n" + pack
 	resp, err := g.llm.TextInference(ctx, llmgateway.TextInferenceRequest{
 		TenantID:      tenantID,
 		CallerService: "operation-console",

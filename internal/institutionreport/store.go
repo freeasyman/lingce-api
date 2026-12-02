@@ -21,13 +21,13 @@ type Store struct {
 func NewStore(pool *pgxpool.Pool) *Store { return &Store{pool: pool} }
 
 const reportColumns = `id, tenant_id, period_from, period_to, status, prompt_version, template_version,
- model_code, content::text, qa::text, data_snapshot::text, cover::text, version, selected_insights::text, advisor_employee_id, generated_by,
+ model_code, content::text, qa::text, data_snapshot::text, cover::text, version, selected_insights::text, selected_compliance::text, selected_followup::text, advisor_employee_id, generated_by,
  reviewed_by, reviewed_at, document_id, error_message, trace_id, created_at, updated_at`
 
 func scanReport(row pgx.Row) (*Report, error) {
 	var r Report
 	err := row.Scan(&r.ID, &r.TenantID, &r.PeriodFrom, &r.PeriodTo, &r.Status, &r.PromptVersion,
-		&r.TemplateVersion, &r.ModelCode, &r.Content, &r.QA, &r.DataSnapshot, &r.Cover, &r.Version, &r.SelectedInsights, &r.AdvisorEmployee,
+		&r.TemplateVersion, &r.ModelCode, &r.Content, &r.QA, &r.DataSnapshot, &r.Cover, &r.Version, &r.SelectedInsights, &r.SelectedCompliance, &r.SelectedFollowup, &r.AdvisorEmployee,
 		&r.GeneratedBy, &r.ReviewedBy, &r.ReviewedAt, &r.DocumentID, &r.ErrorMessage, &r.TraceID,
 		&r.CreatedAt, &r.UpdatedAt)
 	if err != nil {
@@ -325,7 +325,7 @@ func (s *Store) ListAll(ctx context.Context, status string, limit int) ([]Report
 		limit = 100
 	}
 	rows, err := s.pool.Query(ctx, `SELECT r.id, r.tenant_id, r.period_from, r.period_to, r.status, r.prompt_version,
-		r.template_version, r.model_code, r.content::text, r.qa::text, r.data_snapshot::text, r.cover::text, r.version, r.selected_insights::text,
+		r.template_version, r.model_code, r.content::text, r.qa::text, r.data_snapshot::text, r.cover::text, r.version, r.selected_insights::text, r.selected_compliance::text, r.selected_followup::text,
 		r.advisor_employee_id, r.generated_by, r.reviewed_by, r.reviewed_at, r.document_id, r.error_message,
 		r.trace_id, r.created_at, r.updated_at, t.name
 		FROM institution_reports r JOIN tenants t ON t.id = r.tenant_id
@@ -339,7 +339,7 @@ func (s *Store) ListAll(ctx context.Context, status string, limit int) ([]Report
 		var r Report
 		var name string
 		if err := rows.Scan(&r.ID, &r.TenantID, &r.PeriodFrom, &r.PeriodTo, &r.Status, &r.PromptVersion,
-			&r.TemplateVersion, &r.ModelCode, &r.Content, &r.QA, &r.DataSnapshot, &r.Cover, &r.Version, &r.SelectedInsights, &r.AdvisorEmployee,
+			&r.TemplateVersion, &r.ModelCode, &r.Content, &r.QA, &r.DataSnapshot, &r.Cover, &r.Version, &r.SelectedInsights, &r.SelectedCompliance, &r.SelectedFollowup, &r.AdvisorEmployee,
 			&r.GeneratedBy, &r.ReviewedBy, &r.ReviewedAt, &r.DocumentID, &r.ErrorMessage, &r.TraceID,
 			&r.CreatedAt, &r.UpdatedAt, &name); err != nil {
 			return nil, err
@@ -446,6 +446,23 @@ func (s *Store) FindByPeriod(ctx context.Context, tenantID int64, from, to strin
 // ResetContent 重新生成前清空正文与质检（避免上一版残留章节）。
 func (s *Store) ResetContent(ctx context.Context, id int64) error {
 	_, err := s.pool.Exec(ctx, `UPDATE institution_reports SET content='{}'::jsonb, qa='{}'::jsonb, error_message='', updated_at=now() WHERE id=$1`, id)
+	return err
+}
+
+// SetSelectedComplianceStrings 保存合规勾选（uuid 字符串数组）。
+func (s *Store) SetSelectedComplianceStrings(ctx context.Context, id int64, ids []string) error {
+	_, err := s.pool.Exec(ctx, `UPDATE institution_reports SET selected_compliance=$2::jsonb, updated_at=now() WHERE id=$1`, id, marshalJSON(ids))
+	return err
+}
+
+// SetSelectedCompliance / SetSelectedFollowup 保存体验段勾选。
+func (s *Store) SetSelectedCompliance(ctx context.Context, id int64, ids []int64) error {
+	_, err := s.pool.Exec(ctx, `UPDATE institution_reports SET selected_compliance=$2::jsonb, updated_at=now() WHERE id=$1`, id, marshalJSON(ids))
+	return err
+}
+
+func (s *Store) SetSelectedFollowup(ctx context.Context, id int64, ids []int64) error {
+	_, err := s.pool.Exec(ctx, `UPDATE institution_reports SET selected_followup=$2::jsonb, updated_at=now() WHERE id=$1`, id, marshalJSON(ids))
 	return err
 }
 

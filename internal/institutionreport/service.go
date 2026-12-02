@@ -114,6 +114,54 @@ func (s *Service) Insights(ctx context.Context, tenantID, id int64) ([]InsightCa
 	return s.selector.Candidates(ctx, tenantID, rep.PeriodFrom.Format("2006-01-02"), rep.PeriodTo.Format("2006-01-02"), sel)
 }
 
+// ExperienceCandidates 按段返回候选。
+func (s *Service) ExperienceCandidates(ctx context.Context, tenantID, id int64, section string) (any, error) {
+	rep, err := s.store.Get(ctx, tenantID, id)
+	if err != nil {
+		return nil, err
+	}
+	from, to := rep.PeriodFrom.Format("2006-01-02"), rep.PeriodTo.Format("2006-01-02")
+	switch section {
+	case "compliance":
+		var sel []string
+		_ = json.Unmarshal([]byte(rep.SelectedCompliance), &sel)
+		return s.selector.ComplianceCandidates(ctx, tenantID, from, to, sel)
+	case "followup":
+		var sel []int64
+		_ = json.Unmarshal([]byte(rep.SelectedFollowup), &sel)
+		return s.selector.FollowupCandidates(ctx, tenantID, from, to, sel)
+	default:
+		var sel []int64
+		_ = json.Unmarshal([]byte(rep.SelectedInsights), &sel)
+		return s.selector.Candidates(ctx, tenantID, from, to, sel)
+	}
+}
+
+// SelectExperience 保存勾选（section ∈ insights|compliance|followup）。
+func (s *Service) SelectExperience(ctx context.Context, tenantID, id int64, section string, ids []int64) error {
+	rep, err := s.store.Get(ctx, tenantID, id)
+	if err != nil {
+		return err
+	}
+	if rep.Status == StatusGenerating || rep.Status == StatusRendered {
+		return fmt.Errorf("当前状态不可修改选材：%s", rep.Status)
+	}
+	switch section {
+	case "compliance":
+		strIDs := make([]string, 0, len(ids))
+		for _, v := range ids {
+			if v > 0 {
+				strIDs = append(strIDs, fmt.Sprintf("%d", v))
+			}
+		}
+		return s.store.SetSelectedComplianceStrings(ctx, id, strIDs)
+	case "followup":
+		return s.store.SetSelectedFollowup(ctx, id, ids)
+	default:
+		return s.store.SetSelectedInsights(ctx, id, ids)
+	}
+}
+
 // SelectInsights 保存勾选。
 func (s *Service) SelectInsights(ctx context.Context, tenantID, id int64, ids []int64) error {
 	rep, err := s.store.Get(ctx, tenantID, id)
@@ -281,6 +329,8 @@ func (s *Service) runGeneration(ctx context.Context, tenantID int64, rep *Report
 
 	// 选材：勾选为空则自动初选前 5；写入素材包供模型评述（展台由渲染器排版）
 	_, pack = s.resolveInsights(ctx, rep, pack)
+	_, pack = s.resolveCompliance(ctx, rep, pack)
+	_, pack = s.resolveFollowup(ctx, rep, pack)
 
 	// 第一轮：问题识别（拿到本章要写的问题，避免五个发现写同一件事）
 	issues := s.runIssues(ctx, tenantID, system, pack)
@@ -292,7 +342,7 @@ func (s *Service) runGeneration(ctx context.Context, tenantID int64, rep *Report
 	for i := range issues {
 		expected = append(expected, fmt.Sprintf("finding_%d", i+1))
 	}
-	expected = append(expected, "insight_review", "case_1", "case_2", "holes", "products", "closing", "qa")
+	expected = append(expected, "case_1", "case_2", "insight_review", "compliance_review", "followup_review", "holes", "products", "closing", "qa")
 	_ = s.store.PrepareJobs(ctx, rep.ID, expected)
 
 	chapters := map[string]string{}
@@ -528,25 +578,58 @@ func (s *Service) Render(ctx context.Context, tenantID, id int64, operator *int6
 	if cover.DateText == "" {
 		cover.DateText = snapshot
 	}
-	// 灵感展台：渲染时从库中取勾选条目，逐字排版（不经过模型）
-	var sel []int64
-	_ = json.Unmarshal([]byte(rep.SelectedInsights), &sel)
-	var showcase []InsightCandidate
-	if len(sel) > 0 {
-		cands, err := s.selector.Candidates(ctx, tenantID, rep.PeriodFrom.Format("2006-01-02"), rep.PeriodTo.Format("2006-01-02"), sel)
-		if err == nil {
+	// 三个体验段展台：渲染时从库中取勾选条目，逐字排版（不经过模型）
+	from, to := rep.PeriodFrom.Format("2006-01-02"), rep.PeriodTo.Format("2006-01-02")
+	var sc ShowcaseSet
+	var selI []int64
+	_ = json.Unmarshal([]byte(rep.SelectedInsights), &selI)
+	if len(selI) > 0 {
+		if cands, err := s.selector.Candidates(ctx, tenantID, from, to, selI); err == nil {
+			set := map[int64]bool{}
+			for _, id := range selI {
+				set[id] = true
+			}
 			for _, c := range cands {
-				for _, id := range sel {
-					if c.ID == id {
-						c.Selected = true
-						showcase = append(showcase, c)
-						break
-					}
+				if set[c.ID] {
+					c.Selected = true
+					sc.Insights = append(sc.Insights, c)
 				}
 			}
 		}
 	}
-	pdf, err := s.renderer.Render(ctx, cover, chapters, showcase)
+	var selC []string
+	_ = json.Unmarshal([]byte(rep.SelectedCompliance), &selC)
+	if len(selC) > 0 {
+		if cands, err := s.selector.ComplianceCandidates(ctx, tenantID, from, to, selC); err == nil {
+			set := map[string]bool{}
+			for _, id := range selC {
+				set[id] = true
+			}
+			for _, c := range cands {
+				if set[c.ID] {
+					c.Selected = true
+					sc.Compliance = append(sc.Compliance, c)
+				}
+			}
+		}
+	}
+	var selF []int64
+	_ = json.Unmarshal([]byte(rep.SelectedFollowup), &selF)
+	if len(selF) > 0 {
+		if cands, err := s.selector.FollowupCandidates(ctx, tenantID, from, to, selF); err == nil {
+			set := map[int64]bool{}
+			for _, id := range selF {
+				set[id] = true
+			}
+			for _, c := range cands {
+				if set[c.ID] {
+					c.Selected = true
+					sc.Followup = append(sc.Followup, c)
+				}
+			}
+		}
+	}
+	pdf, err := s.renderer.Render(ctx, cover, chapters, sc)
 	if err != nil {
 		return 0, err
 	}
@@ -852,6 +935,85 @@ func (s *Service) resolveInsights(ctx context.Context, rep *Report, pack string)
 		for i, c := range picked {
 			fmt.Fprintf(&b, "%d. [%s｜%s] %s（价值：%s；理由：%s）\n   原话：「%s」\n   已写好的%s钩子：「%s」\n",
 				i+1, c.Type, c.Topic, c.Value, c.Reasons, truncate(c.Quote, 120), c.HookKind, truncate(c.Hook, 120))
+		}
+		pack += b.String()
+	}
+	return picked, pack
+}
+
+// resolveCompliance 确定 3.2 入选条目：勾选优先，空则初选前 3；返回 picked 与新素材包。
+func (s *Service) resolveCompliance(ctx context.Context, rep *Report, pack string) ([]ComplianceCandidate, string) {
+	var sel []string
+	_ = json.Unmarshal([]byte(rep.SelectedCompliance), &sel)
+	from, to := rep.PeriodFrom.Format("2006-01-02"), rep.PeriodTo.Format("2006-01-02")
+	cands, err := s.selector.ComplianceCandidates(ctx, rep.TenantID, from, to, sel)
+	if err != nil {
+		return nil, pack
+	}
+	if len(sel) == 0 {
+		sel = sel[:0]
+		for i := 0; i < len(cands) && i < 3; i++ {
+			sel = append(sel, cands[i].ID)
+		}
+		_ = s.store.SetSelectedComplianceStrings(ctx, rep.ID, sel)
+		for i := range cands {
+			cands[i].Selected = false
+		}
+	}
+	picked := make([]ComplianceCandidate, 0, len(sel))
+	selSet := map[string]bool{}
+	for _, id := range sel {
+		selSet[id] = true
+	}
+	for _, c := range cands {
+		if selSet[c.ID] {
+			c.Selected = true
+			picked = append(picked, c)
+		}
+	}
+	if len(picked) > 0 {
+		var b strings.Builder
+		b.WriteString("\n## 入选合规条目（展台条目，由系统排版；模型只可引用风险类型与结论，禁止复述或改写原话）\n\n")
+		for i, c := range picked {
+			fmt.Fprintf(&b, "%d. [%s] 原话：「%s」\n", i+1, c.RiskLabel, truncate(c.Quote, 160))
+		}
+		pack += b.String()
+	}
+	return picked, pack
+}
+
+// resolveFollowup 确定 3.3 入选条目：勾选优先，空则初选前 3。
+func (s *Service) resolveFollowup(ctx context.Context, rep *Report, pack string) ([]FollowupCandidate, string) {
+	var sel []int64
+	_ = json.Unmarshal([]byte(rep.SelectedFollowup), &sel)
+	from, to := rep.PeriodFrom.Format("2006-01-02"), rep.PeriodTo.Format("2006-01-02")
+	cands, err := s.selector.FollowupCandidates(ctx, rep.TenantID, from, to, sel)
+	if err != nil {
+		return nil, pack
+	}
+	if len(sel) == 0 {
+		sel = sel[:0]
+		for i := 0; i < len(cands) && i < 3; i++ {
+			sel = append(sel, cands[i].ID)
+		}
+		_ = s.store.SetSelectedFollowup(ctx, rep.ID, sel)
+	}
+	picked := make([]FollowupCandidate, 0, len(sel))
+	selSet := map[int64]bool{}
+	for _, id := range sel {
+		selSet[id] = true
+	}
+	for _, c := range cands {
+		if selSet[c.ID] {
+			c.Selected = true
+			picked = append(picked, c)
+		}
+	}
+	if len(picked) > 0 {
+		var b strings.Builder
+		b.WriteString("\n## 入选回访条目（展台条目，由系统排版；模型只可引用任务主题与结论，禁止复述或改写话术）\n\n")
+		for i, c := range picked {
+			fmt.Fprintf(&b, "%d. 「%s」：%s\n", i+1, c.Title, truncate(c.Script, 160))
 		}
 		pack += b.String()
 	}
