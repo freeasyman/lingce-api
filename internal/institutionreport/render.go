@@ -145,14 +145,20 @@ func (r *Renderer) buildHTML(cover Cover, chapters map[string]string, sc Showcas
 		case "insight_review":
 			if len(sc.Insights) > 0 {
 				b.WriteString(r.showcaseInsightHTML(sc.Insights))
+			} else {
+				b.WriteString(r.showcaseEmptyHTML("本期还没有可展示的获客素材"))
 			}
 		case "compliance_review":
 			if len(sc.Compliance) > 0 {
 				b.WriteString(r.showcaseComplianceHTML(sc.Compliance))
+			} else {
+				b.WriteString(r.showcaseEmptyHTML("本期没有合规预警"))
 			}
 		case "followup_review":
 			if len(sc.Followup) > 0 {
 				b.WriteString(r.showcaseFollowupHTML(sc.Followup))
+			} else {
+				b.WriteString(r.showcaseEmptyHTML("医生录音上线后，这里会逐条显示已写好的随访话术"))
 			}
 		}
 	}
@@ -329,4 +335,9 @@ func (r *Renderer) showcaseFollowupHTML(items []FollowupCandidate) string {
 	}
 	b.WriteString(`</div>`)
 	return b.String()
+}
+
+// showcaseEmptyHTML 未激活分支的展台灰字提示。
+func (r *Renderer) showcaseEmptyHTML(text string) string {
+	return fmt.Sprintf(`<div class="showcase"><p class="showcase-lead" style="text-align:center">%s</p></div>`, esc(text))
 }
