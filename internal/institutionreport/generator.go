@@ -36,19 +36,20 @@ func (g *Generator) DataPackSections(ctx context.Context, tenantID int64, from, 
 	_ = g.pool.QueryRow(ctx, `SELECT count(*), COALESCE(sum(duration),0) FROM recordings
 		WHERE tenant_id=$1 AND deleted_at IS NULL
 		  AND COALESCE(recorded_at, created_at) >= $2 AND COALESCE(recorded_at, created_at) < $3
-		  AND COALESCE(is_demo,false) = false`,
+		  AND COALESCE(is_demo,false) = false
+		  AND COALESCE(duration,0) >= 60`,
 		tenantID, from, to).Scan(&n, &dur)
 	_ = g.pool.QueryRow(ctx, `SELECT count(*) FROM recording_tasks t
 		JOIN recordings r ON r.id = t.recording_id
 		WHERE t.tenant_id=$1 AND r.deleted_at IS NULL
 		  AND COALESCE(r.recorded_at, r.created_at) >= $2 AND COALESCE(r.recorded_at, r.created_at) < $3
-		  AND COALESCE(r.is_demo,false) = false`,
+		  AND COALESCE(r.is_demo,false) = false AND COALESCE(r.duration,0) >= 60`,
 		tenantID, from, to).Scan(&tasks)
 	_ = g.pool.QueryRow(ctx, `SELECT count(*) FROM content_insights i
 		JOIN recordings r ON r.id = i.recording_id
 		WHERE i.tenant_id=$1 AND r.deleted_at IS NULL
 		  AND COALESCE(r.recorded_at, r.created_at) >= $2 AND COALESCE(r.recorded_at, r.created_at) < $3
-		  AND COALESCE(r.is_demo,false) = false`,
+		  AND COALESCE(r.is_demo,false) = false AND COALESCE(r.duration,0) >= 60`,
 		tenantID, from, to).Scan(&insights)
 	_ = g.pool.QueryRow(ctx, `SELECT count(*) FROM content_frequent_questions WHERE tenant_id=$1`, tenantID).Scan(&questions)
 	_ = g.pool.QueryRow(ctx, `SELECT count(*) FROM compliance_findings f
@@ -57,7 +58,8 @@ func (g *Generator) DataPackSections(ctx context.Context, tenantID int64, from, 
 			AND COALESCE(r.is_demo,false) = true)
 		  AND (
 			EXISTS (SELECT 1 FROM recordings r2 WHERE r2.id::text=f.source_id
-				AND COALESCE(r2.recorded_at, r2.created_at) >= $2 AND COALESCE(r2.recorded_at, r2.created_at) < $3)
+				AND COALESCE(r2.recorded_at, r2.created_at) >= $2 AND COALESCE(r2.recorded_at, r2.created_at) < $3
+				AND COALESCE(r2.duration,0) >= 60)
 			OR (NOT EXISTS (SELECT 1 FROM recordings r3 WHERE r3.id::text=f.source_id)
 				AND f.created_at >= $2 AND f.created_at < $3)
 		  )`,
@@ -71,12 +73,14 @@ func (g *Generator) DataPackSections(ctx context.Context, tenantID int64, from, 
 		WHERE tenant_id=$1 AND deleted_at IS NULL
 		  AND COALESCE(recorded_at, created_at) >= $2 AND COALESCE(recorded_at, created_at) < $3
 		  AND COALESCE(is_demo,false) = false
+		  AND COALESCE(duration,0) >= 60
 		  AND LENGTH(COALESCE(transcription_text,'')) > 50`,
 		tenantID, from, to).Scan(&transcribed)
 	_ = g.pool.QueryRow(ctx, `SELECT count(*) FROM recordings
 		WHERE tenant_id=$1 AND deleted_at IS NULL
 		  AND COALESCE(recorded_at, created_at) >= $2 AND COALESCE(recorded_at, created_at) < $3
 		  AND COALESCE(is_demo,false) = false
+		  AND COALESCE(duration,0) >= 60
 		  AND analysis_status = 'completed' AND LENGTH(COALESCE(transcription_text,'')) > 50`,
 		tenantID, from, to).Scan(&analyzed)
 
@@ -127,7 +131,7 @@ func (g *Generator) DataPackSections(ctx context.Context, tenantID int64, from, 
 		WHERE f.tenant_id=$1
 		  AND EXISTS (SELECT 1 FROM recordings r2 WHERE r2.id::text=f.source_id
 			AND COALESCE(r2.recorded_at, r2.created_at) >= $2 AND COALESCE(r2.recorded_at, r2.created_at) < $3
-			AND COALESCE(r2.is_demo,false)=false)
+			AND COALESCE(r2.is_demo,false)=false AND COALESCE(r2.duration,0) >= 60)
 		GROUP BY f.rule_code ORDER BY count(*) DESC`, tenantID, from, to)
 	if err2 == nil {
 		total := 0
@@ -150,7 +154,7 @@ func (g *Generator) DataPackSections(ctx context.Context, tenantID int64, from, 
 		count(*) FILTER (WHERE t.status = 'to_execute' OR t.status = 'done')
 		FROM recording_tasks t JOIN recordings r ON r.id = t.recording_id
 		WHERE t.tenant_id=$1 AND COALESCE(r.recorded_at, r.created_at) >= $2 AND COALESCE(r.recorded_at, r.created_at) < $3
-		  AND COALESCE(r.is_demo,false)=false`, tenantID, from, to)
+		  AND COALESCE(r.is_demo,false)=false AND COALESCE(r.duration,0) >= 60`, tenantID, from, to)
 	if err3 == nil {
 		if rows3.Next() {
 			var nTask, nScript, nDone int
@@ -169,7 +173,8 @@ func (g *Generator) DataPackSections(ctx context.Context, tenantID int64, from, 
 	rows, err = g.pool.Query(ctx, `SELECT rule_code, evidence::text FROM compliance_findings f
 		WHERE f.tenant_id=$1
 		  AND EXISTS (SELECT 1 FROM recordings r2 WHERE r2.id::text=f.source_id
-			AND COALESCE(r2.recorded_at, r2.created_at) >= $2 AND COALESCE(r2.recorded_at, r2.created_at) < $3)
+			AND COALESCE(r2.recorded_at, r2.created_at) >= $2 AND COALESCE(r2.recorded_at, r2.created_at) < $3
+			AND COALESCE(r2.duration,0) >= 60)
 		ORDER BY f.created_at DESC LIMIT 10`, tenantID, from, to)
 	if err == nil {
 		idx := 0
@@ -221,7 +226,7 @@ func (g *Generator) DataPackSections(ctx context.Context, tenantID int64, from, 
 	rows, err = g.pool.Query(ctx, `SELECT r.id, COALESCE(r.transcription_text,'')
 		FROM recordings r WHERE r.tenant_id=$1 AND r.deleted_at IS NULL
 		  AND COALESCE(r.recorded_at, r.created_at) >= $2 AND COALESCE(r.recorded_at, r.created_at) < $3
-		  AND COALESCE(r.is_demo,false) = false
+		  AND COALESCE(r.is_demo,false) = false AND COALESCE(r.duration,0) >= 60
 		ORDER BY COALESCE(r.recorded_at, r.created_at) DESC, r.id DESC LIMIT 12`, tenantID, from, to)
 	if err == nil {
 		for rows.Next() {
