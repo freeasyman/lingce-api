@@ -577,7 +577,7 @@ func whoPostsBlock(whoPosts string) string {
 }
 
 // renderContentUserPrompt 读 user 模板并填充占位符。
-func (s *Service) renderContentUserPrompt(ctx context.Context, tenantID, topicID int64, form string, count int, whoPosts string) (string, error) {
+func (s *Service) renderContentUserPrompt(ctx context.Context, tenantID, topicID int64, form string, count int, whoPosts string, lengthCode ...string) (string, error) {
 	// 全站标准：一行三样齐全，user 模板就读当前形式那一行
 	tpl := s.resolvePromptUserTemplate(ctx, contentFormPromptCode[form], contentUserPromptFallback)
 	brief, err := s.store.fetchTopicBrief(ctx, tenantID, topicID)
@@ -594,7 +594,11 @@ func (s *Service) renderContentUserPrompt(ctx context.Context, tenantID, topicID
 	result = strings.ReplaceAll(result, "{{org_knowledge}}", s.knowledgeBlock(ctx, tenantID))
 	result = strings.ReplaceAll(result, "{{brand_assets}}", s.brandBlock(ctx, tenantID))
 	result = strings.ReplaceAll(result, "{{style_templates}}", s.styleBlock(ctx, tenantID))
-	result = strings.ReplaceAll(result, "{{count_requirement}}", countBlock(count, form))
+	lc := ""
+	if len(lengthCode) > 0 {
+		lc = strings.TrimSpace(lengthCode[0])
+	}
+	result = strings.ReplaceAll(result, "{{count_requirement}}", countBlock(count, form)+articleLengthBlock(form, lc))
 	result = strings.ReplaceAll(result, "{{who_posts}}", whoPostsBlock(whoPosts))
 	for strings.Contains(result, "\n\n\n") {
 		result = strings.ReplaceAll(result, "\n\n\n", "\n\n")
@@ -844,7 +848,11 @@ func (s *Service) resolveContentOutputSchema(ctx context.Context, tenantID int64
 }
 
 // GenerateContentV2 选题 → 内容（按形式）。count<=0 时用简报骨架的默认数量。
-func (s *Service) GenerateContentV2(ctx context.Context, tenantID, topicID int64, form string, count int, whoPosts string) (map[string]any, error) {
+func (s *Service) GenerateContentV2(ctx context.Context, tenantID, topicID int64, form string, count int, whoPosts string, length ...string) (map[string]any, error) {
+	lengthCode := ""
+	if len(length) > 0 {
+		lengthCode = strings.TrimSpace(length[0])
+	}
 	form = normalizeFormCode(form)
 	if _, ok := contentFormPrompt[form]; !ok {
 		return nil, fmt.Errorf("unsupported form: %s", form)
@@ -862,7 +870,7 @@ func (s *Service) GenerateContentV2(ctx context.Context, tenantID, topicID int64
 		return nil, err
 	}
 
-	userPrompt, err := s.renderContentUserPrompt(ctx, tenantID, topicID, form, count, whoPosts)
+	userPrompt, err := s.renderContentUserPrompt(ctx, tenantID, topicID, form, count, whoPosts, lengthCode)
 	if err != nil {
 		return nil, err
 	}
@@ -919,4 +927,32 @@ func parseContentResult(content string) (map[string]any, error) {
 		return nil, fmt.Errorf("parse content output: %w", err)
 	}
 	return out, nil
+}
+
+// articleLengthBlock 公众号文章的篇幅约束。长度由选题大纲的节数决定时不可控，
+// 这里显式给出字数与节数区间；非文章形式返回空串。
+func articleLengthBlock(form, code string) string {
+	if normalizeFormCode(form) != "article" {
+		return ""
+	}
+	type spec struct {
+		label  string
+		words  string
+		sections string
+	}
+	specs := map[string]spec{
+		"short":  {"短篇", "700~900", "3 节"},
+		"medium": {"标准", "1100~1500", "4 节"},
+		"long":   {"长篇", "1800~2400", "5~6 节"},
+	}
+	sp, ok := specs[strings.ToLower(strings.TrimSpace(code))]
+	if !ok {
+		sp = specs["medium"]
+	}
+	return "\n\n【篇幅要求（强制）】\n" +
+		"篇幅档位：" + sp.label + "\n" +
+		"- 正文字数（不含标题、导语、发布包）：" + sp.words + " 字；宁可贴合区间，不要写到两倍长\n" +
+		"- 小节数：" + sp.sections + "；每节 2~3 段，每段 3~5 句\n" +
+		"- 导语 1~2 段（每段不超过 3 句）\n" +
+		"- 若选题大纲的节数与上面不一致，按本节数要求合并或拆分小节，不要增减论点"
 }

@@ -17,6 +17,7 @@ type GenerateAllRequest struct {
 	Form           string `json:"form"`
 	Count          int    `json:"count"`
 	WhoPosts       string `json:"who_posts,omitempty"`
+	Length         string `json:"length,omitempty"` // 文章篇幅：short|medium|long
 	StyleCode      string `json:"style_code,omitempty"`
 	ColorCode      string `json:"color_code,omitempty"`
 	LayoutCode     string `json:"layout_code,omitempty"`
@@ -68,7 +69,7 @@ func (s *Service) runGenerateAll(ctx context.Context, tenantID, contentID int64,
 	}
 
 	// 1) 内容层（record 计费已在入口预检；生成后按既有逻辑扣量）
-	draft, err := s.GenerateContentV2(ctx, tenantID, req.TopicID, form, req.Count, req.WhoPosts)
+	draft, err := s.GenerateContentV2(ctx, tenantID, req.TopicID, form, req.Count, req.WhoPosts, req.Length)
 	if err != nil {
 		fail("content", err)
 		return
