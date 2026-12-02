@@ -32,7 +32,7 @@ func NewRenderer(chromePath string) *Renderer {
 
 const renderCSS = `
 @page{size:A4;margin:18mm 16mm 20mm;
- @bottom-right{content:"第 " counter(page) " 页 共 " counter(pages) " 页";font-family:'LC Sans','Alibaba PuHuiTi 3.0',sans-serif;font-size:7.6pt;color:#9A95B3}}
+ @bottom-center{content:"第 " counter(page) " 页 共 " counter(pages) " 页";font-family:'LC Sans','Alibaba PuHuiTi 3.0',sans-serif;font-size:7.6pt;color:#9A95B3}}
 @page cover{size:A4;margin:0;@bottom-right{content:none}}
 @page back{size:A4;margin:0;@bottom-right{content:none}}
 :root{--indigo:#4B4284;--deep:#2A2447;--magenta:#BC1F9D;--line:#D8D4E4;--muted:#6E6A87}
