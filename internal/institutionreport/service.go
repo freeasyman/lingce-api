@@ -342,7 +342,7 @@ func (s *Service) runGeneration(ctx context.Context, tenantID int64, rep *Report
 	for i := range issues {
 		expected = append(expected, fmt.Sprintf("finding_%d", i+1))
 	}
-	expected = append(expected, "case_1", "case_2", "insight_review", "compliance_review", "followup_review", "holes", "products", "closing", "qa")
+	expected = append(expected, "case_1", "case_2", "insight_review", "compliance_review", "followup_review", "holes", "products", "closing")
 	_ = s.store.PrepareJobs(ctx, rep.ID, expected)
 
 	chapters := map[string]string{}
@@ -428,17 +428,25 @@ func (s *Service) runGeneration(ctx context.Context, tenantID int64, rep *Report
 		chapters[ch] = md
 	}
 
-	// 质检（也计一节，进度到 100% 时确实完成）
-	_ = s.store.StartJob(ctx, rep.ID, "qa")
-	qa, err := s.runQA(ctx, tenantID, system, chapters)
-	if err == nil {
-		_ = s.store.SetQA(ctx, rep.ID, marshalJSON(qa))
-		_ = s.store.FinishJob(ctx, rep.ID, "qa", true, "")
-	} else {
-		_ = s.store.FinishJob(ctx, rep.ID, "qa", false, err.Error())
-	}
-
+	// 章节写完立即转「待审核」，质检放后台跑（不阻塞报告可用）
 	_ = s.store.SetStatus(ctx, rep.ID, StatusAwaitingReview, "")
+	s.qaAsync(ctx, tenantID, system, chapters, rep.ID)
+}
+
+// qaAsync 后台质检：完成回填 qa，失败只记日志（不影响报告状态）。
+func (s *Service) qaAsync(ctx context.Context, tenantID int64, system string, chapters map[string]string, reportID int64) {
+	go func() {
+		bg := context.Background()
+		_ = s.store.StartJob(bg, reportID, "qa")
+		qa, err := s.runQA(bg, tenantID, system, chapters)
+		if err == nil {
+			_ = s.store.SetQA(bg, reportID, marshalJSON(qa))
+			_ = s.store.FinishJob(bg, reportID, "qa", true, "")
+			return
+		}
+		slog.Warn("report qa failed", "report_id", reportID, "error", err)
+		_ = s.store.FinishJob(bg, reportID, "qa", false, err.Error())
+	}()
 }
 
 func (s *Service) runQA(ctx context.Context, tenantID int64, system string, chapters map[string]string) (map[string]any, error) {
@@ -458,12 +466,12 @@ func (s *Service) runQA(ctx context.Context, tenantID int64, system string, chap
 		CallerModule:  "trial_report",
 		FunctionType:  "institution_health_report",
 		Provider:      "dashscope",
-		ModelCode:     "qwen3.8-max",
+		ModelCode:     "qwen3.8-flash",
 		Messages: []llmgateway.Message{
 			{Role: "system", Content: system},
 			{Role: "user", Content: task + "\n\n【成稿】\n" + draft.String()},
 		},
-		Params: &llmgateway.Params{Temperature: 0.1, MaxTokens: 14000, TimeoutSeconds: 900},
+		Params: &llmgateway.Params{Temperature: 0.1, MaxTokens: 4000, TimeoutSeconds: 300},
 	})
 	if err != nil {
 		return nil, err
