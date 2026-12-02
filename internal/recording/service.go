@@ -300,6 +300,11 @@ func (s *Service) ValidateRecordingScopeAccess(ctx context.Context, userType aut
 		return err
 	}
 	if !allowed {
+		if *scope == RecordingScopeConsultant {
+			if dealAllowed, dealErr := s.store.EmployeeHasDealConsultationByEmployee(ctx, userID); dealErr == nil && dealAllowed {
+				return nil
+			}
+		}
 		return fmt.Errorf("recording scope %s requires menu %s", *scope, menuCode)
 	}
 	return nil
