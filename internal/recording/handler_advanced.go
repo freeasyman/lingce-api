@@ -1209,8 +1209,16 @@ func (h *Handler) GetPlayURL(w http.ResponseWriter, r *http.Request) {
 
 	isOwner := !isAdmin && accessRef != nil && accessRef.EmployeeID > 0 && accessRef.EmployeeID == claims.UserID
 	isTenantAdmin := false
+	isDealAdmin := false
 	if !isAdmin && claims.TenantID != nil {
 		isTenantAdmin = h.isTenantRecordingAdmin(r.Context(), *claims.TenantID, claims.UserID)
+		if !isTenantAdmin {
+			isDealAdmin, err = h.service.store.EmployeeIsDealAdmin(r.Context(), *claims.TenantID, claims.UserID)
+			if err != nil {
+				httputil.WriteInternalError(w, err.Error())
+				return
+			}
+		}
 	}
 	isListener := false
 	if !isAdmin && !isOwner && !isTenantAdmin && accessRef != nil && accessRef.EmployeeID > 0 {
@@ -1237,7 +1245,7 @@ func (h *Handler) GetPlayURL(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	policyAllowed := isAdmin || (hasViewAbility && cfg.PlaybackEnabled && (isOwner || isListener || isTenantAdmin) && withinWindow)
+	policyAllowed := isAdmin || (hasViewAbility && cfg.PlaybackEnabled && (isOwner || isListener || isTenantAdmin || isDealAdmin) && withinWindow)
 
 	var grant *PlaybackGrant
 	if !policyAllowed {
@@ -1533,6 +1541,11 @@ func (h *Handler) GetPlaybackPermission(w http.ResponseWriter, r *http.Request) 
 	isPlatformAdmin := claims.UserType == auth.UserTypeAdmin
 	isOwner := accessRef.EmployeeID > 0 && accessRef.EmployeeID == claims.UserID
 	isTenantAdmin := h.isTenantRecordingAdmin(r.Context(), tenantID, claims.UserID)
+	isDealAdmin, dealAdminErr := h.service.store.EmployeeIsDealAdmin(r.Context(), tenantID, claims.UserID)
+	if dealAdminErr != nil {
+		httputil.WriteInternalError(w, dealAdminErr.Error())
+		return
+	}
 	isListener := false
 	if !isOwner && !isTenantAdmin && accessRef.EmployeeID > 0 {
 		isListener, err = h.service.store.IsPlaybackListener(r.Context(), tenantID, accessRef.EmployeeID, claims.UserID)
@@ -1558,14 +1571,14 @@ func (h *Handler) GetPlaybackPermission(w http.ResponseWriter, r *http.Request) 
 			}
 		}
 	}
-	isPlaybackSubject := isOwner || isListener || isTenantAdmin
+	isPlaybackSubject := isOwner || isListener || isTenantAdmin || isDealAdmin
 	canPlay := isPlatformAdmin || (hasViewAbility && isPlaybackSubject && cfg.PlaybackEnabled && withinWindow)
 	canRequest := isPlatformAdmin || (hasViewAbility && isPlaybackSubject)
 
 	httputil.WriteSuccess(w, map[string]any{
 		"is_owner":           isOwner,
 		"is_listener":        isListener,
-		"is_admin":           isPlatformAdmin || isTenantAdmin,
+		"is_admin":           isPlatformAdmin || isTenantAdmin || isDealAdmin,
 		"within_window":      withinWindow,
 		"playback_enabled":   cfg.PlaybackEnabled,
 		"can_view":           hasViewAbility,

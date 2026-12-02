@@ -130,6 +130,25 @@ func (s *Store) EmployeeHasEmrAbility(ctx context.Context, tenantID, employeeID 
 // EmployeeHasDealAbility 判断员工是否在赢客专家里具备查看接待的能力。
 // 赢客专家详情页的录音播放与 EMR 共用同一套窗口/本人/名单规则，
 // 但员工不一定有 EMR 权限，因此把 deal.consultation.read 作为等价查看能力。
+// EmployeeIsDealAdmin 判断员工是否是赢客专家的机构负责人（全机构数据范围）。
+func (s *Store) EmployeeIsDealAdmin(ctx context.Context, tenantID, employeeID int64) (bool, error) {
+	const query = `
+		SELECT 1
+		FROM deal_expert_permission_assignments
+		WHERE tenant_id = $1 AND employee_id = $2 AND enabled = TRUE
+		  AND (role_code = 'deal_admin' OR data_scope = 'tenant')
+		LIMIT 1
+	`
+	var found int
+	if err := s.pool.QueryRow(ctx, query, tenantID, employeeID).Scan(&found); err != nil {
+		if err == pgx.ErrNoRows {
+			return false, nil
+		}
+		return false, err
+	}
+	return found == 1, nil
+}
+
 // EmployeeHasDealConsultationByEmployee 判断员工是否有赢客专家接待查看能力。
 func (s *Store) EmployeeHasDealConsultationByEmployee(ctx context.Context, employeeID int64) (bool, error) {
 	var tenantID int64
