@@ -263,8 +263,8 @@ var _ = time.Now
 // showcaseHTML 灵感展台：系统直接排版，逐字保真。
 func (r *Renderer) showcaseHTML(insights []InsightCandidate) string {
 	var b strings.Builder
-	b.WriteString(`<div class="showcase"><h1>灵感展台：我们已经替你写好的内容</h1>`)
-	b.WriteString(`<p class="showcase-lead">下面这几条，是从你的真实接诊对话里挖出来的素材——每条都带着患者原话，也写好了可以直接发的钩子。</p>`)
+	b.WriteString(`<div class="showcase"><h1>灵感展台：从你的对话里挖出的原料</h1>`)
+	b.WriteString(`<p class="showcase-lead">以下是被勾选进入报告的那几条：每条都带着患者原话和一条起好的钩子。它们还不是成品——文案和图片尚未制作——但离成品只差最后一步。</p>`)
 	for _, c := range insights {
 		fmt.Fprintf(&b, `<div class="showcase-item"><div class="showcase-tag">%s｜%s</div>`, esc(c.Type), esc(c.Topic))
 		if c.Quote != "" {
