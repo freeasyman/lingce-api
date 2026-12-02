@@ -176,8 +176,8 @@ func (g *Generator) DataPackSections(ctx context.Context, tenantID int64, from, 
 	}
 
 	if transcribed < n {
-		fmt.Fprintf(&b, "> 数据完备性提示：本期 %d 通录音中，%d 通无有效转写，%d 通未完成分析。报告中涉及这些录音的判断只能基于已有转写，缺失部分不要臆测。\n\n",
-			n, n-transcribed, n-analyzed)
+		fmt.Fprintf(&b, "> 数据完备性提示：本期 %d 通录音中，%d 通无有效转写，%d 通未完成分析。这 %d 通未完成转写与分析，**不纳入本报告的判断范围**；报告中所有判断只基于已完成转写的录音，缺失部分不得推演。\n\n",
+			n, n-transcribed, n-analyzed, n-transcribed)
 	}
 
 	b.WriteString("## 合规预警\n\n")
@@ -234,20 +234,29 @@ func (g *Generator) DataPackSections(ctx context.Context, tenantID int64, from, 
 	b.WriteString("\n")
 
 	sections := map[int64]string{}
-	rows, err = g.pool.Query(ctx, `SELECT r.id, COALESCE(r.transcription_text,'')
+	rows, err = g.pool.Query(ctx, `SELECT r.id, COALESCE(r.transcription_text,''),
+		COALESCE(r.recorded_at, r.created_at)::date, COALESCE(NULLIF(r.business_scope,''),'未知')
 		FROM recordings r WHERE r.tenant_id=$1 AND r.deleted_at IS NULL
 		  AND COALESCE(r.recorded_at, r.created_at) >= $2 AND COALESCE(r.recorded_at, r.created_at) < $3
 		  AND COALESCE(r.is_demo,false) = false AND COALESCE(r.duration,0) >= 60
 		ORDER BY COALESCE(r.recorded_at, r.created_at) DESC, r.id DESC LIMIT 12`, tenantID, from, to)
 	if err == nil {
+		seq := 0
 		for rows.Next() {
 			var id int64
 			var text string
-			if rows.Scan(&id, &text) != nil {
+			var recDate time.Time
+			var role string
+			if rows.Scan(&id, &text, &recDate, &role) != nil {
 				continue
 			}
+			seq++
+			roleCN := map[string]string{"doctor": "医生", "consultant": "咨询师", "frontdesk": "前台", "therapist": "治疗师"}[role]
+			if roleCN == "" {
+				roleCN = "其它"
+			}
 			var sb strings.Builder
-			fmt.Fprintf(&sb, "\n### 录音 %d\n\n", id)
+			fmt.Fprintf(&sb, "\n### 对话 %d（%d月%d日 · %s）\n\n", seq, int(recDate.Month()), recDate.Day(), roleCN)
 			sb.WriteString("转写全文：\n")
 			sb.WriteString(truncate(text, 4000))
 			sb.WriteString("\n")
