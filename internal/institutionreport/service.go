@@ -382,7 +382,16 @@ func (s *Service) runGeneration(ctx context.Context, tenantID int64, rep *Report
 					base = len(ids) / 2
 				}
 				rid := ids[(base+idx)%len(ids)]
-				chapterPack = pack[:strings.Index(pack, "### 录音")] + sections[rid]
+				marker := "### 对话"
+				cut := strings.Index(pack, marker)
+				if cut < 0 {
+					cut = strings.Index(pack, "### 录音")
+				}
+				if cut >= 0 {
+					chapterPack = pack[:cut] + sections[rid]
+				} else {
+					chapterPack = pack + "\n\n" + sections[rid]
+				}
 			}
 		}
 		if strings.HasPrefix(ch, "case_") {
