@@ -28,19 +28,31 @@ type Service struct {
 
 // NewService 创建 Service。
 func NewService(pool *pgxpool.Pool, llm *llmgateway.Client, chromePath string) *Service {
-	// 启动恢复：上次进程中断时处于 generating 的报告标记为失败，避免永久卡住。
-	if _, err := pool.Exec(context.Background(), `UPDATE institution_reports
-		SET status='failed', error_message='服务重启导致生成中断，请重新生成', updated_at=now()
-		WHERE status='generating'`); err != nil {
-		slog.Warn("recover orphan reports failed", "error", err)
-	}
-	return &Service{
+	svc := &Service{
 		store:    NewStore(pool),
 		gen:      NewGenerator(pool, llm),
 		renderer: NewRenderer(chromePath),
 		llm:      llm,
 		selector: NewInsightSelector(pool),
 	}
+	// 启动续跑：进程重启导致生成中断的报告，自动重新生成（不再标记失败）
+	go func() {
+		time.Sleep(5 * time.Second)
+		ctx := context.Background()
+		rows, err := svc.store.ListGenerating(ctx)
+		if err != nil {
+			slog.Warn("resume interrupted reports: list failed", "error", err)
+			return
+		}
+		for _, r := range rows {
+			if err := svc.store.ClearJobs(ctx, r.ID); err != nil {
+				continue
+			}
+			slog.Info("resuming interrupted report generation", "report_id", r.ID, "tenant_id", r.TenantID)
+			go svc.runGeneration(ctx, r.TenantID, r)
+		}
+	}()
+	return svc
 }
 
 // Store 暴露存储层。

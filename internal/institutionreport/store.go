@@ -454,3 +454,21 @@ func (s *Store) SetSelectedInsights(ctx context.Context, id int64, ids []int64) 
 	_, err := s.pool.Exec(ctx, `UPDATE institution_reports SET selected_insights=$2::jsonb, updated_at=now() WHERE id=$1`, id, marshalJSON(ids))
 	return err
 }
+
+// ListGenerating 列出生成中的报告（用于服务重启后续跑）。
+func (s *Store) ListGenerating(ctx context.Context) ([]*Report, error) {
+	rows, err := s.pool.Query(ctx, `SELECT `+reportColumns+` FROM institution_reports WHERE status='generating'`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*Report
+	for rows.Next() {
+		r, err := scanReport(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
