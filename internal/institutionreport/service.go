@@ -382,7 +382,17 @@ func (s *Service) runGeneration(ctx context.Context, tenantID int64, rep *Report
 					base = len(ids) / 2
 				}
 				rid := ids[(base+idx)%len(ids)]
-				chapterPack = pack[:strings.Index(pack, "### 录音")] + sections[rid]
+				// 素材包逐通明细标题从「### 录音」改为「### 对话」；两者都兼容，
+				// 找不到标题时把本节追加到包尾，绝不切片 -1（否则 slice bounds panic）。
+				globalPack := ""
+				if i := strings.Index(pack, "\n### 对话 "); i >= 0 {
+					globalPack = pack[:i]
+				} else if i := strings.Index(pack, "\n### 录音 "); i >= 0 {
+					globalPack = pack[:i]
+				} else {
+					globalPack = pack
+				}
+				chapterPack = globalPack + "\n" + sections[rid]
 			}
 		}
 		if strings.HasPrefix(ch, "case_") {
