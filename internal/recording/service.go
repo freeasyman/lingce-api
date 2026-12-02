@@ -295,16 +295,18 @@ func (s *Service) ValidateRecordingScopeAccess(ctx context.Context, userType aut
 		return nil
 	}
 
+	// 赢客专家是独立产品：有该产品接待权限就直接放行，不再依赖旧机构菜单。
+	if *scope == RecordingScopeConsultant {
+		if dealAllowed, dealErr := s.store.EmployeeHasDealConsultationByEmployee(ctx, userID); dealErr == nil && dealAllowed {
+			return nil
+		}
+	}
+
 	allowed, err := s.store.EmployeeHasInstitutionMenuAccess(ctx, userID, menuCode)
 	if err != nil {
 		return err
 	}
 	if !allowed {
-		if *scope == RecordingScopeConsultant {
-			if dealAllowed, dealErr := s.store.EmployeeHasDealConsultationByEmployee(ctx, userID); dealErr == nil && dealAllowed {
-				return nil
-			}
-		}
 		return fmt.Errorf("recording scope %s requires menu %s", *scope, menuCode)
 	}
 	return nil
@@ -320,18 +322,18 @@ func (s *Service) ValidateBusinessScopeAccess(ctx context.Context, userType auth
 		return nil
 	}
 
+	// 赢客专家是独立产品：有该产品接待权限就直接放行，不再依赖旧机构菜单。
+	if strings.EqualFold(strings.TrimSpace(businessScope), "consultant") {
+		if dealAllowed, dealErr := s.store.EmployeeHasDealConsultationByEmployee(ctx, userID); dealErr == nil && dealAllowed {
+			return nil
+		}
+	}
+
 	allowed, err := s.store.EmployeeHasInstitutionMenuAccess(ctx, userID, menuCode)
 	if err != nil {
 		return err
 	}
 	if !allowed {
-		// 赢客专家（deal）成员可能没有旧版「咨询师录音」菜单，
-		// 但只要产品权限里具备接待查看能力，就允许读取接待录音。
-		if strings.EqualFold(strings.TrimSpace(businessScope), "consultant") {
-			if dealAllowed, dealErr := s.store.EmployeeHasDealConsultationByEmployee(ctx, userID); dealErr == nil && dealAllowed {
-				return nil
-			}
-		}
 		return fmt.Errorf("business scope %s requires menu %s", strings.TrimSpace(businessScope), menuCode)
 	}
 	return nil
