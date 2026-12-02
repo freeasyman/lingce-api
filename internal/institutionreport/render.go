@@ -32,9 +32,9 @@ func NewRenderer(chromePath string) *Renderer {
 
 const renderCSS = `
 @page{size:A4;margin:18mm 16mm 20mm;
- @bottom-center{content:"第 " counter(page) " 页 共 " counter(pages) " 页";font-family:'LC Sans','Alibaba PuHuiTi 3.0',sans-serif;font-size:7.6pt;color:#9A95B3}}
-@page cover{size:A4;margin:0;@bottom-right{content:none}}
-@page back{size:A4;margin:0;@bottom-right{content:none}}
+ @bottom-center{content:"第 " counter(page) " 页 共 __TOTAL__ 页";font-family:'LC Sans','Alibaba PuHuiTi 3.0',sans-serif;font-size:7.6pt;color:#9A95B3}}
+@page cover{size:A4;margin:0;counter-increment:page 0;@bottom-center{content:none}}
+@page back{size:A4;margin:0;counter-increment:page 0;@bottom-center{content:none}}
 :root{--indigo:#4B4284;--deep:#2A2447;--magenta:#BC1F9D;--line:#D8D4E4;--muted:#6E6A87}
 html,body{margin:0;padding:0}
 *{box-sizing:border-box}
@@ -86,29 +86,64 @@ type ShowcaseSet struct {
 
 // Render 渲染报告 PDF。
 func (r *Renderer) Render(ctx context.Context, cover Cover, chapters map[string]string, sc ShowcaseSet) ([]byte, error) {
-	html := r.buildHTML(cover, chapters, sc)
 	dir, err := os.MkdirTemp("", "report-*")
 	if err != nil {
 		return nil, err
 	}
 	defer os.RemoveAll(dir)
-	htmlPath := filepath.Join(dir, "report.html")
-	pdfPath := filepath.Join(dir, "report.pdf")
-	if err := os.WriteFile(htmlPath, []byte(html), 0o644); err != nil {
+
+	render := func(html, name string) ([]byte, error) {
+		htmlPath := filepath.Join(dir, name+".html")
+		pdfPath := filepath.Join(dir, name+".pdf")
+		if err := os.WriteFile(htmlPath, []byte(html), 0o644); err != nil {
+			return nil, err
+		}
+		cmd := exec.CommandContext(ctx, r.ChromePath,
+			"--headless=new", "--disable-gpu", "--no-pdf-header-footer",
+			"--print-to-pdf="+pdfPath, "file://"+htmlPath)
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		if err := cmd.Run(); err != nil {
+			return nil, fmt.Errorf("chrome render: %w %s", err, truncate(stderr.String(), 300))
+		}
+		return os.ReadFile(pdfPath)
+	}
+
+	// 第一遍：页脚总数占位，数出总页数
+	pdf, err := render(r.buildHTML(cover, chapters, sc, 0), "pass1")
+	if err != nil {
 		return nil, err
 	}
-	cmd := exec.CommandContext(ctx, r.ChromePath,
-		"--headless=new", "--disable-gpu", "--no-pdf-header-footer",
-		"--print-to-pdf="+pdfPath, "file://"+htmlPath)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("chrome render: %w %s", err, truncate(stderr.String(), 300))
+	total := countPDFPages(pdf)
+	bodyPages := total - 2 // 去掉封面与封底
+	if bodyPages < 0 {
+		bodyPages = 0
 	}
-	return os.ReadFile(pdfPath)
+	// 第二遍：写入真实的正文页数（封面/封底不参与计数）
+	pdf, err = render(r.buildHTML(cover, chapters, sc, bodyPages), "pass2")
+	if err != nil {
+		return nil, err
+	}
+	return pdf, nil
 }
 
-func (r *Renderer) buildHTML(cover Cover, chapters map[string]string, sc ShowcaseSet) string {
+// countPDFPages 统计 PDF 页数（Chrome 输出结构里每页都有 /Type /Page）。
+func countPDFPages(data []byte) int {
+	n := 0
+	for i := 0; i+10 < len(data); i++ {
+		if data[i] == '/' && bytes.HasPrefix(data[i:], []byte("/Type /Page")) {
+			// 排除 /Pages
+			j := i + len("/Type /Page")
+			if j < len(data) && data[j] == 's' {
+				continue
+			}
+			n++
+		}
+	}
+	return n
+}
+
+func (r *Renderer) buildHTML(cover Cover, chapters map[string]string, sc ShowcaseSet, totalPages int) string {
 	var b strings.Builder
 	title := strings.TrimSpace(cover.Title)
 	if title == "" {
@@ -120,7 +155,8 @@ func (r *Renderer) buildHTML(cover Cover, chapters map[string]string, sc Showcas
 		subtitle = "灵策智能医疗 · 体验观察报告"
 	}
 	dateText := strings.TrimSpace(cover.DateText)
-	b.WriteString(`<html><head><meta charset="utf-8"><style>` + fontFaceCSS() + renderCSS + `</style></head><body>`)
+	css := strings.ReplaceAll(renderCSS, "__TOTAL__", fmt.Sprintf("%d", totalPages))
+	b.WriteString(`<html><head><meta charset="utf-8"><style>` + fontFaceCSS() + css + `</style></head><body>`)
 
 	// 封面
 	b.WriteString(`<div class="cover"><div class="slab"><div class="fill"></div><div class="mag"></div><div class="ind"></div></div>`)
