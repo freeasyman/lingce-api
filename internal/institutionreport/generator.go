@@ -84,8 +84,19 @@ func (g *Generator) DataPackSections(ctx context.Context, tenantID int64, from, 
 		  AND analysis_status = 'completed' AND LENGTH(COALESCE(transcription_text,'')) > 50`,
 		tenantID, from, to).Scan(&analyzed)
 
-	fmt.Fprintf(&b, "## 基础指标（仅统计观察期内）\n\n- 接诊录音：%d 通，总时长 %d 分钟\n- 其中已完成转写：%d 通；已完成分析：%d 通\n- 本期回访任务：%d 条\n- 本期灵感：%d 条\n- 候选问题：%d 条\n- 本期合规预警：%d 次（AI 识别、待人工核实）\n- 客户总数：%d 名；随访记录：%d 次\n\n",
+	fmt.Fprintf(&b, "## 基础指标（仅统计观察期内）\n\n- 有效录音：%d 通，总时长 %d 分钟（已剔除时长不足 60 秒的无效片段）\n- 其中已完成转写：%d 通；已完成分析：%d 通\n- 本期回访任务：%d 条\n- 本期灵感：%d 条\n- 候选问题：%d 条\n- 本期合规预警：%d 次（AI 识别、待人工核实）\n- 客户总数：%d 名；随访记录：%d 次\n\n",
 		n, dur/60, transcribed, analyzed, tasks, insights, questions, risks, customers, followups)
+	// 角色结构：医生/咨询师分列（随访只从医生录音生成，此结构决定体验段是否激活）
+	docCnt, conCnt, otherCnt := 0, 0, 0
+	_ = g.pool.QueryRow(ctx, `SELECT
+		count(*) FILTER (WHERE business_scope='doctor'),
+		count(*) FILTER (WHERE business_scope='consultant'),
+		count(*) FILTER (WHERE business_scope IS NULL OR business_scope NOT IN ('doctor','consultant'))
+		FROM recordings WHERE tenant_id=$1 AND deleted_at IS NULL
+		  AND COALESCE(recorded_at, created_at) >= $2 AND COALESCE(recorded_at, created_at) < $3
+		  AND COALESCE(is_demo,false) = false AND COALESCE(duration,0) >= 60`,
+		tenantID, from, to).Scan(&docCnt, &conCnt, &otherCnt)
+	fmt.Fprintf(&b, "- 角色结构：医生录音 %d 通；咨询师录音 %d 通；其它 %d 通（随访任务只从医生录音生成）\n\n", docCnt, conCnt, otherCnt)
 	// 灵感类型分布（归一化后）与价值计数
 	b.WriteString("## 灵感盘点（本期，按所属录音时间统计）\n\n")
 	rows, err := g.pool.Query(ctx, `SELECT type, count(*), count(*) FILTER (WHERE payload->>'value_level'='高'),
