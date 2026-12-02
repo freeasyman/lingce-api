@@ -152,6 +152,30 @@ func (s *Service) resolveDraftSystemPrompt(ctx context.Context, tenantID int64, 
 	return systemPrompt, modelRef, source
 }
 
+// resolvePromptByCodeWithSource 与 resolvePromptByCode 相同，但返回来源（code_fallback / db:code / db:code+tenant）。
+// 用于把"提示词到底来自 DB 还是代码兜底"显式打进日志，避免改了代码却仍按 DB 旧规则跑。
+func (s *Service) resolvePromptByCodeWithSource(ctx context.Context, tenantID int64, code, fallback string) (string, string) {
+	if s.store == nil || s.store.pool == nil {
+		return fallback, "code_fallback"
+	}
+	prompt := fallback
+	source := "code_fallback"
+	if p, err := s.store.getPromptByCode(ctx, code); err != nil {
+		slog.Warn("load prompt module failed", "error", err, "code", code)
+	} else if p != nil && strings.TrimSpace(p.SystemPrompt) != "" {
+		prompt = strings.TrimSpace(p.SystemPrompt)
+		if strings.TrimSpace(p.UserPrompt) != "" {
+			prompt = prompt + "\n\n" + strings.TrimSpace(p.UserPrompt)
+		}
+		source = "db:" + code
+	}
+	if o, err := s.store.getTenantPromptOverride(ctx, tenantID, code); err == nil && o != nil && strings.TrimSpace(o.SystemPrompt) != "" {
+		prompt = strings.TrimSpace(o.SystemPrompt)
+		source += "+tenant"
+	}
+	return prompt, source
+}
+
 // resolvePromptByCode 按 code 从旧提示词模块取 prompt（含机构覆盖）；DB 无则用 fallback。
 // 用于非创作类 prompt（选题/补全/计划/归并/AI先答/学模板/明验/洞察提取）。
 func (s *Service) resolvePromptByCode(ctx context.Context, tenantID int64, code, fallback string) string {

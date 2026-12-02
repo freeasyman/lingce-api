@@ -509,6 +509,17 @@ const contentUserPromptFallback = "选题简报如下（JSON）：\n\n{{topic_br
 	contentHardRules
 
 // resolvePromptUserTemplate 读 user_prompt_template（表），空则用代码兜底。
+// resolvePromptUserTemplateWithSource 返回用户模板与来源（code_fallback / db:code）。
+func (s *Service) resolvePromptUserTemplateWithSource(ctx context.Context, code, fallback string) (string, string) {
+	if s.store == nil || s.store.pool == nil {
+		return fallback, "code_fallback"
+	}
+	if p, err := s.store.getPromptByCode(ctx, code); err == nil && p != nil && strings.TrimSpace(p.UserPrompt) != "" {
+		return strings.TrimSpace(p.UserPrompt), "db:" + code
+	}
+	return fallback, "code_fallback"
+}
+
 func (s *Service) resolvePromptUserTemplate(ctx context.Context, code, fallback string) string {
 	if p, err := s.store.getPromptByCode(ctx, code); err == nil && p != nil && strings.TrimSpace(p.UserPrompt) != "" {
 		return strings.TrimSpace(p.UserPrompt)

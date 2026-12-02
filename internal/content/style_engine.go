@@ -367,12 +367,14 @@ func (s *Service) styleCopyBlock(ctx context.Context, tenantID, topicID int64, c
 // ---------------------------------------------------------------------------
 
 // styleLLMCall 用样式提示词模块调用文本模型，返回解析后的 JSON 对象。
-func (s *Service) styleLLMCall(ctx context.Context, tenantID int64, code string, vars map[string]string, fallbackSystem, fallbackUser string) (map[string]any, error) {
+func (s *Service) styleLLMCall(ctx context.Context, tenantID int64, code string, vars map[string]string, fallbackSystem, fallbackUser string) (map[string]any, string, error) {
 	if s.llmClient == nil {
-		return nil, fmt.Errorf("llm gateway is not configured")
+		return nil, "no_llm", fmt.Errorf("llm gateway is not configured")
 	}
-	systemPrompt := s.resolvePromptByCode(ctx, tenantID, code, fallbackSystem)
-	userTemplate := s.resolvePromptUserTemplate(ctx, code, fallbackUser)
+	systemPrompt, systemSource := s.resolvePromptByCodeWithSource(ctx, tenantID, code, fallbackSystem)
+	userTemplate, userSource := s.resolvePromptUserTemplateWithSource(ctx, code, fallbackUser)
+	// 显式记录提示词来源：改规则时若 DB 有覆盖，代码里的兜底不会生效，这里能一眼看出
+	slog.Info("style prompt source", "code", code, "tenant", tenantID, "system", systemSource, "user", userSource)
 	userPrompt := userTemplate
 	for k, v := range vars {
 		userPrompt = strings.ReplaceAll(userPrompt, "{{"+k+"}}", v)
@@ -381,9 +383,10 @@ func (s *Service) styleLLMCall(ctx context.Context, tenantID int64, code string,
 		userPrompt = strings.ReplaceAll(userPrompt, "\n\n\n", "\n\n")
 	}
 
+	origin := systemSource + "|" + userSource
 	selectedModel, err := s.resolveLLMModelConfig(ctx, tenantID, []string{code, "content_generation", "chat"})
 	if err != nil {
-		return nil, fmt.Errorf("resolve llm config for style: %w", err)
+		return nil, origin, fmt.Errorf("resolve llm config for style: %w", err)
 	}
 	llmReq := llmgateway.TextInferenceRequest{
 		TenantID:      tenantID,
@@ -407,9 +410,10 @@ func (s *Service) styleLLMCall(ctx context.Context, tenantID int64, code string,
 	}
 	resp, err := s.llmClient.TextInference(ctx, llmReq)
 	if err != nil {
-		return nil, fmt.Errorf("style inference: %w", err)
+		return nil, origin, fmt.Errorf("style inference: %w", err)
 	}
-	return extractJSONObject(resp.Content)
+	obj, err := extractJSONObject(resp.Content)
+	return obj, origin, err
 }
 
 const styleRecommendFallbackSystem = `你是医疗新媒体视觉总监。根据文稿内容，在给定候选集里实时推荐最合适的【画风 + 配色（+ 版式）】组合。
@@ -494,13 +498,13 @@ func (s *Service) RecommendStyleCandidates(ctx context.Context, tenantID int64, 
 		"avoid":      renderAvoidBlock(req.AvoidStyles, req.AvoidLayouts, req.AvoidColors),
 		"user_note":  strings.TrimSpace(req.UserNote),
 	}
-	obj, err := s.styleLLMCall(ctx, tenantID, stylePromptCodeRecommend, vars, styleRecommendFallbackSystem, styleRecommendFallbackUser)
+	obj, promptOrigin, err := s.styleLLMCall(ctx, tenantID, stylePromptCodeRecommend, vars, styleRecommendFallbackSystem, styleRecommendFallbackUser)
 	if err != nil {
 		return nil, err
 	}
 	plans := parseStylePlans(obj, all, form)
 	if len(plans) == 0 {
-		return nil, fmt.Errorf("style recommend returned no valid candidate")
+		return nil, fmt.Errorf("style recommend returned no valid candidate (prompt_source=%s)", promptOrigin)
 	}
 	// 过滤掉被排除的组合；若全被排除则退回原始结果。
 	filtered := filterAvoided(plans, req.AvoidStyles, req.AvoidLayouts, req.AvoidColors)
@@ -738,7 +742,7 @@ func (s *Service) BuildStylePrompts(ctx context.Context, tenantID int64, req Sty
 		"brand_assets":  s.brandBlock(ctx, tenantID),
 		"hard_rules":    contentHardRules,
 	}
-	obj, err := s.styleLLMCall(ctx, tenantID, stylePromptCodePrompts, vars, stylePromptsFallbackSystem, stylePromptsFallbackUser)
+	obj, _, err := s.styleLLMCall(ctx, tenantID, stylePromptCodePrompts, vars, stylePromptsFallbackSystem, stylePromptsFallbackUser)
 	if err != nil {
 		return nil, err
 	}
