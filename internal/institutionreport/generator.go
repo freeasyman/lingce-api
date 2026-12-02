@@ -193,7 +193,7 @@ func (g *Generator) DataPackSections(ctx context.Context, tenantID int64, from, 
 			var rule, ev string
 			if rows.Scan(&rule, &ev) == nil {
 				idx++
-				fmt.Fprintf(&b, "%d. [%s] %s\n", idx, rule, truncate(ev, 400))
+				fmt.Fprintf(&b, "%d. [%s] %s\n", idx, complianceRiskLabel(rule), truncate(ev, 400))
 			}
 		}
 		rows.Close()
@@ -206,11 +206,13 @@ func (g *Generator) DataPackSections(ctx context.Context, tenantID int64, from, 
 		WHERE t.tenant_id=$1 AND COALESCE(r.recorded_at, r.created_at) >= $2 AND COALESCE(r.recorded_at, r.created_at) < $3
 		ORDER BY t.id LIMIT 25`, tenantID, from, to)
 	if err == nil {
+		taskSeq := 0
 		for rows.Next() {
 			var id int64
 			var title, status, script, next string
 			if rows.Scan(&id, &title, &status, &script, &next) == nil {
-				fmt.Fprintf(&b, "- 任务 %d「%s」状态 %s；约定时间 %s；话术：「%s」\n", id, title, status, orNone(next), truncate(script, 160))
+				taskSeq++
+				fmt.Fprintf(&b, "- 任务 %d「%s」状态 %s；约定时间 %s；话术：「%s」\n", taskSeq, title, status, orNone(next), truncate(script, 160))
 			}
 		}
 		rows.Close()
