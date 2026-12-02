@@ -299,6 +299,14 @@ func (s *Store) PrepareJobs(ctx context.Context, reportID int64, chapters []stri
 	return nil
 }
 
+// EnsureJob 确保某章节任务行存在（异步质检用，不计入进度）。
+func (s *Store) EnsureJob(ctx context.Context, reportID int64, chapter string) error {
+	_, err := s.pool.Exec(ctx, `INSERT INTO institution_report_jobs (report_id, chapter, round, status)
+		SELECT $1,$2,3,'pending'
+		WHERE NOT EXISTS (SELECT 1 FROM institution_report_jobs WHERE report_id=$1 AND chapter=$2)`, reportID, chapter)
+	return err
+}
+
 // StartJob 把章节任务置为 running。
 func (s *Store) StartJob(ctx context.Context, reportID int64, chapter string) error {
 	_, err := s.pool.Exec(ctx, `UPDATE institution_report_jobs SET status='running', started_at=now()
