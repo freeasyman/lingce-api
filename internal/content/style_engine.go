@@ -40,6 +40,9 @@ const (
 	styleCandidateColor  = "color"
 
 	styleSizePortrait = "1328x1770"
+	// 公众号文章：封面 2.35:1（首图规范），内图 4:3
+	articleCoverSize  = "1200x510"
+	articleInlineSize = "1024x768"
 	styleSizeSquare   = "1024x1024"
 
 	styleCandidateCacheTTL = 5 * time.Minute
@@ -444,6 +447,7 @@ const stylePromptsFallbackSystem = `你是医疗新媒体视觉总监兼生图�
 
 const stylePromptsFallbackUser = `【形式】{{form}}
 【图位数量】{{count}}
+【图位约定】article（公众号文章）：第 1 条提示词是封面（2.35:1 横版，标题与主体放在中间安全区，左右留边，避免分享时被裁成 1:1 切掉），其余按章节顺序是内图（4:3）；graphic/moments/poster 图位之间无特殊顺序。
 【已选画风】{{style}}
 【已选配色】{{color}}
 【已选版式】{{layout}}

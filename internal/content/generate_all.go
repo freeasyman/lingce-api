@@ -91,10 +91,15 @@ func (s *Service) runGenerateAll(ctx context.Context, tenantID, contentID int64,
 		}
 	}
 	if plan.StyleCode != "" {
+		promptCount := req.Count
+		if form == "article" {
+			// 文章：1 张封面 + 每节 1 张内图
+			promptCount = req.Count + 1
+		}
 		pr, err := s.BuildStylePrompts(ctx, tenantID, StylePromptsRequest{
 			Form: form, TopicID: req.TopicID, Copy: copyRaw,
 			StyleCode: plan.StyleCode, ColorCode: plan.ColorCode, LayoutCode: plan.LayoutCode,
-			Count: req.Count,
+			Count: promptCount,
 		})
 		if err != nil {
 			fail("prompts", err)
@@ -136,8 +141,19 @@ func (s *Service) runGenerateAll(ctx context.Context, tenantID, contentID int64,
 	if req.ReferenceImage != "" {
 		refURL = req.ReferenceImage
 	}
+	var sizes []string
+	if form == "article" {
+		sizes = make([]string, len(prompts))
+		for i := range sizes {
+			if i == 0 {
+				sizes[i] = articleCoverSize
+			} else {
+				sizes[i] = articleInlineSize
+			}
+		}
+	}
 	slog.Info("generate-all images started", "tenant_id", tenantID, "content_id", contentID, "count", len(prompts), "style", plan.StyleCode)
-	s.generateImagesAsync(ctx, tenantID, contentID, prompts, refURL, req.LogoURL, req.QRURL, size, "running")
+	s.generateImagesAsyncWithSizes(ctx, tenantID, contentID, prompts, refURL, req.LogoURL, req.QRURL, size, sizes, "running")
 }
 
 func draftTitle(d map[string]any) string {

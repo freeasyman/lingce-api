@@ -91,6 +91,12 @@ func (h *Handler) GenerateImageAsync(w http.ResponseWriter, r *http.Request) {
 // generateImagesAsync 后台按顺序生成多张图（朋友圈配图等），逐张写回 content.images。
 // 复用分镜异步的 generation_status 机制：浏览器退出不中断。
 func (s *Service) generateImagesAsync(ctx context.Context, tenantID, contentID int64, prompts []string, referenceImage, logoURL, qrURL, size, stage string) {
+	s.generateImagesAsyncWithSizes(ctx, tenantID, contentID, prompts, referenceImage, logoURL, qrURL, size, nil, stage)
+}
+
+// generateImagesAsyncWithSizes 与 generateImagesAsync 相同，但允许逐图指定尺寸
+// （文章：第 0 张是封面 1200x510≈2.35:1，其余内图 1024x768；其它形式传 nil 即统一尺寸）。
+func (s *Service) generateImagesAsyncWithSizes(ctx context.Context, tenantID, contentID int64, prompts []string, referenceImage, logoURL, qrURL, size string, sizes []string, stage string) {
 	if stage == "" {
 		stage = "running"
 	}
@@ -118,8 +124,12 @@ func (s *Service) generateImagesAsync(ctx context.Context, tenantID, contentID i
 		if strings.TrimSpace(prompt) == "" {
 			continue
 		}
+		curSize := size
+		if i < len(sizes) && strings.TrimSpace(sizes[i]) != "" {
+			curSize = sizes[i]
+		}
 		imgCtx, cancel := context.WithTimeout(ctx, imageGenerateTimeout)
-		urls, err := s.GenerateCardImage(imgCtx, tenantID, prompt, referenceImage, logoURL, qrURL, 1, size)
+		urls, err := s.GenerateCardImage(imgCtx, tenantID, prompt, referenceImage, logoURL, qrURL, 1, curSize)
 		cancel()
 		if err != nil {
 			failed++
