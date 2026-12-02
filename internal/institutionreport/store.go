@@ -266,10 +266,11 @@ type Progress struct {
 // Progress 读取进度。
 func (s *Store) Progress(ctx context.Context, reportID int64) (*Progress, error) {
 	var p Progress
+	// 质检任务（qa）异步运行、不计入章节进度，否则章节写完会多出一行让百分比回退
 	err := s.pool.QueryRow(ctx, `SELECT count(*),
 		count(*) FILTER (WHERE status='done'),
 		count(*) FILTER (WHERE status='failed')
-		FROM institution_report_jobs WHERE report_id=$1`, reportID).
+		FROM institution_report_jobs WHERE report_id=$1 AND chapter <> 'qa'`, reportID).
 		Scan(&p.Total, &p.Done, &p.Failed)
 	if err != nil {
 		return nil, err
