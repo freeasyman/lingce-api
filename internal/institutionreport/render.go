@@ -32,22 +32,22 @@ func NewRenderer(chromePath string) *Renderer {
 
 const renderCSS = `
 @page{size:A4;margin:18mm 16mm 20mm;
- @bottom-right{content:"第 " counter(page) " 页 共 " counter(pages) " 页";font-family:'Alibaba PuHuiTi 3.0',sans-serif;font-size:7.6pt;color:#9A95B3}}
+ @bottom-right{content:"第 " counter(page) " 页 共 " counter(pages) " 页";font-family:'LC Sans','Alibaba PuHuiTi 3.0',sans-serif;font-size:7.6pt;color:#9A95B3}}
 @page cover{size:A4;margin:0;@bottom-right{content:none}}
 @page back{size:A4;margin:0;@bottom-right{content:none}}
 :root{--indigo:#4B4284;--deep:#2A2447;--magenta:#BC1F9D;--line:#D8D4E4;--muted:#6E6A87}
 html,body{margin:0;padding:0}
 *{box-sizing:border-box}
-body{font-family:'Alibaba PuHuiTi 3.0','PingFang SC',sans-serif;font-weight:400;font-size:10pt;line-height:1.95;color:#2A2447}
-h1{font-family:'Source Han Serif CN',serif;font-weight:700;font-size:17pt;color:#2A2447;margin:8mm 0 5mm;page-break-after:avoid}
-h2{font-family:'Source Han Serif CN',serif;font-weight:600;font-size:12.5pt;color:#4B4284;margin:6mm 0 2.5mm;page-break-after:avoid}
+body{font-family:'LC Sans','Alibaba PuHuiTi 3.0','PingFang SC',sans-serif;font-weight:400;font-size:10pt;line-height:1.95;color:#2A2447}
+h1{font-family:'LC Serif','Source Han Serif CN',serif;font-weight:700;font-size:17pt;color:#2A2447;margin:8mm 0 5mm;page-break-after:avoid}
+h2{font-family:'LC Serif','Source Han Serif CN',serif;font-weight:600;font-size:12.5pt;color:#4B4284;margin:6mm 0 2.5mm;page-break-after:avoid}
 p{margin:0 0 3mm;text-align:justify}
 b{font-weight:600}
 table{width:100%;border-collapse:collapse;margin:3mm 0;font-size:9pt;page-break-inside:avoid}
 th,td{border:0.4pt solid #D8D4E4;padding:1.6mm 2mm;text-align:left;vertical-align:top}
 th{background:#F7F5FC;font-weight:600}
 .cover{page:cover;width:210mm;height:297mm;position:relative;overflow:hidden;background:#fbfcfa;page-break-after:always}
-.cover .title{position:absolute;top:62mm;left:0;width:100%;text-align:center;font-family:'Source Han Serif CN',serif;font-weight:700;font-size:33pt;letter-spacing:.02em}
+.cover .title{position:absolute;top:62mm;left:0;width:100%;text-align:center;font-family:'LC Serif','Source Han Serif CN',serif;font-weight:700;font-size:33pt;letter-spacing:.02em}
 .cover .org{position:absolute;top:86mm;left:0;width:100%;text-align:center;font-size:11pt;font-weight:600;letter-spacing:.14em}
 .cover .sub{position:absolute;top:95mm;left:0;width:100%;text-align:center;color:#6E6A87;font-size:10pt;letter-spacing:.08em}
 .cover .rule{position:absolute;top:110mm;left:calc(50% - 15mm);width:30mm;height:2px;background:#BC1F9D}
@@ -57,9 +57,9 @@ th{background:#F7F5FC;font-weight:600}
 .cover .slab .fill{position:absolute;inset:0;background:#2A2447;clip-path:polygon(0 100%,0 77%,100% 31%,100% 100%)}
 .cover .slab .mag{position:absolute;inset:0;background:#BC1F9D;clip-path:polygon(0 77%,100% 31%,100% 33%,0 79%)}
 .cover .slab .ind{position:absolute;inset:0;background:#4B4284;clip-path:polygon(0 82%,100% 36%,100% 100%,0 100%);opacity:.55}
-.cover .sign{position:absolute;right:16mm;bottom:17mm;color:#fff;font-family:'Source Han Serif CN',serif;font-weight:600;font-size:13pt;letter-spacing:.1em;z-index:2}
+.cover .sign{position:absolute;right:16mm;bottom:17mm;color:#fff;font-family:'LC Serif','Source Han Serif CN',serif;font-weight:600;font-size:13pt;letter-spacing:.1em;z-index:2}
 .showcase{page-break-inside:avoid;margin:6mm 0}
-.showcase h1{font-family:'Source Han Serif CN',serif;font-weight:700;font-size:17pt;color:#2A2447;margin:8mm 0 5mm}
+.showcase h1{font-family:'LC Serif','Source Han Serif CN',serif;font-weight:700;font-size:17pt;color:#2A2447;margin:8mm 0 5mm}
 .showcase-lead{color:#6E6A87;font-size:9.5pt}
 .showcase-item{padding:2.5mm 4mm;margin:3mm 0;background:#F7F4FB;border-radius:2mm}
 .showcase-tag{font-weight:700;font-size:10.5pt;color:#3A3270}
@@ -67,11 +67,11 @@ th{background:#F7F5FC;font-weight:600}
 .showcase-hook{font-size:10pt;font-weight:600;color:#2A2447;margin-top:1.2mm}
 .back{page:back;width:210mm;height:297mm;background:#2A2447;color:#fff;position:relative;page-break-before:always}
 .back .inner{position:absolute;top:112mm;left:0;width:100%;text-align:center}
-.back .name{font-family:'Source Han Serif CN',serif;font-size:20pt;font-weight:700;letter-spacing:.24em;color:#fff}
+.back .name{font-family:'LC Serif','Source Han Serif CN',serif;font-size:20pt;font-weight:700;letter-spacing:.24em;color:#fff}
 .back .rule{margin:11mm auto 9mm;width:26mm;height:.7pt;background:#BC1F9D}
 .back .aline{font-size:10pt;color:#E6E2F0;letter-spacing:.06em;margin-bottom:3mm}
 .back .aline .sep{display:inline-block;width:6mm}
-.back .aname2{font-family:'Source Han Serif CN',serif;font-size:16pt;letter-spacing:.2em;color:#fff;margin-bottom:0}
+.back .aname2{font-family:'LC Serif','Source Han Serif CN',serif;font-size:16pt;letter-spacing:.2em;color:#fff;margin-bottom:0}
 .back .aphone{font-size:11pt;color:#D8D4E8;letter-spacing:.08em;font-variant-numeric:tabular-nums}
 .back .disclaimer{position:absolute;bottom:10mm;left:0;width:100%;text-align:center;font-size:8pt;color:#8F89A8;letter-spacing:.04em}
 .disclaimer-top{margin:0 20mm 8mm;text-align:center;font-size:8.5pt;color:#8F89A8;letter-spacing:.05em;line-height:1.7}
@@ -120,7 +120,7 @@ func (r *Renderer) buildHTML(cover Cover, chapters map[string]string, sc Showcas
 		subtitle = "灵策智能医疗 · 体验观察报告"
 	}
 	dateText := strings.TrimSpace(cover.DateText)
-	b.WriteString(`<html><head><meta charset="utf-8"><style>` + renderCSS + `</style></head><body>`)
+	b.WriteString(`<html><head><meta charset="utf-8"><style>` + fontFaceCSS() + renderCSS + `</style></head><body>`)
 
 	// 封面
 	b.WriteString(`<div class="cover"><div class="slab"><div class="fill"></div><div class="mag"></div><div class="ind"></div></div>`)
