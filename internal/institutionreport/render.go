@@ -59,10 +59,10 @@ th{background:#F7F5FC;font-weight:600}
 .showcase{page-break-inside:avoid;margin:6mm 0}
 .showcase h1{font-family:'Source Han Serif CN',serif;font-weight:700;font-size:17pt;color:#2A2447;margin:8mm 0 5mm}
 .showcase-lead{color:#6E6A87;font-size:9.5pt}
-.showcase-item{border-left:3pt solid #BC1F9D;padding:2.5mm 4mm;margin:3mm 0;background:#FAF8FC}
-.showcase-tag{font-weight:600;font-size:10.5pt;color:#4B4284}
-.showcase-quote{font-size:10pt;margin-top:1mm}
-.showcase-hook{font-size:9.5pt;color:#6E6A87;margin-top:1mm}
+.showcase-item{padding:2.5mm 4mm;margin:3mm 0;background:#F7F4FB;border-radius:2mm}
+.showcase-tag{font-weight:700;font-size:10.5pt;color:#3A3270}
+.showcase-quote{font-size:9.5pt;margin-top:1.2mm;color:#8A85A0}
+.showcase-hook{font-size:10pt;font-weight:600;color:#2A2447;margin-top:1.2mm}
 .back{page:back;width:210mm;height:297mm;background:#2A2447;color:#fff;position:relative;page-break-before:always}
 .back .name{position:absolute;top:120mm;left:0;width:100%;text-align:center;font-family:'Source Han Serif CN',serif;font-size:22pt;letter-spacing:.28em}
 .back .rule{position:absolute;top:150mm;left:calc(50% - 14mm);width:28mm;height:0.7pt;background:#BC1F9D}
@@ -284,11 +284,11 @@ var _ = time.Now
 func (r *Renderer) showcaseInsightHTML(insights []InsightCandidate) string {
 	var b strings.Builder
 	b.WriteString(`<div class="showcase"><h1>灵感展台：从你的对话里挖出的原料</h1>`)
-	b.WriteString(`<p class="showcase-lead">以下是被勾选进入报告的那几条：每条都带着患者原话和一条起好的钩子。它们还不是成品——文案和图片尚未制作——但离成品只差最后一步。</p>`)
+	b.WriteString(`<p class="showcase-lead">以下是被勾选进入报告的那几条：每条都带着一句原话和一条起好的钩子。它们还不是成品——文案和图片尚未制作——但离成品只差最后一步。</p>`)
 	for _, c := range insights {
 		fmt.Fprintf(&b, `<div class="showcase-item"><div class="showcase-tag">%s｜%s</div>`, esc(c.Type), esc(c.Topic))
 		if c.Quote != "" {
-			fmt.Fprintf(&b, `<div class="showcase-quote">患者原话：“%s”</div>`, esc(c.Quote))
+			fmt.Fprintf(&b, `<div class="showcase-quote">原话：“%s”</div>`, esc(c.Quote))
 		}
 		if c.Hook != "" {
 			fmt.Fprintf(&b, `<div class="showcase-hook">已写好的%s钩子：“%s”</div>`, esc(c.HookKind), esc(c.Hook))
@@ -323,7 +323,7 @@ func (r *Renderer) showcaseFollowupHTML(items []FollowupCandidate) string {
 	for _, c := range items {
 		fmt.Fprintf(&b, `<div class="showcase-item"><div class="showcase-tag">%s</div>`, esc(c.Title))
 		if c.Script != "" {
-			fmt.Fprintf(&b, `<div class="showcase-quote">话术：“%s”</div>`, esc(c.Script))
+			fmt.Fprintf(&b, `<div class="showcase-hook">话术：“%s”</div>`, esc(c.Script))
 		}
 		b.WriteString(`</div>`)
 	}
