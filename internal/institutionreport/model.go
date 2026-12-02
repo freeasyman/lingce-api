@@ -17,8 +17,8 @@ const (
 var Chapters = []string{
 	"basics",
 	"finding_1", "finding_2", "finding_3", "finding_4", "finding_5",
-	"insight_review",
 	"case_1", "case_2",
+	"insight_review", "compliance_review", "followup_review",
 	"holes", "products", "closing",
 }
 
@@ -38,6 +38,8 @@ type Report struct {
 	Cover            string     `json:"cover,omitempty"`
 	Version          int        `json:"version"`
 	SelectedInsights string     `json:"selected_insights,omitempty"`
+	SelectedCompliance string   `json:"selected_compliance,omitempty"`
+	SelectedFollowup   string   `json:"selected_followup,omitempty"`
 	AdvisorEmployee  *int64     `json:"advisor_employee_id,omitempty"`
 	GeneratedBy      *int64     `json:"generated_by,omitempty"`
 	ReviewedBy       *int64     `json:"reviewed_by,omitempty"`

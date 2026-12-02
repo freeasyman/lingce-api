@@ -41,6 +41,8 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux, jwtSecret string) {
 		{Method: "GET", Path: "/api/v1/institution-reports/{id}/progress", Handler: h.Progress, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
 		{Method: "GET", Path: "/api/v1/institution-reports/{id}/insights", Handler: h.Insights, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
 		{Method: "PUT", Path: "/api/v1/institution-reports/{id}/insights", Handler: h.SelectInsights, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
+		{Method: "GET", Path: "/api/v1/institution-reports/{id}/candidates/{section}", Handler: h.ExperienceCandidates, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
+		{Method: "PUT", Path: "/api/v1/institution-reports/{id}/selection/{section}", Handler: h.SelectExperience, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
 		{Method: "GET", Path: "/api/v1/institution-reports/{id}/document", Handler: h.Document, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
 		{Method: "DELETE", Path: "/api/v1/institution-reports/{id}", Handler: h.Delete, Auth: true, AllowedUserTypes: []string{"admin"}},
 	}
@@ -319,6 +321,60 @@ func (h *Handler) SelectInsights(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := h.service.SelectInsights(r.Context(), tenantOf(r), id, payload.InsightIDs); err != nil {
+		httputil.WriteBadRequest(w, err.Error())
+		return
+	}
+	httputil.WriteSuccess(w, map[string]any{"saved": true})
+}
+
+// ExperienceCandidates 返回体验段候选清单。
+func (h *Handler) ExperienceCandidates(w http.ResponseWriter, r *http.Request) {
+	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	section := r.PathValue("section")
+	list, err := h.service.ExperienceCandidates(r.Context(), tenantOf(r), id, section)
+	if err != nil {
+		httputil.WriteError(w, 500, "internal_error", err.Error(), nil)
+		return
+	}
+	httputil.WriteSuccess(w, list)
+}
+
+// SelectExperience 保存体验段勾选。
+func (h *Handler) SelectExperience(w http.ResponseWriter, r *http.Request) {
+	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	section := r.PathValue("section")
+	var payload struct {
+		IDs []json.RawMessage `json:"ids"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+		httputil.WriteBadRequest(w, "请求格式错误")
+		return
+	}
+	var numIDs []int64
+	var strIDs []string
+	for _, raw := range payload.IDs {
+		var n int64
+		if err := json.Unmarshal(raw, &n); err == nil {
+			numIDs = append(numIDs, n)
+			continue
+		}
+		var str string
+		if err := json.Unmarshal(raw, &str); err == nil {
+			strIDs = append(strIDs, str)
+		}
+	}
+	var err error
+	if section == "compliance" {
+		rep, e := h.service.Store().Get(r.Context(), tenantOf(r), id)
+		if e != nil {
+			httputil.WriteError(w, 404, "not_found", e.Error(), nil)
+			return
+		}
+		err = h.service.Store().SetSelectedComplianceStrings(r.Context(), rep.ID, strIDs)
+	} else {
+		err = h.service.SelectExperience(r.Context(), tenantOf(r), id, section, numIDs)
+	}
+	if err != nil {
 		httputil.WriteBadRequest(w, err.Error())
 		return
 	}

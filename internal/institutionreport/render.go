@@ -69,9 +69,16 @@ th{background:#F7F5FC;font-weight:600}
 .back .advisor{position:absolute;top:170mm;left:0;width:100%;text-align:center;font-size:10pt;line-height:2}
 `
 
+// ShowcaseSet 三个体验段的展台条目。
+type ShowcaseSet struct {
+	Insights   []InsightCandidate
+	Compliance []ComplianceCandidate
+	Followup   []FollowupCandidate
+}
+
 // Render 渲染报告 PDF。
-func (r *Renderer) Render(ctx context.Context, cover Cover, chapters map[string]string, insights []InsightCandidate) ([]byte, error) {
-	html := r.buildHTML(cover, chapters, insights)
+func (r *Renderer) Render(ctx context.Context, cover Cover, chapters map[string]string, sc ShowcaseSet) ([]byte, error) {
+	html := r.buildHTML(cover, chapters, sc)
 	dir, err := os.MkdirTemp("", "report-*")
 	if err != nil {
 		return nil, err
@@ -93,7 +100,7 @@ func (r *Renderer) Render(ctx context.Context, cover Cover, chapters map[string]
 	return os.ReadFile(pdfPath)
 }
 
-func (r *Renderer) buildHTML(cover Cover, chapters map[string]string, insights []InsightCandidate) string {
+func (r *Renderer) buildHTML(cover Cover, chapters map[string]string, sc ShowcaseSet) string {
 	var b strings.Builder
 	title := strings.TrimSpace(cover.Title)
 	if title == "" {
@@ -120,6 +127,7 @@ func (r *Renderer) buildHTML(cover Cover, chapters map[string]string, insights [
 		"basics": "", "finding_1": "一、关键经营发现", "finding_2": "", "finding_3": "",
 		"finding_4": "", "finding_5": "", "case_1": "二、真实场景分析", "case_2": "",
 		"insight_review": "三、已具备的经营资产",
+		"compliance_review": "", "followup_review": "",
 		"holes": "四、发现与应对", "products": "五、行动建议",
 		"closing": "六、预期变化",
 	}
@@ -128,13 +136,25 @@ func (r *Renderer) buildHTML(cover Cover, chapters map[string]string, insights [
 		if md == "" {
 			continue
 		}
-		if ch == "case_1" && len(insights) > 0 {
-			b.WriteString(r.showcaseHTML(insights))
-		}
 		if h := heads[ch]; h != "" {
 			fmt.Fprintf(&b, "<h1>%s</h1>", esc(h))
 		}
 		b.WriteString(markdownToHTML(md))
+		// 展台跟在对应体验段之后（评述在上、展台在下）
+		switch ch {
+		case "insight_review":
+			if len(sc.Insights) > 0 {
+				b.WriteString(r.showcaseInsightHTML(sc.Insights))
+			}
+		case "compliance_review":
+			if len(sc.Compliance) > 0 {
+				b.WriteString(r.showcaseComplianceHTML(sc.Compliance))
+			}
+		case "followup_review":
+			if len(sc.Followup) > 0 {
+				b.WriteString(r.showcaseFollowupHTML(sc.Followup))
+			}
+		}
 	}
 
 	// 封底
@@ -260,8 +280,8 @@ func inlineMD(s string) string {
 
 var _ = time.Now
 
-// showcaseHTML 灵感展台：系统直接排版，逐字保真。
-func (r *Renderer) showcaseHTML(insights []InsightCandidate) string {
+// showcaseInsightHTML 灵感展台：系统直接排版，逐字保真。
+func (r *Renderer) showcaseInsightHTML(insights []InsightCandidate) string {
 	var b strings.Builder
 	b.WriteString(`<div class="showcase"><h1>灵感展台：从你的对话里挖出的原料</h1>`)
 	b.WriteString(`<p class="showcase-lead">以下是被勾选进入报告的那几条：每条都带着患者原话和一条起好的钩子。它们还不是成品——文案和图片尚未制作——但离成品只差最后一步。</p>`)
@@ -272,6 +292,38 @@ func (r *Renderer) showcaseHTML(insights []InsightCandidate) string {
 		}
 		if c.Hook != "" {
 			fmt.Fprintf(&b, `<div class="showcase-hook">已写好的%s钩子：“%s”</div>`, esc(c.HookKind), esc(c.Hook))
+		}
+		b.WriteString(`</div>`)
+	}
+	b.WriteString(`</div>`)
+	return b.String()
+}
+
+// showcaseComplianceHTML 合规展台。
+func (r *Renderer) showcaseComplianceHTML(items []ComplianceCandidate) string {
+	var b strings.Builder
+	b.WriteString(`<div class="showcase"><h1>合规 · 风险识别（展台）</h1>`)
+	b.WriteString(`<p class="showcase-lead">以下是被勾选进入报告的预警：每条都带着医生原话。它们还不是处罚依据——核实决定由你们来做——但证据已经被逐句留好了。</p>`)
+	for _, c := range items {
+		fmt.Fprintf(&b, `<div class="showcase-item"><div class="showcase-tag">%s</div>`, esc(c.RiskLabel))
+		if c.Quote != "" {
+			fmt.Fprintf(&b, `<div class="showcase-quote">原话：“%s”</div>`, esc(c.Quote))
+		}
+		b.WriteString(`</div>`)
+	}
+	b.WriteString(`</div>`)
+	return b.String()
+}
+
+// showcaseFollowupHTML 回访展台。
+func (r *Renderer) showcaseFollowupHTML(items []FollowupCandidate) string {
+	var b strings.Builder
+	b.WriteString(`<div class="showcase"><h1>回访 · 随访话术（展台）</h1>`)
+	b.WriteString(`<p class="showcase-lead">以下是被勾选进入报告的任务：每条都写好了电话接通后要说的每一句话，连医生的名字和患者的担心都写在里面。目前一通都还没拨。</p>`)
+	for _, c := range items {
+		fmt.Fprintf(&b, `<div class="showcase-item"><div class="showcase-tag">%s</div>`, esc(c.Title))
+		if c.Script != "" {
+			fmt.Fprintf(&b, `<div class="showcase-quote">话术：“%s”</div>`, esc(c.Script))
 		}
 		b.WriteString(`</div>`)
 	}
