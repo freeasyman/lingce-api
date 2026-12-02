@@ -35,6 +35,7 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux, jwtSecret string) {
 		{Method: "POST", Path: "/api/v1/institution-reports/{id}/generate", Handler: h.Generate, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
 		{Method: "POST", Path: "/api/v1/institution-reports/{id}/regenerate", Handler: h.Regenerate, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
 		{Method: "POST", Path: "/api/v1/institution-reports/{id}/fork", Handler: h.Fork, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
+		{Method: "GET", Path: "/api/v1/institution-reports/{id}/preview-pdf", Handler: h.PreviewPDF, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
 		{Method: "PUT", Path: "/api/v1/institution-reports/{id}/chapters/{chapter}", Handler: h.SaveChapter, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
 		{Method: "PUT", Path: "/api/v1/institution-reports/{id}/cover", Handler: h.SaveCover, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
 		{Method: "POST", Path: "/api/v1/institution-reports/{id}/approve", Handler: h.Approve, Auth: true, AllowedUserTypes: []string{"admin"}},
@@ -391,4 +392,17 @@ func (h *Handler) Fork(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httputil.WriteSuccess(w, map[string]any{"report_id": newID})
+}
+
+// PreviewPDF 试排预览：按当前内容直接出 PDF（不定稿、不留档）。
+func (h *Handler) PreviewPDF(w http.ResponseWriter, r *http.Request) {
+	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	pdf, err := h.service.PreviewPDF(r.Context(), tenantOf(r), id)
+	if err != nil {
+		httputil.WriteBadRequest(w, err.Error())
+		return
+	}
+	w.Header().Set("Content-Type", "application/pdf")
+	w.Header().Set("Content-Disposition", fmt.Sprintf("inline; filename=\"report-%d-preview.pdf\"", id))
+	w.Write(pdf)
 }

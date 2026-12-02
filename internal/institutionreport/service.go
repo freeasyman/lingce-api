@@ -567,17 +567,11 @@ func (s *Service) SaveChapter(ctx context.Context, tenantID, id int64, chapter, 
 }
 
 // Render 渲染 PDF 并留档。
-func (s *Service) Render(ctx context.Context, tenantID, id int64, operator *int64) (int64, error) {
-	rep, err := s.store.Get(ctx, tenantID, id)
-	if err != nil {
-		return 0, err
-	}
-	if rep.Status != StatusApproved && rep.Status != StatusRendered {
-		return 0, fmt.Errorf("请先定稿再生成 PDF：当前状态 %s", rep.Status)
-	}
+// buildRenderInputs 汇总渲染所需输入（封面/章节/展台），生成正式 PDF 与试排共用。
+func (s *Service) buildRenderInputs(ctx context.Context, tenantID int64, rep *Report) (Cover, map[string]string, ShowcaseSet, error) {
 	tenant, err := s.store.Tenant(ctx, tenantID)
 	if err != nil {
-		return 0, err
+		return Cover{}, nil, ShowcaseSet{}, err
 	}
 	advisorName, advisorPhone := "", ""
 	if rep.AdvisorEmployee != nil {
@@ -669,6 +663,22 @@ func (s *Service) Render(ctx context.Context, tenantID, id int64, operator *int6
 			}
 		}
 	}
+
+	return cover, chapters, sc, nil
+}
+
+func (s *Service) Render(ctx context.Context, tenantID, id int64, operator *int64) (int64, error) {
+	rep, err := s.store.Get(ctx, tenantID, id)
+	if err != nil {
+		return 0, err
+	}
+	if rep.Status != StatusApproved && rep.Status != StatusRendered {
+		return 0, fmt.Errorf("请先定稿再生成 PDF：当前状态 %s", rep.Status)
+	}
+	cover, chapters, sc, err := s.buildRenderInputs(ctx, tenantID, rep)
+	if err != nil {
+		return 0, err
+	}
 	pdf, err := s.renderer.Render(ctx, cover, chapters, sc)
 	if err != nil {
 		return 0, err
@@ -685,6 +695,22 @@ func (s *Service) Render(ctx context.Context, tenantID, id int64, operator *int6
 		return 0, err
 	}
 	return docID, nil
+}
+
+// PreviewPDF 试排预览：按当前内容出 PDF，不定稿、不生成交付文档、不改状态。
+func (s *Service) PreviewPDF(ctx context.Context, tenantID, id int64) ([]byte, error) {
+	rep, err := s.store.Get(ctx, tenantID, id)
+	if err != nil {
+		return nil, err
+	}
+	if rep.Status == StatusGenerating {
+		return nil, fmt.Errorf("生成中不可试排")
+	}
+	cover, chapters, sc, err := s.buildRenderInputs(ctx, tenantID, rep)
+	if err != nil {
+		return nil, err
+	}
+	return s.renderer.Render(ctx, cover, chapters, sc)
 }
 
 // Fork 基于已出 PDF 的版本另存新版本（可编辑，旧版冻结）。
