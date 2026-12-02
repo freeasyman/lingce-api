@@ -40,7 +40,7 @@ html,body{margin:0;padding:0}
 *{box-sizing:border-box}
 body{font-family:'LC Sans','Alibaba PuHuiTi 3.0','PingFang SC',sans-serif;font-weight:400;font-size:10pt;line-height:1.95;color:#2A2447}
 h1{font-family:'LC Serif','Source Han Serif CN',serif;font-weight:700;font-size:17pt;color:#2A2447;margin:8mm 0 5mm;page-break-after:avoid}
-h2{font-family:'LC Serif','Source Han Serif CN',serif;font-weight:600;font-size:12.5pt;color:#4B4284;margin:6mm 0 2.5mm;page-break-after:avoid}
+h2{font-family:'LC Sans','Alibaba PuHuiTi 3.0',sans-serif;font-weight:600;font-size:13.5pt;color:#5146A5;margin:7mm 0 3mm;padding:1.6mm 0 1.6mm 3.5mm;border-left:3pt solid #BC1F9D;background:#F7F5FC;page-break-after:avoid}
 p{margin:0 0 3mm;text-align:justify}
 b{font-weight:600}
 table{width:100%;border-collapse:collapse;margin:3mm 0;font-size:9pt;page-break-inside:avoid}
