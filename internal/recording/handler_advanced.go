@@ -1355,11 +1355,19 @@ func (h *Handler) RequestPlaybackAccess(w http.ResponseWriter, r *http.Request) 
 			}
 		}
 		tenantAdmin := h.isTenantRecordingAdmin(r.Context(), *claims.TenantID, claims.UserID)
-		if !isOwner && !isListener && !tenantAdmin {
+		dealAdmin := false
+		if !tenantAdmin {
+			dealAdmin, err = h.service.store.EmployeeIsDealAdmin(r.Context(), *claims.TenantID, claims.UserID)
+			if err != nil {
+				httputil.WriteInternalError(w, err.Error())
+				return
+			}
+		}
+		if !isOwner && !isListener && !tenantAdmin && !dealAdmin {
 			httputil.WriteForbidden(w, "只有本人、授权名单内的人员或管理员可申请播放")
 			return
 		}
-		if !tenantAdmin {
+		if !tenantAdmin && !dealAdmin {
 			hasView, viewErr := h.service.store.EmployeeHasEmrAbility(r.Context(), *claims.TenantID, claims.UserID, "consultation.read")
 			if viewErr != nil {
 				httputil.WriteInternalError(w, viewErr.Error())
