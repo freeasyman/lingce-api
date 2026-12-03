@@ -24,6 +24,26 @@ GIT_SHA="${GIT_SHA:-$(git rev-parse --short HEAD 2>/dev/null || echo "unknown")}
 BUILD_TIME="${BUILD_TIME:-$(date -u '+%Y-%m-%dT%H:%M:%SZ')}"
 RELEASE_NOTE="${RELEASE_NOTE:-迁移体系门禁上线：启动只校验版本，DB变更必须同步版本化迁移}"
 
+
+# —— 分支门禁（2026-12-03 覆盖事故后加）——
+# 生产二进制只有一份，任何部署都会整体替换。禁止从功能/验证分支直接部署，
+# 否则会把别人已上线的功能挤掉（2026-12-03 1.3.57 覆盖 1.3.55 即此原因）。
+CURRENT_BRANCH="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo unknown)"
+if [ "${ALLOW_BRANCH_DEPLOY:-0}" != "1" ] && [ "${CURRENT_BRANCH}" != "release/prod" ]; then
+  echo "!! 拒绝部署：当前分支是 ${CURRENT_BRANCH}，生产只允许从 release/prod 构建。" >&2
+  echo "   需要验证其他分支请用独立端口/环境；确需强制覆盖时设 ALLOW_BRANCH_DEPLOY=1。" >&2
+  exit 1
+fi
+if git rev-parse --verify -q origin/release/prod >/dev/null 2>&1; then
+  AHEAD="$(git log --oneline HEAD..origin/dev 2>/dev/null | wc -l | tr -d ' ')"
+  if [ "${AHEAD}" != "0" ]; then
+    echo "!! 注意：origin/dev 还有 ${AHEAD} 个提交没进 release/prod，部署会缺少这些功能。" >&2
+    echo "   先合并：git checkout release/prod && git merge --ff-only dev && git push" >&2
+    exit 1
+  fi
+fi
+echo "==> 分支门禁通过（${CURRENT_BRANCH}）"
+
 echo "==> Building ..."
 VERSION="${VERSION}" GIT_SHA="${GIT_SHA}" BUILD_TIME="${BUILD_TIME}" RELEASE_NOTE="${RELEASE_NOTE}" bash scripts/build.sh
 

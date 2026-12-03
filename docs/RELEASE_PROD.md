@@ -1,5 +1,13 @@
 # release/prod 发布主线（2026-12-02 建立）
 
+> ⚠️ **部署前必读**
+> 生产二进制只有一份（/opt/lingce/bin/lingce-api，服务 lingce-api:18080）。
+> **任何一次部署都会整体替换它**——谁最后部署，生产就是谁的代码。
+> 因此**禁止**从功能分支/验证分支直接构建替换生产：那样会把别人已上线的功能整块挤掉。
+> 2026-12-03 10:03 就发生过一次：badge 验证分支构建的 1.3.57 覆盖了内容创作的 1.3.55，
+> 结果样式目录、封面、配图规划等接口全部 404，页面显示"风格 0 / 排版 0"。
+> 需要单独验证的分支，**用独立端口/独立环境**跑，不要动 18080。
+
 ## 结论
 
 - 唯一可发布分支：`release/prod`
@@ -75,3 +83,25 @@ git merge-base --is-ancestor <生产提交> HEAD
 ## 当前特殊状态
 
 `/healthz` 当前为 `1.3.1`，来自 2026-12-02 10:32–10:56 的外部未标识替换；在 `release/prod` 完成一致构建并重新发布前，不要把它当作生产正确基线。
+
+## 6. 覆盖事故复盘与硬规则（2026-12-03）
+
+```text
+事故：10:03 生产被 1.3.57 覆盖，来源是 badge 验证分支的构建。
+      该分支不含 1.3.55 的内容创作提交，替换后：
+        /content-style/catalog            → 404
+        /content-style/actions/article-*  → 404
+        /content-topics/{id}/actions/ensure-form-structure → 404
+      前端表现：出图样式 风格 0 / 排版 0 / 主题色 0，文章封面与配图无法生成。
+处置：把 dev（内容创作 + badge 修复）合入 release/prod，发布 1.3.58 恢复。
+
+硬规则（从本次起执行）：
+1. 只能从 release/prod 构建部署；scripts/deploy.sh 已加分支门禁，
+   当前分支不是 release/prod 会直接拒绝（确需覆盖时显式设 ALLOW_BRANCH_DEPLOY=1）。
+2. 部署前必须 `git fetch origin` 并确认 release/prod 已包含 origin/dev 的最新提交；
+   `git log --oneline HEAD..origin/dev` 必须为空。
+3. 需要验证某分支的功能，用独立端口（如 18081）+ 独立 systemd 单元，
+   验证通过后合入 release/prod 再统一发布。
+4. 部署后必须核对 git_sha 与版本，并抽查一条本次改动的关键接口
+   （如 /content-style/catalog 应返回 44 风格 / 43 版式 / 12 主题色）。
+```
