@@ -304,6 +304,15 @@ func (s *Service) RebuildRunAcceptanceCheck(ctx context.Context, deviceID int64,
 		); err != nil {
 			return nil, err
 		}
+		// 检测通过后，仓库内「未验」设备自动转为「可用」，
+		// 否则状态已是 in_stock/healthy，但可用性仍是 pending_check，列表永远显示「未验」。
+		// 只有健康状态为 healthy 才自动转可用；warning（低电量/离线等）保持未验，等人确认。
+		// RebuildBatchSetAvailability 内部会跳过非仓库设备，这里无需再判断位置。
+		if health.HealthStatus == HealthStatusHealthy {
+			if _, _, err := s.store.RebuildBatchSetAvailability(ctx, []int64{deviceID}, "available", "检测通过", operatorID); err != nil {
+				return nil, err
+			}
+		}
 	} else if err := s.store.RebuildSetBadgeHealthSnapshot(ctx, deviceID, health.HealthStatus, health.HealthCheckResult, operatorID); err != nil {
 		return nil, err
 	}
