@@ -988,8 +988,11 @@ func (s *Store) rebuildGetBadgeDeviceForUpdate(ctx context.Context, tx pgx.Tx, i
 
 // ApplyAcceptanceOutcome 是「检测/验收」的唯一状态落点。
 // 在同一事务里同时写 status / health_status / health_check_result / last_check_at / availability，
-// 保证「检测通过」与「可用性」不会脱节；仓库内设备按健康结果自动映射可用性：
-// healthy → available，warning → pending_check，error → unusable。
+// 保证「检测通过」与「可用性」不会脱节；仓库内设备按健康结果映射可用性：
+// healthy → available（检测通过即可用）；warning/error → pending_check（保持待检测）。
+//
+// 检测失败不等于设备报废：离线、录音失败、低电量等都需要人工判断，
+// 因此不自动置为「不可用」，只由运营手动标记；failure 详情仍写入 health_check_result。
 // 非仓库设备（在用/寄回/厂家等）不动可用性，避免覆盖人工设置。
 func (s *Store) ApplyAcceptanceOutcome(ctx context.Context, id int64, toStatus, healthStatus string, healthResult JSONObject, operatorID int64, operatorName, operation string, detail JSONObject) error {
 	tx, err := s.pool.Begin(ctx)
@@ -1008,10 +1011,8 @@ func (s *Store) ApplyAcceptanceOutcome(ctx context.Context, id int64, toStatus, 
 		switch normalized {
 		case HealthStatusHealthy:
 			availability = "available"
-		case HealthStatusWarning:
+		case HealthStatusWarning, HealthStatusError:
 			availability = "pending_check"
-		case HealthStatusError:
-			availability = "unusable"
 		}
 	}
 	if _, err := tx.Exec(ctx, `
