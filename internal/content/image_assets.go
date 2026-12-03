@@ -88,8 +88,59 @@ type ImageAssetView struct {
 	Deleted    bool   `json:"deleted"`
 }
 
+
+// registerExistingImages 台账上线前生成的图没有记录：把内容当前在用的图补登记，
+// 这样"把历史图设为当前"时，被替下去的那张仍然留在历史里（客户花过钱的图不能凭空消失）。
+func (s *Service) registerExistingImages(ctx context.Context, tenantID, contentID int64) {
+	var imgs, body, form string
+	if err := s.store.pool.QueryRow(ctx, `
+		SELECT coalesce(images,'[]'::jsonb)::text, coalesce(body,''), coalesce(form,'')
+		FROM content_items WHERE tenant_id=$1 AND id=$2`, tenantID, contentID).Scan(&imgs, &body, &form); err != nil {
+		return
+	}
+	expires := time.Now().AddDate(0, imageAssetRetentionMonths, 0)
+	kind := imageKindForForm(form)
+	insert := func(u, k string, slot int) {
+		u = strings.TrimSpace(u)
+		if u == "" {
+			return
+		}
+		_, _ = s.store.pool.Exec(ctx, `
+			INSERT INTO content_image_assets
+				(tenant_id, content_id, form, kind, url, batch_id, slot_index, expires_at)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+			ON CONFLICT (tenant_id, url) DO NOTHING`,
+			tenantID, contentID, form, k, u, "backfill", slot, expires)
+	}
+	var arr []string
+	if json.Unmarshal([]byte(imgs), &arr) == nil {
+		for i, u := range arr {
+			insert(u, kind, i)
+		}
+	}
+	var b map[string]any
+	if json.Unmarshal([]byte(body), &b) == nil {
+		if cov, ok := b["cover"].(map[string]any); ok {
+			if u, ok := cov["image_url"].(string); ok {
+				insert(u, "cover", 0)
+			}
+		}
+		if items, ok := b["inline_items"].([]any); ok {
+			for i, it := range items {
+				if m, ok := it.(map[string]any); ok {
+					if u, ok := m["url"].(string); ok {
+						insert(u, "inline", i)
+					}
+				}
+			}
+		}
+	}
+}
+
 // ListContentImageAssets 某篇内容的全部历史图（含当前在用标记）。
 func (s *Service) ListContentImageAssets(ctx context.Context, tenantID, contentID int64) ([]ImageAssetView, error) {
+	// 台账上线前的图先补登记，避免"当前在用的那张"在列表里根本不存在
+	s.registerExistingImages(ctx, tenantID, contentID)
 	rows, err := s.store.pool.Query(ctx, `
 		SELECT id, coalesce(content_id,0), form, kind, url, coalesce(prompt,''), coalesce(style_code,''),
 		       coalesce(color_code,''), coalesce(layout_code,''), coalesce(image_size,''), coalesce(batch_id,''),
@@ -169,6 +220,9 @@ func (s *Service) RestoreImageAsset(ctx context.Context, tenantID, contentID, as
 		}
 		return nil, err
 	}
+
+	// 先把当前在用的图补进台账，否则被替换掉的那张会从历史里消失
+	s.registerExistingImages(ctx, tenantID, contentID)
 
 	var imagesRaw, bodyRaw string
 	if err := s.store.pool.QueryRow(ctx, `
