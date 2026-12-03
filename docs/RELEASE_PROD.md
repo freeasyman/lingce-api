@@ -17,8 +17,8 @@
 ## 当前基线
 
 ```text
-API release/prod 基点：6a9b5f0
-Web release/prod 基点：dd8dcaad
+API release/prod 基点：d990841（2026-12-03 覆盖事故后基线；以 release/prod 最新提交为准）
+Web release/prod 基点：29af21a9（2026-12-03 工牌检测原因展示）
 ```
 
 当前生产 API 的 `1.3.1` 是外部未标识构建，**不是可信基线**；后续以 `release/prod` 的带版本构建为准。
