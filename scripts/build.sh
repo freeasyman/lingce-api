@@ -13,7 +13,7 @@ echo "==> Building ${APP_NAME} for linux/amd64 ..."
 mkdir -p "${OUTPUT_DIR}"
 
 GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build \
-  -ldflags "-X main.version=${VERSION} -X main.gitSHA=${GIT_SHA} -X main.buildTime=${BUILD_TIME} -X main.releaseNote=${RELEASE_NOTE}" \
+  -ldflags "-X main.version=${VERSION} -X main.gitSHA=${GIT_SHA} -X main.buildTime=${BUILD_TIME} -X 'main.releaseNote=${RELEASE_NOTE}'" \
   -o "${OUTPUT_BIN}" \
   ./cmd/lingce-api
 
