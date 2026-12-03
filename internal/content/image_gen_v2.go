@@ -72,6 +72,22 @@ func (s *Service) GenerateCardImage(ctx context.Context, tenantID int64, prompt,
 	return urls, nil
 }
 
+// GenerateCardImageWithMeta 出图并登记图片资产（客户花钱买的图要能回看/下载）。
+func (s *Service) GenerateCardImageWithMeta(ctx context.Context, tenantID int64, meta *ImageAssetMeta,
+	prompt, referenceImage, logoURL, qrURL string, n int, size string) ([]string, error) {
+	urls, err := s.GenerateCardImage(ctx, tenantID, prompt, referenceImage, logoURL, qrURL, n, size)
+	if err == nil && meta != nil {
+		if meta.Prompt == "" {
+			meta.Prompt = prompt
+		}
+		if meta.ImageSize == "" {
+			meta.ImageSize = normalizeImageSize(size)
+		}
+		s.recordImageAssets(ctx, tenantID, meta, urls)
+	}
+	return urls, err
+}
+
 func (s *Service) downloadComposeUpload(ctx context.Context, tenantID int64, source, prompt, logoURL, qrURL string) (string, error) {
 	var data []byte
 	contentType := "image/png"

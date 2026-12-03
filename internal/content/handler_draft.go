@@ -87,6 +87,12 @@ func (h *Handler) GenerateCardImage(w http.ResponseWriter, r *http.Request) {
 		QRURL          string `json:"qr_url"`
 		N              int    `json:"n"`
 		Size           string `json:"size"`
+		ContentID      int64  `json:"content_id"`
+		Form           string `json:"form"`
+		Kind           string `json:"kind"`
+		StyleCode      string `json:"style_code"`
+		ColorCode      string `json:"color_code"`
+		LayoutCode     string `json:"layout_code"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		httputil.WriteBadRequest(w, "Invalid request body")
@@ -99,7 +105,12 @@ func (h *Handler) GenerateCardImage(w http.ResponseWriter, r *http.Request) {
 		writeContentError(w, err)
 		return
 	}
-	urls, err := h.service.GenerateCardImage(r.Context(), tenantID, req.Prompt, req.ReferenceImage, req.LogoURL, req.QRURL, count, req.Size)
+	meta := &ImageAssetMeta{
+		ContentID: req.ContentID, Form: req.Form, Kind: req.Kind, Prompt: req.Prompt,
+		StyleCode: req.StyleCode, ColorCode: req.ColorCode, LayoutCode: req.LayoutCode,
+		ImageSize: normalizeImageSize(req.Size), BatchID: batchIDFor(req.ContentID, "sync"),
+	}
+	urls, err := h.service.GenerateCardImageWithMeta(r.Context(), tenantID, meta, req.Prompt, req.ReferenceImage, req.LogoURL, req.QRURL, count, req.Size)
 	if err != nil {
 		slog.Error("generate card image failed", "error", err, "tenant_id", tenantID, "n", count, "prompt_len", len(req.Prompt))
 		writeContentError(w, err)

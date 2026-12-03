@@ -18,7 +18,10 @@ func (s *Service) generateImageAsync(ctx context.Context, tenantID, contentID in
 	_ = s.store.setContentGenerationStatus(ctx, tenantID, contentID, "running", -1)
 	defer func() { _ = s.store.setContentGenerationStatus(ctx, tenantID, contentID, "", -1) }()
 
-	urls, err := s.GenerateCardImage(ctx, tenantID, prompt, referenceImage, logoURL, qrURL, 1, size)
+	urls, err := s.GenerateCardImageWithMeta(ctx, tenantID, &ImageAssetMeta{
+		ContentID: contentID, Kind: "image", Prompt: prompt,
+		ImageSize: normalizeImageSize(size), BatchID: batchIDFor(contentID, "single"),
+	}, prompt, referenceImage, logoURL, qrURL, 1, size)
 	if err != nil {
 		slog.Error("async image: generate", "error", err, "content_id", contentID)
 		return
@@ -129,7 +132,10 @@ func (s *Service) generateImagesAsyncWithSizes(ctx context.Context, tenantID, co
 			curSize = sizes[i]
 		}
 		imgCtx, cancel := context.WithTimeout(ctx, imageGenerateTimeout)
-		urls, err := s.GenerateCardImage(imgCtx, tenantID, prompt, referenceImage, logoURL, qrURL, 1, curSize)
+		urls, err := s.GenerateCardImageWithMeta(imgCtx, tenantID, &ImageAssetMeta{
+			ContentID: contentID, Form: formOfContent(rec.Form), Kind: imageKindForForm(rec.Form),
+			Prompt: prompt, ImageSize: normalizeImageSize(curSize), BatchID: batchIDFor(contentID, stage), SlotStart: i,
+		}, prompt, referenceImage, logoURL, qrURL, 1, curSize)
 		cancel()
 		if err != nil {
 			failed++
