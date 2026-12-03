@@ -45,7 +45,7 @@ if git rev-parse --verify -q origin/release/prod >/dev/null 2>&1; then
   AHEAD="$(git log --oneline HEAD..origin/dev 2>/dev/null | wc -l | tr -d ' ')"
   if [ "${AHEAD}" != "0" ]; then
     echo "!! 注意：origin/dev 还有 ${AHEAD} 个提交没进 release/prod，部署会缺少这些功能。" >&2
-    echo "   先合并：git checkout release/prod && git merge --ff-only dev && git push" >&2
+    echo "   先合并：git checkout release/prod && git merge dev && git push" >&2
     exit 1
   fi
 fi
