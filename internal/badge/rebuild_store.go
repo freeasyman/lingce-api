@@ -985,3 +985,68 @@ func (s *Store) rebuildGetBadgeDeviceForUpdate(ctx context.Context, tx pgx.Tx, i
 	}
 	return item, nil
 }
+
+// ApplyAcceptanceOutcome 是「检测/验收」的唯一状态落点。
+// 在同一事务里同时写 status / health_status / health_check_result / last_check_at / availability，
+// 保证「检测通过」与「可用性」不会脱节；仓库内设备按健康结果自动映射可用性：
+// healthy → available，warning → pending_check，error → unusable。
+// 非仓库设备（在用/寄回/厂家等）不动可用性，避免覆盖人工设置。
+func (s *Store) ApplyAcceptanceOutcome(ctx context.Context, id int64, toStatus, healthStatus string, healthResult JSONObject, operatorID int64, operatorName, operation string, detail JSONObject) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to begin acceptance tx: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	device, err := s.rebuildGetBadgeDeviceForUpdate(ctx, tx, id)
+	if err != nil {
+		return err
+	}
+	normalized := normalizeHealthStatus(healthStatus)
+	availability := device.Availability
+	if strings.EqualFold(strings.TrimSpace(device.Position), "warehouse") {
+		switch normalized {
+		case HealthStatusHealthy:
+			availability = "available"
+		case HealthStatusWarning:
+			availability = "pending_check"
+		case HealthStatusError:
+			availability = "unusable"
+		}
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE badge_devices
+		SET status = $2,
+		    health_status = $3,
+		    health_check_result = $4,
+		    last_check_at = NOW(),
+		    availability = $5,
+		    updated_at = NOW()
+		WHERE id = $1
+	`, id, toStatus, normalized, healthResult, availability); err != nil {
+		return fmt.Errorf("failed to apply acceptance outcome: %w", err)
+	}
+
+	extra := JSONObject{}
+	for k, v := range detail {
+		extra[k] = v
+	}
+	extra["from_availability"] = device.Availability
+	extra["to_availability"] = availability
+	fromStatus := device.BadgeStatus
+	to := toStatus
+	if err := s.insertRebuildLifecycleLogTx(ctx, tx, rebuildLifecycleLogPayload{
+		DeviceID:   id,
+		Action:     operation,
+		FromStatus: &fromStatus,
+		ToStatus:   &to,
+		OperatorID: &operatorID,
+		ExtraData:  extra,
+	}); err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("failed to commit acceptance outcome: %w", err)
+	}
+	return nil
+}
