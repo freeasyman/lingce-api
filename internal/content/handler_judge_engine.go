@@ -213,6 +213,35 @@ func (h *Handler) registerJudgeEngineRoutes(mux *http.ServeMux, deps router.Rout
 		{Method: "GET", Path: "/api/v1/content-topics/{id}", Handler: h.GetTopic, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
 		{Method: "POST", Path: "/api/v1/content-topics/{id}/actions/enrich", Handler: h.EnrichTopic, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
 		{Method: "POST", Path: "/api/v1/content-topics/actions/enrich-batch", Handler: h.EnrichTopicsBatch, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
+		{Method: "POST", Path: "/api/v1/content-topics/{id}/actions/ensure-form-structure", Handler: h.EnsureFormStructure, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
 	}
 	router.Register(mux, routes, deps)
+}
+
+// EnsureFormStructure 保证选题简报里有指定形式的内容骨架（缺失时补一次）。
+func (h *Handler) EnsureFormStructure(w http.ResponseWriter, r *http.Request) {
+	tenantID, ok := tenantOf(r)
+	if !ok {
+		httputil.WriteUnauthorized(w, "Invalid token")
+		return
+	}
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		httputil.WriteBadRequest(w, "invalid topic id")
+		return
+	}
+	var req struct {
+		Form string `json:"form"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	structure, generated, err := h.service.EnsureFormStructure(r.Context(), tenantID, id, req.Form)
+	if err != nil {
+		httputil.WriteInternalError(w, err.Error())
+		return
+	}
+	httputil.WriteSuccess(w, map[string]any{
+		"form":      req.Form,
+		"structure": structure,
+		"generated": generated,
+	})
 }

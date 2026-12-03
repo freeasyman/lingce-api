@@ -1167,3 +1167,9 @@ func (s *Store) listTopicOptions(ctx context.Context, tenantID int64, insightIDs
 	}
 	return out, rows.Err()
 }
+
+// updateTopicBrief 回填选题简报（用于按需补某个形式的内容骨架）。
+func (s *Store) updateTopicBrief(ctx context.Context, tenantID, id int64, brief json.RawMessage) error {
+	_, err := s.pool.Exec(ctx, `UPDATE content_topics SET brief = $3::jsonb WHERE tenant_id = $1 AND id = $2`, tenantID, id, string(brief))
+	return err
+}
