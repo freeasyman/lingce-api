@@ -9,31 +9,31 @@ import (
 
 // FreeCheckupLead 是一条免费体检线索（独立产品，不挂真实机构）。
 type FreeCheckupLead struct {
-	ID         int64     `json:"id"`
-	RunID      int64     `json:"run_id"`
-	OrgName    string    `json:"org_name"`
-	Region     string    `json:"region"`
-	Question   string    `json:"question"`
-	DoctorName string    `json:"doctor_name"`
-	Phone      string    `json:"phone"`
-	ContactName  string  `json:"contact_name"`
-	ContactTitle string  `json:"contact_title"`
-	Scene      string    `json:"scene"`
-	Status     string    `json:"status"`
-	Note       string    `json:"note"`
-	DeviceID   string    `json:"device_id"`
-	IP         string    `json:"ip"`
-	IPCity     string    `json:"ip_city"`
-	TenantID   int64     `json:"tenant_id"`
-	ConvertedAt *time.Time `json:"converted_at"`
-	CampaignID  int64     `json:"campaign_id"`
-	ChannelID   int64     `json:"channel_id"`
-	ChannelName string    `json:"channel_name"`
-	SalesID     int64     `json:"sales_id"`
-	SalesName   string    `json:"sales_name"`
-	UserAgent  string    `json:"user_agent"`
-	CreatedAt  time.Time `json:"created_at"`
-	UpdatedAt  time.Time `json:"updated_at"`
+	ID           int64      `json:"id"`
+	RunID        int64      `json:"run_id"`
+	OrgName      string     `json:"org_name"`
+	Region       string     `json:"region"`
+	Question     string     `json:"question"`
+	DoctorName   string     `json:"doctor_name"`
+	Phone        string     `json:"phone"`
+	ContactName  string     `json:"contact_name"`
+	ContactTitle string     `json:"contact_title"`
+	Scene        string     `json:"scene"`
+	Status       string     `json:"status"`
+	Note         string     `json:"note"`
+	DeviceID     string     `json:"device_id"`
+	IP           string     `json:"ip"`
+	IPCity       string     `json:"ip_city"`
+	TenantID     int64      `json:"tenant_id"`
+	ConvertedAt  *time.Time `json:"converted_at"`
+	CampaignID   int64      `json:"campaign_id"`
+	ChannelID    int64      `json:"channel_id"`
+	ChannelName  string     `json:"channel_name"`
+	SalesID      int64      `json:"sales_id"`
+	SalesName    string     `json:"sales_name"`
+	UserAgent    string     `json:"user_agent"`
+	CreatedAt    time.Time  `json:"created_at"`
+	UpdatedAt    time.Time  `json:"updated_at"`
 	// 关联 run 的摘要（列表页用）
 	RunStatus string `json:"run_status,omitempty"`
 	Progress  int    `json:"progress,omitempty"`
@@ -123,11 +123,11 @@ func (s *Store) GetFreeCheckupLead(ctx context.Context, id int64) (*FreeCheckupL
 
 // FreeCheckupFunnel 销售链路漏斗：扫码/体检/线索/成交/缓存命中（今日、近7天、累计）。
 type FreeCheckupFunnel struct {
-	Scans    int `json:"scans"`
-	Checks   int `json:"checks"`
-	Leads    int `json:"leads"`
+	Scans     int `json:"scans"`
+	Checks    int `json:"checks"`
+	Leads     int `json:"leads"`
 	Converted int `json:"converted"`
-	Cached   int `json:"cached"`
+	Cached    int `json:"cached"`
 }
 
 func (s *Store) FreeCheckupFunnel(ctx context.Context) (today, last7d, total FreeCheckupFunnel, err error) {
@@ -282,24 +282,24 @@ func (s *Store) FreeCheckupQuotaUsage(ctx context.Context, sid, deviceID, ip str
 }
 
 type FreeCheckupUsage struct {
-	ID        int64     `json:"id"`
-	RunID     int64     `json:"run_id"`
-	DeviceID  string    `json:"device_id"`
-	IP        string    `json:"ip"`
-	UserAgent string    `json:"user_agent"`
-	Scene     string    `json:"scene"`
-	OrgName   string    `json:"org_name"`
-	Region    string    `json:"region"`
-	Question  string    `json:"question"`
-	CreatedAt time.Time `json:"created_at"`
-	RunStatus string    `json:"run_status"`
-	HasLead      bool   `json:"has_lead"`
-	Phone        string `json:"phone"`
-	IPCity       string `json:"ip_city"`
-	TenantID     int64  `json:"tenant_id"`
+	ID           int64      `json:"id"`
+	RunID        int64      `json:"run_id"`
+	DeviceID     string     `json:"device_id"`
+	IP           string     `json:"ip"`
+	UserAgent    string     `json:"user_agent"`
+	Scene        string     `json:"scene"`
+	OrgName      string     `json:"org_name"`
+	Region       string     `json:"region"`
+	Question     string     `json:"question"`
+	CreatedAt    time.Time  `json:"created_at"`
+	RunStatus    string     `json:"run_status"`
+	HasLead      bool       `json:"has_lead"`
+	Phone        string     `json:"phone"`
+	IPCity       string     `json:"ip_city"`
+	TenantID     int64      `json:"tenant_id"`
 	ConvertedAt  *time.Time `json:"converted_at"`
-	ContactName  string `json:"contact_name"`
-	ContactTitle string `json:"contact_title"`
+	ContactName  string     `json:"contact_name"`
+	ContactTitle string     `json:"contact_title"`
 }
 
 // ListFreeCheckupUsage 运营控制台：体检使用记录（含未留手机号）。
@@ -340,6 +340,23 @@ func (s *Store) ListFreeCheckupUsage(ctx context.Context, leadFilter, q string, 
 		out = append(out, u)
 	}
 	return out, total, rows.Err()
+}
+
+// GetFreeCheckupUsage 运营控制台：按 usage id 读取一次体检记录（含未留手机号）。
+func (s *Store) GetFreeCheckupUsage(ctx context.Context, id int64) (*FreeCheckupUsage, error) {
+	var u FreeCheckupUsage
+	err := s.pool.QueryRow(ctx, `
+		SELECT u.id, u.run_id, u.device_id, u.ip, u.ip_city, u.user_agent, u.scene, u.org_name, u.region, u.question, u.created_at,
+		       COALESCE(r.status,''), (l.id IS NOT NULL), COALESCE(l.phone,''), COALESCE(l.contact_name,''), COALESCE(l.contact_title,'')
+		FROM free_checkup_usage u
+		LEFT JOIN content_ai_visibility_runs r ON r.id = u.run_id AND r.tenant_id = $1
+		LEFT JOIN free_checkup_leads l ON l.run_id = u.run_id
+		WHERE u.id = $2`, PublicCheckupTenantID, id).
+		Scan(&u.ID, &u.RunID, &u.DeviceID, &u.IP, &u.IPCity, &u.UserAgent, &u.Scene, &u.OrgName, &u.Region, &u.Question, &u.CreatedAt, &u.RunStatus, &u.HasLead, &u.Phone, &u.ContactName, &u.ContactTitle)
+	if err != nil {
+		return nil, err
+	}
+	return &u, nil
 }
 
 func (s *Store) FreeCheckupUsageStats(ctx context.Context) (map[string]int, error) {

@@ -65,6 +65,7 @@ func (h *Handler) registerAIRoutes(mux *http.ServeMux, deps router.RouteDeps) {
 		{Method: "POST", Path: "/api/v1/operation/free-checkup/campaigns/{id}/clone", Handler: h.CloneFreeCheckupCampaignForOperation, Auth: true, AllowedUserTypes: []string{"admin"}},
 		{Method: "POST", Path: "/api/v1/operation/free-checkup/campaigns/{id}/printed", Handler: h.MarkFreeCheckupCampaignPrintedForOperation, Auth: true, AllowedUserTypes: []string{"admin"}},
 		{Method: "GET", Path: "/api/v1/operation/free-checkup/usage", Handler: h.ListFreeCheckupUsageForOperation, Auth: true, AllowedUserTypes: []string{"admin"}},
+		{Method: "GET", Path: "/api/v1/operation/free-checkup/usage/{id}", Handler: h.GetFreeCheckupUsageForOperation, Auth: true, AllowedUserTypes: []string{"admin"}},
 	}
 	router.Register(mux, routes, deps)
 }
