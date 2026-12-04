@@ -113,7 +113,10 @@ SELECT EXISTS (
     JOIN subscription_periods p ON p.id = e.period_id
     WHERE e.tenant_id = $1
       AND e.product_code = $2
-      AND e.status = 'active'
+      AND (
+        e.status = 'active'
+        OR (e.status = 'paused' AND e.granted > 0)
+      )
       AND p.status = 'active'
       AND p.started_on <= $3::date
       AND p.expired_on >= $3::date
