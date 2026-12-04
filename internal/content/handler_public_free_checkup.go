@@ -172,13 +172,13 @@ func (h *Handler) SubmitFreeCheckupLead(w http.ResponseWriter, r *http.Request) 
 		leadScene = campaignScene
 	}
 	leadID, err := h.service.store.InsertFreeCheckupLead(r.Context(), &FreeCheckupLead{
-		RunID:      id,
-		OrgName:    run.OrgName,
-		Region:     run.Region,
-		Question:   run.Question,
-		Phone:      phone,
-		Scene:      leadScene,
-		DoctorName: strings.TrimSpace(req.DoctorName),
+		RunID:        id,
+		OrgName:      run.OrgName,
+		Region:       run.Region,
+		Question:     run.Question,
+		Phone:        phone,
+		Scene:        leadScene,
+		DoctorName:   strings.TrimSpace(req.DoctorName),
 		ContactName:  strings.TrimSpace(req.ContactName),
 		ContactTitle: strings.TrimSpace(req.ContactTitle),
 		CampaignID:   req.CampaignID,
@@ -186,11 +186,11 @@ func (h *Handler) SubmitFreeCheckupLead(w http.ResponseWriter, r *http.Request) 
 		ChannelName:  channelName,
 		SalesID:      salesID,
 		SalesName:    salesName,
-		DeviceID:   strings.TrimSpace(r.Header.Get("X-Device-Id")),
-		IP:         requestIP(r),
-		IPCity:     geo.City(requestIP(r)),
-		UserAgent:  r.UserAgent(),
-		Status:     "new",
+		DeviceID:     strings.TrimSpace(r.Header.Get("X-Device-Id")),
+		IP:           requestIP(r),
+		IPCity:       geo.City(requestIP(r)),
+		UserAgent:    r.UserAgent(),
+		Status:       "new",
 	})
 	if err != nil {
 		writeContentError(w, err)
@@ -243,6 +243,22 @@ func (h *Handler) ListFreeCheckupUsageForOperation(w http.ResponseWriter, r *htt
 		return
 	}
 	httputil.WriteSuccess(w, map[string]any{"items": items, "total": total, "limit": limit, "offset": offset})
+}
+
+// GetFreeCheckupUsageForOperation 运营控制台：体检记录详情（含未留手机号的记录）。
+func (h *Handler) GetFreeCheckupUsageForOperation(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		httputil.WriteBadRequest(w, "invalid usage id")
+		return
+	}
+	usage, err := h.service.store.GetFreeCheckupUsage(r.Context(), id)
+	if err != nil || usage == nil {
+		httputil.WriteNotFound(w, "体检记录不存在")
+		return
+	}
+	run, _ := h.service.store.getAIVisibilityRun(r.Context(), PublicCheckupTenantID, usage.RunID)
+	httputil.WriteSuccess(w, map[string]any{"usage": usage, "run": run})
 }
 
 // FreeCheckupFunnelForOperation 工作台：销售链路漏斗（今日/近7天/累计 + 按投放码拆分）。
