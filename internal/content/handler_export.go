@@ -135,15 +135,33 @@ func (h *Handler) ExportDocx(w http.ResponseWriter, r *http.Request) {
 		httputil.WriteInternalError(w, "生成 docx 失败: "+buildErr.Error())
 		return
 	}
-	name := strings.TrimSpace(req.Title)
-	if name == "" {
-		name = "内容"
-	}
-	encoded := url.QueryEscape(name + ".docx")
+	encoded := url.QueryEscape(exportFileName(req.Title, req.Mode, len(req.Chapters) > 0, len(req.Segments) > 0))
 	w.Header().Set("Content-Type", "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="content.docx"; filename*=UTF-8''%s`, encoded))
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(data)
+}
+
+
+// exportFileName 导出文件名：口播三态、分镜、图文各自可区分，
+// 否则三个按钮下下来全叫"内容.docx"，浏览器还会自动改名（（1）（2））。
+func exportFileName(title, mode string, hasChapters, hasSegments bool) string {
+	base := strings.TrimSpace(title)
+	if base == "" {
+		base = "内容"
+	}
+	switch {
+	case hasChapters:
+		return base + "-分镜脚本.docx"
+	case hasSegments:
+		tag := map[string]string{"recite": "念词稿", "full": "完整方案", "edit": "剪辑指引"}[strings.TrimSpace(mode)]
+		if tag == "" {
+			tag = "口播稿"
+		}
+		return base + "-" + tag + ".docx"
+	default:
+		return base + ".docx"
+	}
 }
 
 // ExportDocxGet 是 ExportDocx 的 GET 版本，payload 放在 query（base64），用于导航式下载。
@@ -189,11 +207,7 @@ func (h *Handler) ExportDocxGet(w http.ResponseWriter, r *http.Request) {
 		httputil.WriteInternalError(w, "生成 docx 失败: "+buildErr.Error())
 		return
 	}
-	name := strings.TrimSpace(req.Title)
-	if name == "" {
-		name = "内容"
-	}
-	encoded := url.QueryEscape(name + ".docx")
+	encoded := url.QueryEscape(exportFileName(req.Title, req.Mode, len(req.Chapters) > 0, len(req.Segments) > 0))
 	w.Header().Set("Content-Type", "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="content.docx"; filename*=UTF-8''%s`, encoded))
 	w.WriteHeader(http.StatusOK)
