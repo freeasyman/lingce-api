@@ -1163,6 +1163,55 @@ func (h *Handler) AcceptTrialAgreement(w http.ResponseWriter, r *http.Request) {
 
 // GetPlayURL handles getting play URL.
 // 播放策略：机构开关 → 本人 → 90 天窗口 → 审批授权；成功生成地址即留痕。
+// LatestRecording 调试用：返回当前账号最近一条录音，方便快速找到刚录的文件。
+func (h *Handler) LatestRecording(w http.ResponseWriter, r *http.Request) {
+	claims := middleware.GetUserClaims(r.Context())
+	if claims == nil {
+		httputil.WriteUnauthorized(w, "Invalid token")
+		return
+	}
+	tenantID := int64(0)
+	if claims.TenantID != nil {
+		tenantID = *claims.TenantID
+	}
+	if q := strings.TrimSpace(r.URL.Query().Get("tenant_id")); q != "" {
+		if v, err := strconv.ParseInt(q, 10, 64); err == nil && v > 0 {
+			tenantID = v
+		}
+	}
+	if tenantID <= 0 {
+		httputil.WriteBadRequest(w, "tenant_id is required")
+		return
+	}
+	args := []any{tenantID}
+	cond := "r.tenant_id = $1 AND r.deleted_at IS NULL"
+	if claims.UserType != auth.UserTypeAdmin {
+		args = append(args, claims.UserID)
+		cond += fmt.Sprintf(" AND r.employee_id = $%d", len(args))
+	}
+	var (
+		id, duration                   int64
+		recordedAt                     time.Time
+		transcription, analysis, fname string
+	)
+	err := h.service.store.pool.QueryRow(r.Context(), `
+		SELECT r.id, COALESCE(r.duration,0), COALESCE(r.recorded_at, r.created_at),
+		       COALESCE(r.transcription_status,''), COALESCE(r.analysis_status,''), COALESCE(r.file_name,'')
+		FROM recordings r
+		WHERE `+cond+`
+		ORDER BY COALESCE(r.recorded_at, r.created_at) DESC, r.id DESC
+		LIMIT 1`, args...).Scan(&id, &duration, &recordedAt, &transcription, &analysis, &fname)
+	if err != nil {
+		httputil.WriteNotFound(w, "no recording found")
+		return
+	}
+	httputil.WriteSuccess(w, map[string]any{
+		"id": id, "duration": duration, "recorded_at": recordedAt.Format("2006-01-02 15:04:05"),
+		"transcription_status": transcription, "analysis_status": analysis, "file_name": fname,
+		"play_url_api": fmt.Sprintf("/api/v1/recordings/%d/play-url", id),
+	})
+}
+
 func (h *Handler) GetPlayURL(w http.ResponseWriter, r *http.Request) {
 	claims := middleware.GetUserClaims(r.Context())
 	if claims == nil {

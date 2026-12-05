@@ -140,6 +140,7 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux, jwtSecret string) {
 		{Method: "POST", Path: "/api/v1/trial-recordings/actions/upload", Handler: h.UploadTrialRecording, Auth: true},
 		{Method: "GET", Path: "/api/v1/trial-agreements/current-status", Handler: h.GetTrialAgreementStatus, Auth: true},
 		{Method: "POST", Path: "/api/v1/trial-agreements/accept", Handler: h.AcceptTrialAgreement, Auth: true},
+		{Method: "GET", Path: "/api/v1/recordings/latest", Handler: h.LatestRecording, Auth: true},
 		{Method: "GET", Path: "/api/v1/recordings/{id}/play-url", Handler: h.GetPlayURL, Auth: true},
 		{Method: "POST", Path: "/api/v1/recordings/{id}/playback-access", Handler: h.RequestPlaybackAccess, Auth: true},
 		{Method: "GET", Path: "/api/v1/recordings/{id}/playback-permission", Handler: h.GetPlaybackPermission, Auth: true},
