@@ -487,6 +487,10 @@ func (s *Store) GetCustomerByID(ctx context.Context, id int64) (*Customer, error
 
 // CreateCustomer creates a new customer
 func (s *Store) CreateCustomer(ctx context.Context, tenantID, createdBy int64, req CreateCustomerRequest) (*Customer, error) {
+	source := "manual"
+	if req.Source != nil && strings.TrimSpace(*req.Source) != "" {
+		source = strings.TrimSpace(*req.Source)
+	}
 	query := `
 		INSERT INTO customers (tenant_id, name, phone, email, gender, age, source, lifecycle_stage, status, momentum,
 		                       assigned_to, next_follow_up_at, notes, extra_data, created_by, created_at, updated_at)
@@ -498,7 +502,7 @@ func (s *Store) CreateCustomer(ctx context.Context, tenantID, createdBy int64, r
 
 	var c Customer
 	err := s.pool.QueryRow(ctx, query, tenantID, req.Name, req.Phone, req.Email, req.Gender, req.Age,
-		req.Source, req.AssignedTo, req.NextFollowUpAt, req.Notes, req.ExtraData, createdBy).Scan(
+		source, req.AssignedTo, req.NextFollowUpAt, req.Notes, req.ExtraData, createdBy).Scan(
 		&c.ID, &c.TenantID, &c.Name, &c.Phone, &c.Email, &c.Gender, &c.Age,
 		&c.Source, &c.Status, &c.Momentum, &c.AssignedTo, &c.AssignedAt, &c.ConvertedAt,
 		&c.LastContactedAt, &c.NextFollowUpAt, &c.Notes, &c.ExtraData, &c.CreatedBy,

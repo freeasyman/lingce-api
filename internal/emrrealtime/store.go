@@ -404,7 +404,7 @@ func (s *Store) EnsureAnonymousCustomer(ctx context.Context, tenantID, employeeI
 		INSERT INTO customers (
 			tenant_id, name, source, lifecycle_stage, status, momentum, notes, extra_data, created_by, created_at, updated_at
 		)
-		VALUES ($1, $2, 'recording_auto_archive', 'unknown', 'lead', 50, $3, $4::jsonb, $5, NOW(), NOW())
+		VALUES ($1, $2, 'doctor_recording', 'unknown', 'lead', 50, $3, $4::jsonb, $5, NOW(), NOW())
 		RETURNING id
 	`, tenantID, name, notes, string(extraData), employeeID).Scan(&id); err != nil {
 		return nil, fmt.Errorf("create anonymous customer: %w", err)
@@ -414,7 +414,7 @@ func (s *Store) EnsureAnonymousCustomer(ctx context.Context, tenantID, employeeI
 		ID:   id,
 		Name: name,
 		ExtraData: map[string]any{
-			"source_type": "recording_auto_archive",
+			"source_type": "doctor_recording",
 			"anonymous":   true,
 		},
 	}, nil

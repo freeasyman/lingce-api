@@ -219,7 +219,7 @@ func (h *Handler) CustomerTimeline(w http.ResponseWriter, r *http.Request) {
 					ID: fmt.Sprintf("recording-%s", recordingID), EventType: "recording.visit",
 					Scene: "咨询", OccurredAt: occurred, Title: "记录过短",
 					Summary: fmt.Sprintf("本次沟通仅 %d 秒，信息不足，未形成有效咨询", duration),
-					Source:  "录音归档", Sensitivity: "L2", Actor: firstNonEmpty(asString(item["employee_name"]), "待补充"),
+					Source:  recordingSourceLabel(asString(item["business_scope"])), Sensitivity: "L2", Actor: firstNonEmpty(asString(item["employee_name"]), "待补充"),
 				})
 				recordingEventIDs[recordingID] = true
 				continue
@@ -249,7 +249,7 @@ func (h *Handler) CustomerTimeline(w http.ResponseWriter, r *http.Request) {
 				appendEvent(CustomerTimelineEvent{
 					ID: fmt.Sprintf("recording-%s", recordingID), EventType: "recording.visit",
 					Scene: scene, OccurredAt: occurred, Title: title,
-					Summary: summary, Source: "录音归档", Sensitivity: "L2", Actor: actor,
+					Summary: summary, Source: recordingSourceLabel(asString(item["business_scope"])), Sensitivity: "L2", Actor: actor,
 				})
 				recordingEventIDs[recordingID] = true
 				continue
@@ -262,7 +262,7 @@ func (h *Handler) CustomerTimeline(w http.ResponseWriter, r *http.Request) {
 			appendEvent(CustomerTimelineEvent{
 				ID: fmt.Sprintf("recording-%s", recordingID), EventType: "recording.visit",
 				Scene: scene, OccurredAt: occurred, Title: title,
-				Summary: summary, Source: "录音归档", Sensitivity: "L2", Actor: actor,
+				Summary: summary, Source: recordingSourceLabel(asString(item["business_scope"])), Sensitivity: "L2", Actor: actor,
 			})
 		}
 	}
@@ -369,6 +369,13 @@ func fetchTimelineItems(ctx context.Context, url, token string) ([]map[string]an
 		return payload.Items, nil
 	}
 	return payload.Data.Items, nil
+}
+
+func recordingSourceLabel(scope string) string {
+	if strings.EqualFold(strings.TrimSpace(scope), "doctor") {
+		return "医生接诊录音"
+	}
+	return "咨询录音"
 }
 
 func visitMetaSummary(department, doctor string) string {

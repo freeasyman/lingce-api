@@ -176,7 +176,7 @@ func ensureScreenshotLead(ctx context.Context, tx pgx.Tx, tenantID, sourceID int
 		}
 	}
 	if id == 0 {
-		err := tx.QueryRow(ctx, `INSERT INTO customers(tenant_id,name,source,lifecycle_stage,status,momentum,created_by,created_at,updated_at,extra_data) VALUES($1,$2,$3,'unknown','lead',50,$4,NOW(),NOW(),jsonb_build_object('prospect',true,'screenshot_auto_lead',true,'identity_status','pending_confirm')) RETURNING id`, tenantID, name, channel, employeeID).Scan(&id)
+		err := tx.QueryRow(ctx, `INSERT INTO customers(tenant_id,name,source,lifecycle_stage,status,momentum,created_by,created_at,updated_at,extra_data) VALUES($1,$2,'screenshot','unknown','lead',50,$3,NOW(),NOW(),jsonb_build_object('prospect',true,'screenshot_auto_lead',true,'identity_status','pending_confirm')) RETURNING id`, tenantID, name, employeeID).Scan(&id)
 		if err != nil {
 			return nil, "", err
 		}

@@ -364,7 +364,8 @@ func (s *Service) CreateProspect(ctx context.Context, tenantID, employeeID, sour
 	if platform == "" {
 		platform = analysis.Platform
 	}
-	source := customercontact.NormalizeChannel(platform)
+	channel := customercontact.NormalizeChannel(platform)
+	source := "screenshot"
 	nickname := analysis.Nickname
 	if req.Nickname != nil {
 		nickname = strings.TrimSpace(*req.Nickname)
@@ -372,7 +373,7 @@ func (s *Service) CreateProspect(ctx context.Context, tenantID, employeeID, sour
 	if err := tx.QueryRow(ctx, `INSERT INTO customers(tenant_id,name,source,lifecycle_stage,status,momentum,created_by,created_at,updated_at,extra_data) VALUES($1,$2,$3,'unknown','lead',50,$4,NOW(),NOW(),jsonb_build_object('prospect',true,'social_account',$5::text)) RETURNING id`, tenantID, strings.TrimSpace(req.Name), source, employeeID, strings.TrimSpace(req.Account)).Scan(&customerID); err != nil {
 		return 0, fmt.Errorf("create prospect: %w", err)
 	}
-	if err := saveScreenshotContact(ctx, tx, tenantID, customerID, source, req.Account, nickname); err != nil {
+	if err := saveScreenshotContact(ctx, tx, tenantID, customerID, channel, req.Account, nickname); err != nil {
 		return 0, fmt.Errorf("create prospect contact: %w", err)
 	}
 	result, err := tx.Exec(ctx, `UPDATE patient_conversation_sources SET customer_id=$1,match_status='confirmed',updated_at=NOW() WHERE tenant_id=$2 AND id=$3 AND EXISTS (SELECT 1 FROM customers c WHERE c.id=$1 AND c.tenant_id=$2)`, customerID, tenantID, sourceID)
