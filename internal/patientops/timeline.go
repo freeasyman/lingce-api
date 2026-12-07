@@ -392,8 +392,12 @@ func visitTypeLabel(value string) string {
 		return "初诊"
 	case "return_visit", "revisit":
 		return "复诊"
-	case "follow_up", "followup":
+	case "follow_up", "followup", "随访":
 		return "随访"
+	case "初诊":
+		return "初诊"
+	case "复诊":
+		return "复诊"
 	default:
 		return "诊疗"
 	}
