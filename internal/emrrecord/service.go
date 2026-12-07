@@ -91,20 +91,25 @@ func (s *Service) ListByPatientScoped(ctx context.Context, tenantID, patientID i
 // PatientRecordStatus 是客户总监聚合使用的病历状态白名单。
 // 不包含诊断、主诉、病历正文、医嘱、处方或质控内容。
 type PatientRecordStatus struct {
-	ID          string `json:"id"`
-	EncounterID int64  `json:"encounter_id"`
-	VisitType   string `json:"visit_type"`
-	Status      string `json:"status"`
-	StartedAt   string `json:"started_at"`
+	ID             string `json:"id"`
+	EncounterID    int64  `json:"encounter_id"`
+	VisitType      string `json:"visit_type"`
+	Status         string `json:"status"`
+	StartedAt      string `json:"started_at"`
+	DepartmentName string `json:"department_name"`
+	DoctorName     string `json:"doctor_name"`
 }
 
 // ListRecordStatusByPatient 只返回病历是否存在/状态，不返回病历内容。
 func (s *Service) ListRecordStatusByPatient(ctx context.Context, tenantID, customerID int64) ([]PatientRecordStatus, error) {
 	rows, err := s.store.pool.Query(ctx, `
-		SELECT id::text, encounter_id, COALESCE(visit_type,''), COALESCE(status,''), started_at
+		SELECT emr_records.id::text, emr_records.encounter_id, COALESCE(emr_records.visit_type,''), COALESCE(emr_records.status,''), emr_records.started_at,
+		       COALESCE(d.name,''), COALESCE(NULLIF(emp.full_name,''), NULLIF(emp.name,''), '')
 		FROM emr_records
-		WHERE tenant_id=$1 AND customer_id=$2
-		ORDER BY started_at DESC, updated_at DESC
+		LEFT JOIN departments d ON d.id = emr_records.department_id
+		LEFT JOIN employees emp ON emp.id = emr_records.doctor_id
+		WHERE emr_records.tenant_id=$1 AND emr_records.customer_id=$2
+		ORDER BY emr_records.started_at DESC, emr_records.updated_at DESC
 		LIMIT 100`, tenantID, customerID)
 	if err != nil {
 		return nil, err
@@ -114,7 +119,7 @@ func (s *Service) ListRecordStatusByPatient(ctx context.Context, tenantID, custo
 	for rows.Next() {
 		var item PatientRecordStatus
 		var startedAt time.Time
-		if err := rows.Scan(&item.ID, &item.EncounterID, &item.VisitType, &item.Status, &startedAt); err != nil {
+		if err := rows.Scan(&item.ID, &item.EncounterID, &item.VisitType, &item.Status, &startedAt, &item.DepartmentName, &item.DoctorName); err != nil {
 			return nil, err
 		}
 		item.StartedAt = startedAt.Format(time.RFC3339)

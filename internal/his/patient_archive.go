@@ -131,11 +131,13 @@ type PatientOverview struct {
 // PatientVisitSummary 是客户总监聚合使用的“就诊元数据”白名单。
 // 不包含诊断、主诉、处方、检验检查、收费/订单/金额等敏感内容。
 type PatientVisitSummary struct {
-	EncounterID int64  `json:"encounter_id"`
-	VisitDate   string `json:"visit_date"`
-	VisitType   string `json:"visit_type"`
-	Status      string `json:"status"`
-	StartedAt   string `json:"started_at"`
+	EncounterID    int64  `json:"encounter_id"`
+	VisitDate      string `json:"visit_date"`
+	VisitType      string `json:"visit_type"`
+	Status         string `json:"status"`
+	StartedAt      string `json:"started_at"`
+	DepartmentName string `json:"department_name"`
+	DoctorName     string `json:"doctor_name"`
 }
 
 // PatientVisits 返回客户维度的就诊元数据，供客户总监聚合。
@@ -144,10 +146,13 @@ func (s *Service) PatientVisits(ctx context.Context, tenantID, customerID int64)
 	rows, err := s.store.pool.Query(ctx, `
 		SELECT e.id,
 		       COALESCE(to_char(r.visit_date, 'YYYY-MM-DD'), to_char(e.started_at, 'YYYY-MM-DD'), ''),
-		       COALESCE(e.visit_type, ''), COALESCE(e.status, ''), e.started_at
+		       COALESCE(e.visit_type, ''), COALESCE(e.status, ''), e.started_at,
+		       COALESCE(d.name, ''), COALESCE(NULLIF(emp.full_name,''), NULLIF(emp.name,''), '')
 		FROM encounters e
 		LEFT JOIN his_registrations r
 		  ON r.tenant_id = e.tenant_id AND r.id = e.source_id
+		LEFT JOIN departments d ON d.id = COALESCE(r.department_id, e.department_id)
+		LEFT JOIN employees emp ON emp.id = COALESCE(r.doctor_id, e.provider_id)
 		WHERE e.tenant_id = $1 AND e.source_type = 'his' AND e.patient_id = $2
 		ORDER BY e.started_at DESC NULLS LAST, e.id DESC
 		LIMIT 100`, tenantID, customerID)
@@ -159,7 +164,7 @@ func (s *Service) PatientVisits(ctx context.Context, tenantID, customerID int64)
 	for rows.Next() {
 		var item PatientVisitSummary
 		var startedAt time.Time
-		if err := rows.Scan(&item.EncounterID, &item.VisitDate, &item.VisitType, &item.Status, &startedAt); err != nil {
+		if err := rows.Scan(&item.EncounterID, &item.VisitDate, &item.VisitType, &item.Status, &startedAt, &item.DepartmentName, &item.DoctorName); err != nil {
 			return nil, err
 		}
 		item.StartedAt = startedAt.Format(time.RFC3339)

@@ -120,7 +120,6 @@ func (h *Handler) CustomerTimeline(w http.ResponseWriter, r *http.Request) {
 
 	token := r.Header.Get("Authorization")
 	base := requestBaseURL(r)
-	role := h.employeeRole(ctx, *claims.TenantID, claims.UserID)
 
 	// 就诊事件合并：HIS encounter 是主事件，EMR 只补“病历状态”。
 	// 挂号、排队、订单、处方、检验检查、收费金额都不进入客户历程。
@@ -132,38 +131,54 @@ func (h *Handler) CustomerTimeline(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			occurred := firstNonEmpty(asString(item["started_at"]), asString(item["visit_date"]))
-			summary := visitStatusLabel(asString(item["status"]))
-			if summary == "" {
-				summary = "已记录一次就诊"
+			statusText := visitStatusLabel(asString(item["status"]))
+			if statusText == "" {
+				statusText = "已记录一次就诊"
 			}
 			visitEvents[encounterID] = CustomerTimelineEvent{
 				ID: fmt.Sprintf("visit-his-%s", encounterID), EventType: "visit",
 				Scene: "就诊", OccurredAt: occurred,
-				Title: visitTypeLabel(asString(item["visit_type"])), Summary: summary,
-				Source: "就诊记录", Sensitivity: "L2",
+				Title:   visitTypeLabel(asString(item["visit_type"])),
+				Summary: visitMetaSummary(asString(item["department_name"]), asString(item["doctor_name"])) + " · " + statusText,
+				Source:  "就诊记录", Sensitivity: "L2",
+				Actor: asString(item["doctor_name"]),
 			}
 		}
-	} // 电子病历只补充病历状态，不展示诊断、主诉、医嘱或正文。
-	if canViewMedical(role) {
-		if items, err := fetchTimelineItems(ctx, base+"/api/v1/customers/"+fmt.Sprint(customerID)+"/emr-record-status", token); err == nil {
-			for _, item := range items {
-				encounterID := asString(item["encounter_id"])
-				if encounterID == "" || encounterID == "0" {
-					encounterID = "emr-" + asString(item["id"])
+	} // 电子病历只补充病历状态与就诊元数据，不展示诊断、主诉、医嘱或正文。
+	// 状态与科室/医生属于流程元数据，不是医疗内容，所有角色可见。
+	if items, err := fetchTimelineItems(ctx, base+"/api/v1/customers/"+fmt.Sprint(customerID)+"/emr-record-status", token); err == nil {
+		for _, item := range items {
+			encounterID := asString(item["encounter_id"])
+			if encounterID == "" || encounterID == "0" {
+				encounterID = "emr-" + asString(item["id"])
+			}
+			statusText := emrStatusLabel(asString(item["status"]))
+			department := asString(item["department_name"])
+			doctor := asString(item["doctor_name"])
+			if existing, ok := visitEvents[encounterID]; ok {
+				if department != "" && !strings.Contains(existing.Summary, "科室：") {
+					existing.Summary = "科室：" + department + " · " + existing.Summary
 				}
-				statusText := emrStatusLabel(asString(item["status"]))
-				if existing, ok := visitEvents[encounterID]; ok {
-					existing.Summary = strings.TrimSpace(existing.Summary + " · " + statusText)
-					visitEvents[encounterID] = existing
-					continue
+				if doctor != "" && !strings.Contains(existing.Summary, "接诊：") {
+					existing.Summary = "接诊：" + doctor + " · " + existing.Summary
 				}
-				occurred := firstNonEmpty(asString(item["started_at"]), asString(item["created_at"]))
-				visitEvents[encounterID] = CustomerTimelineEvent{
-					ID: fmt.Sprintf("visit-emr-%s", asString(item["id"])), EventType: "visit",
-					Scene: "就诊", OccurredAt: occurred,
-					Title: visitTypeLabel(asString(item["visit_type"])), Summary: statusText,
-					Source: "病历记录", Sensitivity: "L2",
+				if !strings.Contains(existing.Summary, statusText) {
+					existing.Summary = existing.Summary + " · " + statusText
 				}
+				if existing.Actor == "" {
+					existing.Actor = doctor
+				}
+				visitEvents[encounterID] = existing
+				continue
+			}
+			occurred := firstNonEmpty(asString(item["started_at"]), asString(item["created_at"]))
+			visitEvents[encounterID] = CustomerTimelineEvent{
+				ID: fmt.Sprintf("visit-emr-%s", asString(item["id"])), EventType: "visit",
+				Scene: "就诊", OccurredAt: occurred,
+				Title:   visitTypeLabel(asString(item["visit_type"])),
+				Summary: visitMetaSummary(department, doctor) + " · " + statusText,
+				Source:  "病历记录", Sensitivity: "L2",
+				Actor: doctor,
 			}
 		}
 	}
@@ -350,6 +365,21 @@ func fetchTimelineItems(ctx context.Context, url, token string) ([]map[string]an
 		return payload.Items, nil
 	}
 	return payload.Data.Items, nil
+}
+
+func visitMetaSummary(department, doctor string) string {
+	parts := make([]string, 0, 2)
+	if department != "" {
+		parts = append(parts, "科室："+department)
+	} else {
+		parts = append(parts, "未挂科")
+	}
+	if doctor != "" {
+		parts = append(parts, "接诊："+doctor)
+	} else {
+		parts = append(parts, "接诊医生待补充")
+	}
+	return strings.Join(parts, " · ")
 }
 
 func visitTypeLabel(value string) string {
