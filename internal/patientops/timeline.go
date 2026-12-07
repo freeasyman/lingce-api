@@ -215,9 +215,13 @@ func (h *Handler) CustomerTimeline(w http.ResponseWriter, r *http.Request) {
 			}
 			// 录音过短也要出现在历程中：至少说明为什么这条录音没有形成有效沟通。
 			if duration > 0 && duration < 60 {
+				shortScene := "咨询"
+				if strings.EqualFold(asString(item["business_scope"]), "doctor") {
+					shortScene = "就诊"
+				}
 				appendEvent(CustomerTimelineEvent{
 					ID: fmt.Sprintf("recording-%s", recordingID), EventType: "recording.visit",
-					Scene: "咨询", OccurredAt: occurred, Title: "记录过短",
+					Scene: shortScene, OccurredAt: occurred, Title: "记录过短",
 					Summary: fmt.Sprintf("本次沟通仅 %d 秒，信息不足，未形成有效咨询", duration),
 					Source:  recordingSourceLabel(asString(item["business_scope"])), Sensitivity: "L2", Actor: firstNonEmpty(asString(item["employee_name"]), "待补充"),
 				})
@@ -243,6 +247,9 @@ func (h *Handler) CustomerTimeline(w http.ResponseWriter, r *http.Request) {
 			department := strings.TrimSpace(asString(item["department_name"]))
 			if department != "" {
 				summary := fmt.Sprintf("%s：%s（%s） · 录音已归档", actorLabel, actor, department)
+				if text := formatRecordingDuration(duration); text != "" {
+					summary += " · 时长 " + text
+				}
 				if strings.EqualFold(asString(item["status"]), "completed") {
 					summary += " · 已完成"
 				}
@@ -255,6 +262,9 @@ func (h *Handler) CustomerTimeline(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			summary := fmt.Sprintf("%s：%s · 录音已归档", actorLabel, actor)
+			if text := formatRecordingDuration(duration); text != "" {
+				summary += " · 时长 " + text
+			}
 			if strings.EqualFold(asString(item["status"]), "completed") {
 				summary += " · 已完成"
 			}
@@ -369,6 +379,21 @@ func fetchTimelineItems(ctx context.Context, url, token string) ([]map[string]an
 		return payload.Items, nil
 	}
 	return payload.Data.Items, nil
+}
+
+func formatRecordingDuration(seconds int) string {
+	if seconds <= 0 {
+		return ""
+	}
+	minutes := seconds / 60
+	remainder := seconds % 60
+	if minutes == 0 {
+		return fmt.Sprintf("%d 秒", remainder)
+	}
+	if remainder == 0 {
+		return fmt.Sprintf("%d 分钟", minutes)
+	}
+	return fmt.Sprintf("%d 分 %d 秒", minutes, remainder)
 }
 
 func recordingSourceLabel(scope string) string {
