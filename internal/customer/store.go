@@ -584,6 +584,16 @@ func (s *Store) UpdateCustomer(ctx context.Context, id int64, req UpdateCustomer
 		argIndex++
 	}
 
+	if req.IDCard != nil {
+		idCard := strings.TrimSpace(*req.IDCard)
+		if idCard == "" {
+			setClauses = append(setClauses, "extra_data = COALESCE(extra_data, '{}'::jsonb) - 'id_card'")
+		} else {
+			setClauses = append(setClauses, fmt.Sprintf("extra_data = COALESCE(extra_data, '{}'::jsonb) || jsonb_build_object('id_card', $%d::text)", argIndex))
+			args = append(args, idCard)
+			argIndex++
+		}
+	}
 	if req.ExtraData != nil {
 		setClauses = append(setClauses, fmt.Sprintf("extra_data = $%d", argIndex))
 		args = append(args, req.ExtraData)
@@ -1112,6 +1122,31 @@ func (s *Store) CreateCustomerTag(ctx context.Context, tenantID, createdBy int64
 	}
 
 	return &ct, nil
+}
+
+// UpdateCustomerMRN 维护客户病案号。病案号属于外部身份，单独存 patient_identifiers，
+// 不写入 customers.extra_data；同一租户内不允许两个有效客户使用同一个病案号。
+func (s *Store) UpdateCustomerMRN(ctx context.Context, tenantID, customerID int64, value string) error {
+	mrn := strings.TrimSpace(value)
+	if mrn == "" {
+		_, err := s.pool.Exec(ctx, `UPDATE patient_identifiers SET status='inactive' WHERE tenant_id=$1 AND customer_id=$2 AND identifier_type='mrn' AND status='active'`, tenantID, customerID)
+		return err
+	}
+	var conflict bool
+	if err := s.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM patient_identifiers WHERE tenant_id=$1 AND identifier_type='mrn' AND status='active' AND value=$2 AND customer_id<>$3)`, tenantID, mrn, customerID).Scan(&conflict); err != nil {
+		return err
+	}
+	if conflict {
+		return fmt.Errorf("病案号已被其他客户占用")
+	}
+	result, err := s.pool.Exec(ctx, `UPDATE patient_identifiers SET value=$3, issued_by='manual', status='active' WHERE tenant_id=$1 AND customer_id=$2 AND identifier_type='mrn' AND status='active'`, tenantID, customerID, mrn)
+	if err != nil {
+		return err
+	}
+	if result.RowsAffected() == 0 {
+		_, err = s.pool.Exec(ctx, `INSERT INTO patient_identifiers(tenant_id,customer_id,identifier_type,value,issued_by,status) VALUES($1,$2,'mrn',$3,'manual','active')`, tenantID, customerID, mrn)
+	}
+	return err
 }
 
 // UpdateCustomerTag updates a customer tag

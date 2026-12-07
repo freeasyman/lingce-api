@@ -173,6 +173,7 @@ func (s *Service) GetCustomerByID(ctx context.Context, id int64) (*CustomerRespo
 	if err := s.populateContactIdentities(ctx, []*CustomerResponse{resp}); err != nil {
 		return nil, err
 	}
+	s.loadCustomerIdentifiers(ctx, customer.TenantID, id, resp)
 
 	// External source identity (HIS import): source system and source patient number.
 	if extRows, extErr := s.store.pool.Query(ctx, `
@@ -279,13 +280,36 @@ func (s *Service) CreateCustomer(ctx context.Context, tenantID, createdBy int64,
 }
 
 // UpdateCustomer updates a customer
-func (s *Service) UpdateCustomer(ctx context.Context, id int64, req UpdateCustomerRequest) (*CustomerResponse, error) {
+func (s *Service) UpdateCustomer(ctx context.Context, tenantID, id int64, req UpdateCustomerRequest) (*CustomerResponse, error) {
 	customer, err := s.store.UpdateCustomer(ctx, id, req)
 	if err != nil {
 		return nil, err
 	}
+	if req.MRN != nil {
+		if err := s.store.UpdateCustomerMRN(ctx, tenantID, id, *req.MRN); err != nil {
+			return nil, err
+		}
+	}
+	resp := toCustomerResponse(customer)
+	s.loadCustomerIdentifiers(ctx, tenantID, id, resp)
+	return resp, nil
+}
 
-	return toCustomerResponse(customer), nil
+// loadCustomerIdentifiers 读取客户详情需要的身份证号与病案号。
+// 身份证号只在客户详情接口返回，列表不返回，避免不必要扩散。
+func (s *Service) loadCustomerIdentifiers(ctx context.Context, tenantID, customerID int64, resp *CustomerResponse) {
+	if resp == nil {
+		return
+	}
+	if resp.ExtraData != nil {
+		if value, ok := resp.ExtraData["id_card"].(string); ok {
+			resp.IDCard = strings.TrimSpace(value)
+		}
+	}
+	_ = s.store.pool.QueryRow(ctx, `
+		SELECT value FROM patient_identifiers
+		WHERE tenant_id=$1 AND customer_id=$2 AND identifier_type='mrn' AND status='active'
+		ORDER BY issued_at DESC, id DESC LIMIT 1`, tenantID, customerID).Scan(&resp.MRN)
 }
 
 // DeleteCustomer deletes a customer.

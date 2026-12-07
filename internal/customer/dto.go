@@ -59,6 +59,8 @@ type CustomerResponse struct {
 	Email                *string                      `json:"email,omitempty"`
 	Gender               *string                      `json:"gender,omitempty"`
 	Age                  *int                         `json:"age,omitempty"`
+	IDCard               string                       `json:"id_card,omitempty"`
+	MRN                  string                       `json:"mrn,omitempty"`
 	Source               *string                      `json:"source,omitempty"`
 	Status               string                       `json:"status"`
 	Momentum             int                          `json:"momentum"`
@@ -132,6 +134,8 @@ type CreateCustomerRequest struct {
 	NextFollowUpAt *string    `json:"next_follow_up_at,omitempty"`
 	Tags           []string   `json:"tags,omitempty"`
 	Notes          *string    `json:"notes,omitempty"`
+	IDCard         *string    `json:"id_card,omitempty"`
+	MRN            *string    `json:"mrn,omitempty"`
 	ExtraData      JSONObject `json:"extra_data,omitempty"`
 }
 
@@ -149,6 +153,8 @@ type UpdateCustomerRequest struct {
 	NextFollowUpAt *string    `json:"next_follow_up_at,omitempty"`
 	Tags           []string   `json:"tags,omitempty"`
 	Notes          *string    `json:"notes,omitempty"`
+	IDCard         *string    `json:"id_card,omitempty"`
+	MRN            *string    `json:"mrn,omitempty"`
 	ExtraData      JSONObject `json:"extra_data,omitempty"`
 }
 

@@ -377,7 +377,11 @@ func (h *Handler) UpdateCustomer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	customer, err := h.service.UpdateCustomer(r.Context(), id, req)
+	if claims.TenantID == nil {
+		httputil.WriteUnauthorized(w, "invalid token")
+		return
+	}
+	customer, err := h.service.UpdateCustomer(r.Context(), *claims.TenantID, id, req)
 	if err != nil {
 		httputil.WriteBadRequest(w, err.Error())
 		return
