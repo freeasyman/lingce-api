@@ -199,6 +199,25 @@ func (h *Handler) CustomerTimeline(w http.ResponseWriter, r *http.Request) {
 	}
 
 	recordingEventIDs := map[string]bool{}
+	consultantInsights := map[string]map[string]string{}
+	if rows, err := h.service.pool.Query(ctx, `
+		SELECT r.id::text,
+		       COALESCE(NULLIF(TRIM(r.analysis_result->'persuasive'->>'intent_project'),''), NULLIF(TRIM(r.analysis_result->'raw'->'consultant_conversion_analysis_v1'->'persuasive'->>'intent_project'),''), ''),
+		       COALESCE(NULLIF(TRIM(r.analysis_result->'persuasive'->>'deal_status'),''), NULLIF(TRIM(r.analysis_result->'raw'->'consultant_conversion_analysis_v1'->'persuasive'->>'deal_status'),''), ''),
+		       COALESCE(NULLIF(TRIM(r.analysis_result->'persuasive'->>'real_concern'),''), NULLIF(TRIM(r.analysis_result->'raw'->'consultant_conversion_analysis_v1'->'persuasive'->>'real_concern'),''), ''),
+		       COALESCE(NULLIF(TRIM(r.analysis_result->'persuasive'->>'next_action'),''), NULLIF(TRIM(r.analysis_result->'raw'->'consultant_conversion_analysis_v1'->'persuasive'->>'next_action'),''), '')
+		FROM recordings r
+		WHERE r.tenant_id=$1 AND r.customer_id=$2 AND LOWER(COALESCE(r.business_scope,''))='consultant'
+		ORDER BY COALESCE(r.recorded_at, r.created_at) DESC, r.id DESC
+		LIMIT 100`, *claims.TenantID, customerID); err == nil {
+		for rows.Next() {
+			var id, project, dealStatus, concern, nextAction string
+			if err := rows.Scan(&id, &project, &dealStatus, &concern, &nextAction); err == nil {
+				consultantInsights[id] = map[string]string{"intent_project": project, "deal_status": dealStatus, "real_concern": concern, "next_action": nextAction}
+			}
+		}
+		rows.Close()
+	}
 	// 录音：客户维度的咨询/就诊录音。
 	if items, err := fetchTimelineItems(ctx, base+"/api/v1/recordings?customer_id="+fmt.Sprint(customerID)+"&include_short=1&page_size=100", token); err != nil {
 		addWarning("录音", err)
@@ -245,6 +264,10 @@ func (h *Handler) CustomerTimeline(w http.ResponseWriter, r *http.Request) {
 			// 不展示转写、诊断、主诉等医疗内容。
 			actor := firstNonEmpty(asString(item["employee_name"]), "待补充")
 			department := strings.TrimSpace(asString(item["department_name"]))
+			sensitivity := "L2"
+			if !isDoctor {
+				sensitivity = "L4"
+			}
 			if department != "" {
 				summary := fmt.Sprintf("%s：%s（%s） · 录音已归档", actorLabel, actor, department)
 				if text := formatRecordingDuration(duration); text != "" {
@@ -253,10 +276,13 @@ func (h *Handler) CustomerTimeline(w http.ResponseWriter, r *http.Request) {
 				if strings.EqualFold(asString(item["status"]), "completed") {
 					summary += " · 已完成"
 				}
+				if !isDoctor {
+					summary += consultantInsightSuffix(consultantInsights[recordingID])
+				}
 				appendEvent(CustomerTimelineEvent{
 					ID: fmt.Sprintf("recording-%s", recordingID), EventType: "recording.visit",
 					Scene: scene, OccurredAt: occurred, Title: title,
-					Summary: summary, Source: recordingSourceLabel(asString(item["business_scope"])), Sensitivity: "L2", Actor: actor,
+					Summary: summary, Source: recordingSourceLabel(asString(item["business_scope"])), Sensitivity: sensitivity, Actor: actor,
 				})
 				recordingEventIDs[recordingID] = true
 				continue
@@ -268,11 +294,14 @@ func (h *Handler) CustomerTimeline(w http.ResponseWriter, r *http.Request) {
 			if strings.EqualFold(asString(item["status"]), "completed") {
 				summary += " · 已完成"
 			}
+			if !isDoctor {
+				summary += consultantInsightSuffix(consultantInsights[recordingID])
+			}
 			recordingEventIDs[recordingID] = true
 			appendEvent(CustomerTimelineEvent{
 				ID: fmt.Sprintf("recording-%s", recordingID), EventType: "recording.visit",
 				Scene: scene, OccurredAt: occurred, Title: title,
-				Summary: summary, Source: recordingSourceLabel(asString(item["business_scope"])), Sensitivity: "L2", Actor: actor,
+				Summary: summary, Source: recordingSourceLabel(asString(item["business_scope"])), Sensitivity: sensitivity, Actor: actor,
 			})
 		}
 	}
@@ -394,6 +423,37 @@ func formatRecordingDuration(seconds int) string {
 		return fmt.Sprintf("%d 分钟", minutes)
 	}
 	return fmt.Sprintf("%d 分 %d 秒", minutes, remainder)
+}
+
+func consultantInsightSuffix(ins map[string]string) string {
+	if ins == nil {
+		return ""
+	}
+	parts := make([]string, 0, 4)
+	if v := ins["intent_project"]; v != "" {
+		parts = append(parts, "意向项目："+v)
+	}
+	if v := ins["deal_status"]; v != "" {
+		parts = append(parts, "意向："+v)
+	}
+	if v := ins["real_concern"]; v != "" {
+		parts = append(parts, "顾虑："+truncateRunes(v, 60))
+	}
+	if v := ins["next_action"]; v != "" {
+		parts = append(parts, "下一步："+truncateRunes(v, 60))
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return " · " + strings.Join(parts, " · ")
+}
+
+func truncateRunes(value string, max int) string {
+	runes := []rune(value)
+	if len(runes) <= max {
+		return value
+	}
+	return string(runes[:max]) + "…"
 }
 
 func recordingSourceLabel(scope string) string {
