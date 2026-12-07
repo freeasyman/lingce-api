@@ -778,6 +778,8 @@ func toCustomerResponse(c *Customer) *CustomerResponse {
 	if c.LastInteractionAt != nil {
 		formatted := c.LastInteractionAt.Format("2006-01-02T15:04:05Z07:00")
 		resp.LastInteractionAt = &formatted
+		// last_contacted_at 不再由库表维护：对外出口统一用实时聚合值，兼容老读者。
+		resp.LastContactedAt = &formatted
 	}
 
 	return resp
