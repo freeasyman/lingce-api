@@ -98,13 +98,15 @@ type PatientRecordStatus struct {
 	StartedAt      string `json:"started_at"`
 	DepartmentName string `json:"department_name"`
 	DoctorName     string `json:"doctor_name"`
+	HasDiagnosis   bool   `json:"has_diagnosis"`
 }
 
 // ListRecordStatusByPatient 只返回病历是否存在/状态，不返回病历内容。
 func (s *Service) ListRecordStatusByPatient(ctx context.Context, tenantID, customerID int64) ([]PatientRecordStatus, error) {
 	rows, err := s.store.pool.Query(ctx, `
 		SELECT emr_records.id::text, emr_records.encounter_id, COALESCE(emr_records.visit_type,''), COALESCE(emr_records.status,''), emr_records.started_at,
-		       COALESCE(d.name,''), COALESCE(NULLIF(emp.full_name,''), NULLIF(emp.name,''), '')
+		       COALESCE(d.name,''), COALESCE(NULLIF(emp.full_name,''), NULLIF(emp.name,''), ''),
+		       COALESCE(NULLIF(TRIM(emr_records.content_json->'diagnosis'->>'diagnosis_name'),''),'') <> '' AS has_diagnosis
 		FROM emr_records
 		LEFT JOIN departments d ON d.id = emr_records.department_id
 		LEFT JOIN employees emp ON emp.id = emr_records.doctor_id
@@ -119,7 +121,7 @@ func (s *Service) ListRecordStatusByPatient(ctx context.Context, tenantID, custo
 	for rows.Next() {
 		var item PatientRecordStatus
 		var startedAt time.Time
-		if err := rows.Scan(&item.ID, &item.EncounterID, &item.VisitType, &item.Status, &startedAt, &item.DepartmentName, &item.DoctorName); err != nil {
+		if err := rows.Scan(&item.ID, &item.EncounterID, &item.VisitType, &item.Status, &startedAt, &item.DepartmentName, &item.DoctorName, &item.HasDiagnosis); err != nil {
 			return nil, err
 		}
 		item.StartedAt = startedAt.Format(time.RFC3339)

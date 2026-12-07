@@ -17,15 +17,16 @@ import (
 // CustomerTimelineEvent 是客户详情页使用的统一历程事件。
 // 只暴露聚合所需的最小字段；不同业务的原始数据保留在各自系统。
 type CustomerTimelineEvent struct {
-	ID          string `json:"id"`
-	EventType   string `json:"event_type"`
-	Scene       string `json:"scene"`
-	OccurredAt  string `json:"occurred_at"`
-	Title       string `json:"title"`
-	Summary     string `json:"summary"`
-	Source      string `json:"source"`
-	Sensitivity string `json:"sensitivity"`
-	Actor       string `json:"actor,omitempty"`
+	ID           string `json:"id"`
+	EventType    string `json:"event_type"`
+	Scene        string `json:"scene"`
+	OccurredAt   string `json:"occurred_at"`
+	Title        string `json:"title"`
+	Summary      string `json:"summary"`
+	Source       string `json:"source"`
+	Sensitivity  string `json:"sensitivity"`
+	Actor        string `json:"actor,omitempty"`
+	HasDiagnosis bool   `json:"has_diagnosis,omitempty"`
 }
 
 type CustomerTimelineResponse struct {
@@ -167,6 +168,9 @@ func (h *Handler) CustomerTimeline(w http.ResponseWriter, r *http.Request) {
 				}
 				if existing.Actor == "" {
 					existing.Actor = doctor
+				}
+				if asBool(item["has_diagnosis"]) {
+					existing.HasDiagnosis = true
 				}
 				visitEvents[encounterID] = existing
 				continue
@@ -422,6 +426,17 @@ func emrStatusLabel(value string) string {
 		return "病历已确认"
 	default:
 		return "病历已记录"
+	}
+}
+
+func asBool(value any) bool {
+	switch v := value.(type) {
+	case bool:
+		return v
+	case string:
+		return strings.EqualFold(v, "true") || v == "1"
+	default:
+		return false
 	}
 }
 
