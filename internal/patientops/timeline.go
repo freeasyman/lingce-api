@@ -17,16 +17,25 @@ import (
 // CustomerTimelineEvent 是客户详情页使用的统一历程事件。
 // 只暴露聚合所需的最小字段；不同业务的原始数据保留在各自系统。
 type CustomerTimelineEvent struct {
-	ID           string `json:"id"`
-	EventType    string `json:"event_type"`
-	Scene        string `json:"scene"`
-	OccurredAt   string `json:"occurred_at"`
-	Title        string `json:"title"`
-	Summary      string `json:"summary"`
-	Source       string `json:"source"`
-	Sensitivity  string `json:"sensitivity"`
-	Actor        string `json:"actor,omitempty"`
-	HasDiagnosis bool   `json:"has_diagnosis,omitempty"`
+	ID                 string              `json:"id"`
+	EventType          string              `json:"event_type"`
+	Scene              string              `json:"scene"`
+	OccurredAt         string              `json:"occurred_at"`
+	Title              string              `json:"title"`
+	Summary            string              `json:"summary"`
+	Source             string              `json:"source"`
+	Sensitivity        string              `json:"sensitivity"`
+	Actor              string              `json:"actor,omitempty"`
+	HasDiagnosis       bool                `json:"has_diagnosis,omitempty"`
+	ConsultantInsights *ConsultantInsights `json:"consultant_insights,omitempty"`
+}
+
+// ConsultantInsights 咨询师接待的结构化运营信息，前端按行排版，不拼进摘要。
+type ConsultantInsights struct {
+	IntentProject string `json:"intent_project,omitempty"`
+	DealStatus    string `json:"deal_status,omitempty"`
+	Concern       string `json:"concern,omitempty"`
+	NextAction    string `json:"next_action,omitempty"`
 }
 
 type CustomerTimelineResponse struct {
@@ -276,13 +285,11 @@ func (h *Handler) CustomerTimeline(w http.ResponseWriter, r *http.Request) {
 				if strings.EqualFold(asString(item["status"]), "completed") {
 					summary += " · 已完成"
 				}
-				if !isDoctor {
-					summary += consultantInsightSuffix(consultantInsights[recordingID])
-				}
 				appendEvent(CustomerTimelineEvent{
 					ID: fmt.Sprintf("recording-%s", recordingID), EventType: "recording.visit",
 					Scene: scene, OccurredAt: occurred, Title: title,
 					Summary: summary, Source: recordingSourceLabel(asString(item["business_scope"])), Sensitivity: sensitivity, Actor: actor,
+					ConsultantInsights: toConsultantInsights(consultantInsights[recordingID]),
 				})
 				recordingEventIDs[recordingID] = true
 				continue
@@ -294,14 +301,12 @@ func (h *Handler) CustomerTimeline(w http.ResponseWriter, r *http.Request) {
 			if strings.EqualFold(asString(item["status"]), "completed") {
 				summary += " · 已完成"
 			}
-			if !isDoctor {
-				summary += consultantInsightSuffix(consultantInsights[recordingID])
-			}
 			recordingEventIDs[recordingID] = true
 			appendEvent(CustomerTimelineEvent{
 				ID: fmt.Sprintf("recording-%s", recordingID), EventType: "recording.visit",
 				Scene: scene, OccurredAt: occurred, Title: title,
 				Summary: summary, Source: recordingSourceLabel(asString(item["business_scope"])), Sensitivity: sensitivity, Actor: actor,
+				ConsultantInsights: toConsultantInsights(consultantInsights[recordingID]),
 			})
 		}
 	}
@@ -425,35 +430,20 @@ func formatRecordingDuration(seconds int) string {
 	return fmt.Sprintf("%d 分 %d 秒", minutes, remainder)
 }
 
-func consultantInsightSuffix(ins map[string]string) string {
+func toConsultantInsights(ins map[string]string) *ConsultantInsights {
 	if ins == nil {
-		return ""
+		return nil
 	}
-	parts := make([]string, 0, 4)
-	if v := ins["intent_project"]; v != "" {
-		parts = append(parts, "意向项目："+v)
+	result := &ConsultantInsights{
+		IntentProject: ins["intent_project"],
+		DealStatus:    ins["deal_status"],
+		Concern:       ins["real_concern"],
+		NextAction:    ins["next_action"],
 	}
-	if v := ins["deal_status"]; v != "" {
-		parts = append(parts, "意向："+v)
+	if result.IntentProject == "" && result.DealStatus == "" && result.Concern == "" && result.NextAction == "" {
+		return nil
 	}
-	if v := ins["real_concern"]; v != "" {
-		parts = append(parts, "顾虑："+truncateRunes(v, 60))
-	}
-	if v := ins["next_action"]; v != "" {
-		parts = append(parts, "下一步："+truncateRunes(v, 60))
-	}
-	if len(parts) == 0 {
-		return ""
-	}
-	return " · " + strings.Join(parts, " · ")
-}
-
-func truncateRunes(value string, max int) string {
-	runes := []rune(value)
-	if len(runes) <= max {
-		return value
-	}
-	return string(runes[:max]) + "…"
+	return result
 }
 
 func recordingSourceLabel(scope string) string {
