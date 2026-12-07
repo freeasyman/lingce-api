@@ -46,7 +46,14 @@ func (s *Service) loadCustomerContext(ctx context.Context, tenantID, customerID 
 		           ORDER BY COALESCE(r.recorded_at, r.created_at) DESC, r.id DESC
 		           LIMIT 1
 		       ), ''),
-		       COALESCE(c.notes,''), c.last_contacted_at
+		       COALESCE(c.notes,''),
+		       COALESCE((
+		           SELECT MAX(x.ts) FROM (
+		               SELECT COALESCE(r.recorded_at, r.created_at) AS ts FROM recordings r WHERE r.tenant_id=c.tenant_id AND r.customer_id=c.id
+		               UNION ALL SELECT captured_at FROM patient_conversation_sources WHERE tenant_id=c.tenant_id AND customer_id=c.id
+		               UNION ALL SELECT interacted_at FROM customer_interactions WHERE tenant_id=c.tenant_id AND customer_id=c.id
+		           ) x
+		       ), c.last_contacted_at)
 		FROM customers c
 		WHERE c.tenant_id=$1 AND c.id=$2 AND c.deleted_at IS NULL
 	`, tenantID, customerID).Scan(&name, &status, &source, &firstChannel, &lastItem, &lastDeal, &notes, &lastContacted)

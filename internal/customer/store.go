@@ -874,8 +874,8 @@ func (s *Store) CreateCustomerInteraction(ctx context.Context, customerID, tenan
 		return nil, fmt.Errorf("failed to create interaction: %w", err)
 	}
 
-	// Update last_contacted_at
-	_, err = s.pool.Exec(ctx, "UPDATE customers SET last_contacted_at = NOW() WHERE id = $1", customerID)
+	// 最近联系不再维护冗余字段：统一读实时聚合值（录音/截图/互动/就诊的最大时间）。
+	_, err = s.pool.Exec(ctx, "UPDATE customers SET updated_at = NOW() WHERE id = $1", customerID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to update last_contacted_at: %w", err)
 	}

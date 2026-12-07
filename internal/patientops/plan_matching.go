@@ -94,7 +94,7 @@ func (s *Service) loadPlanCustomerFacts(ctx context.Context, plan *Plan) ([]plan
 		       c.assigned_to,
 		       COALESCE(t.open_tasks,0)::int,
 		       COALESCE(to_char(e.last_visit_at,'YYYY-MM-DD"T"HH24:MI:SSTZH:TZM'),''), COALESCE(e.last_visit_type,''), COALESCE(e.visit_count,0)::int,
-		       COALESCE(to_char(c.last_contacted_at,'YYYY-MM-DD"T"HH24:MI:SSTZH:TZM'),''),
+		       COALESCE(to_char(lc.last_at,'YYYY-MM-DD"T"HH24:MI:SSTZH:TZM'),''),
 		       COALESCE(to_char(s.last_source_at,'YYYY-MM-DD"T"HH24:MI:SSTZH:TZM'),''), COALESCE(s.platform,''), COALESCE(s.nickname,''),
 		       COALESCE(s.interest,''), COALESCE(s.concern,''), COALESCE(s.question,''), COALESCE(s.decision_maker,''),
 		       COALESCE(xv.diagnosis,''), COALESCE(xv.chief_complaint,''), COALESCE(xv.department,''),
@@ -114,6 +114,14 @@ func (s *Service) loadPlanCustomerFacts(ctx context.Context, plan *Plan) ([]plan
 		  SELECT COUNT(*) FILTER (WHERE status NOT IN ('已完成','已取消')) AS open_tasks
 		  FROM patient_operation_tasks WHERE tenant_id=c.tenant_id AND customer_id=c.id
 		) t ON TRUE
+		LEFT JOIN LATERAL (
+		  SELECT COALESCE(MAX(x.ts), c.last_contacted_at) AS last_at FROM (
+		      SELECT COALESCE(r.recorded_at, r.created_at) AS ts FROM recordings r WHERE r.tenant_id=c.tenant_id AND r.customer_id=c.id
+		      UNION ALL SELECT captured_at FROM patient_conversation_sources WHERE tenant_id=c.tenant_id AND customer_id=c.id
+		      UNION ALL SELECT interacted_at FROM customer_interactions WHERE tenant_id=c.tenant_id AND customer_id=c.id
+		      UNION ALL SELECT started_at FROM encounters WHERE tenant_id=c.tenant_id AND patient_id=c.id
+		  ) x
+		) lc ON TRUE
 		LEFT JOIN LATERAL (
 		  SELECT captured_at AS last_source_at,
 		         COALESCE(recognition_payload->>'platform','') AS platform,

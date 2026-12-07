@@ -5365,7 +5365,8 @@ func (s *Service) appendCustomerInteraction(ctx context.Context, tenantID, custo
 	if err != nil {
 		return err
 	}
-	_, _ = s.store.pool.Exec(ctx, `UPDATE customers SET last_contacted_at = NOW(), updated_at = NOW() WHERE id = $1`, customerID)
+	// 最近联系不再维护冗余字段：客户总监与 AI 上下文统一读实时聚合值。
+	_, _ = s.store.pool.Exec(ctx, `UPDATE customers SET updated_at = NOW() WHERE id = $1`, customerID)
 	return nil
 }
 
