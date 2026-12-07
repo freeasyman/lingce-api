@@ -28,6 +28,7 @@ type CustomerTimelineEvent struct {
 	Actor              string              `json:"actor,omitempty"`
 	HasDiagnosis       bool                `json:"has_diagnosis,omitempty"`
 	ConsultantInsights *ConsultantInsights `json:"consultant_insights,omitempty"`
+	DealInsights       *DealInsights       `json:"deal_insights,omitempty"`
 }
 
 // ConsultantInsights 咨询师接待的结构化运营信息，前端按行排版，不拼进摘要。
@@ -36,6 +37,14 @@ type ConsultantInsights struct {
 	DealStatus    string `json:"deal_status,omitempty"`
 	Concern       string `json:"concern,omitempty"`
 	NextAction    string `json:"next_action,omitempty"`
+}
+
+// DealInsights 赢客专家接待的结构化运营信息。
+type DealInsights struct {
+	DealStatus string `json:"deal_status,omitempty"`
+	Concern    string `json:"concern,omitempty"`
+	NextAction string `json:"next_action,omitempty"`
+	BlockPoint string `json:"block_point,omitempty"`
 }
 
 type CustomerTimelineResponse struct {
@@ -311,34 +320,71 @@ func (h *Handler) CustomerTimeline(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// 随访任务：L1/L2，内容涉及医疗时按 L2 标注。
+	// 随访任务：展示运营需要的内容，不含随访中采集的医疗原文。
 	if items, err := fetchTimelineItems(ctx, base+"/api/v1/recording-tasks?customer_id="+fmt.Sprint(customerID)+"&page_size=100", token); err != nil {
 		addWarning("随访", err)
 	} else {
 		for _, item := range items {
+			summary := "随访任务"
+			actor := asString(item["assigned_to_name"])
+			parts := make([]string, 0, 5)
+			if actor != "" {
+				parts = append(parts, "负责人："+actor)
+			}
+			if category := followupCategoryLabel(asString(item["task_category"])); category != "" {
+				parts = append(parts, "类别："+category)
+			}
+			if status := followupExecutionLabel(asString(item["execution_status"])); status != "" {
+				parts = append(parts, "状态："+status)
+			}
+			if asBool(item["is_overdue"]) {
+				parts = append(parts, "已逾期")
+			}
+			if due := formatTimelineTime(asString(item["due_at"])); due != "" {
+				parts = append(parts, "截止："+due)
+			}
+			if doctor := asString(item["doctor_name"]); doctor != "" {
+				parts = append(parts, "医生："+doctor)
+			}
+			if len(parts) > 0 {
+				summary = strings.Join(parts, " · ")
+			}
 			appendEvent(CustomerTimelineEvent{
 				ID: fmt.Sprintf("followup-%s", asString(item["id"])), EventType: "followup.task",
 				Scene: "随访", OccurredAt: firstNonEmpty(asString(item["due_at"]), asString(item["created_at"])),
-				Title: firstNonEmpty(asString(item["title"]), "随访任务"), Summary: "随访任务已安排",
-				Source: "随访顾问", Sensitivity: "L2", Actor: asString(item["assigned_to_name"]),
+				Title: firstNonEmpty(asString(item["title"]), "随访任务"), Summary: summary,
+				Source: "随访顾问", Sensitivity: "L2", Actor: actor,
 			})
 		}
 	}
 
-	// 赢客专家接待：L4；成交金额不在摘要中展示，避免把 L3 混入 L4 时间线。
+	// 赢客专家接待：展示运营需要的接待内容；金额与退款不进入时间线。
 	if items, err := fetchTimelineItems(ctx, base+"/api/v1/deal-expert/encounters?customer_id="+fmt.Sprint(customerID)+"&page_size=100", token); err != nil {
 		addWarning("赢客专家", err)
 	} else {
 		for _, item := range items {
 			dealID := asString(item["id"])
-			if recordingEventIDs[dealID] {
-				continue
+			actor := asString(item["employee_name"])
+			summaryParts := make([]string, 0, 3)
+			if actor != "" {
+				summaryParts = append(summaryParts, "咨询师："+actor)
+			}
+			if status := dealStatusLabel(firstNonEmpty(asString(item["confirmed_deal_status"]), asString(item["effective_deal_status"]))); status != "" {
+				summaryParts = append(summaryParts, "意向："+status)
+			}
+			if followUp := asString(item["follow_up_status"]); followUp != "" {
+				summaryParts = append(summaryParts, "跟进："+followUp)
 			}
 			summary := "已记录一次咨询"
+			if len(summaryParts) > 0 {
+				summary = strings.Join(summaryParts, " · ")
+			}
 			appendEvent(CustomerTimelineEvent{
 				ID: fmt.Sprintf("deal-%s", dealID), EventType: "deal.encounter",
-				Scene: "咨询", OccurredAt: asString(item["recorded_at"]), Title: "咨询接待",
-				Summary: summary, Source: "赢客专家", Sensitivity: "L4", Actor: asString(item["employee_name"]),
+				Scene: "咨询", OccurredAt: firstNonEmpty(asString(item["recorded_at"]), asString(item["created_at"]), asString(item["updated_at"])),
+				Title: "咨询接待", Summary: summary,
+				Source: "赢客专家", Sensitivity: "L4", Actor: actor,
+				DealInsights: toDealInsights(item),
 			})
 		}
 	}
@@ -428,6 +474,95 @@ func formatRecordingDuration(seconds int) string {
 		return fmt.Sprintf("%d 分钟", minutes)
 	}
 	return fmt.Sprintf("%d 分 %d 秒", minutes, remainder)
+}
+
+func formatTimelineTime(raw string) string {
+	value := strings.TrimSpace(raw)
+	if value == "" {
+		return ""
+	}
+	parsed, err := time.Parse(time.RFC3339, value)
+	if err != nil {
+		return value
+	}
+	loc, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		loc = time.FixedZone("CST", 8*3600)
+	}
+	return parsed.In(loc).Format("01-02 15:04")
+}
+
+func followupCategoryLabel(value string) string {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "care":
+		return "关怀随访"
+	case "revisit", "visit":
+		return "复诊随访"
+	case "consult":
+		return "咨询随访"
+	default:
+		return ""
+	}
+}
+
+func followupExecutionLabel(value string) string {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "to_execute", "pending":
+		return "待执行"
+	case "executed", "completed", "done":
+		return "已执行"
+	case "cancelled", "canceled":
+		return "已取消"
+	default:
+		return ""
+	}
+}
+
+func dealStatusLabel(value string) string {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "还在跟进", "following", "in_progress":
+		return "还在跟进"
+	case "成交了", "dealt", "converted":
+		return "已成交"
+	case "没成交", "lost":
+		return "未成交"
+	case "", "未知", "unknown":
+		return "待补充"
+	default:
+		return strings.TrimSpace(value)
+	}
+}
+
+func toDealInsights(item map[string]any) *DealInsights {
+	root, _ := item["analysis_result"].(map[string]any)
+	result := &DealInsights{
+		DealStatus: firstNonEmpty(asString(item["confirmed_deal_status"]), asString(item["effective_deal_status"])),
+		Concern:    nestedString(root, "deal_outcome", "concern_strategy", "real_concern"),
+		NextAction: nestedString(root, "deal_outcome", "concern_strategy", "next_action"),
+		BlockPoint: nestedString(root, "deal_outcome", "concern_strategy", "block_point"),
+	}
+	if result.DealStatus == "未知" {
+		result.DealStatus = ""
+	}
+	if result.Concern == "" && result.NextAction == "" && result.BlockPoint == "" && result.DealStatus == "" {
+		return nil
+	}
+	return result
+}
+
+func nestedString(root map[string]any, path ...string) string {
+	var current any = root
+	for _, key := range path {
+		asMap, ok := current.(map[string]any)
+		if !ok {
+			return ""
+		}
+		current = asMap[key]
+	}
+	if text, ok := current.(string); ok {
+		return strings.TrimSpace(text)
+	}
+	return ""
 }
 
 func toConsultantInsights(ins map[string]string) *ConsultantInsights {
