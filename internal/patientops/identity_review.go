@@ -15,15 +15,23 @@ import (
 
 // IdentityReviewItem 待确认身份事项：截图线索、重复客户组、匿名录音客户。
 type IdentityReviewItem struct {
-	ID           string  `json:"id"`
-	Kind         string  `json:"kind"` // screenshot | duplicate | anonymous
-	CustomerID   *int64  `json:"customer_id,omitempty"`
-	CustomerIDs  []int64 `json:"customer_ids,omitempty"`
-	CustomerName string  `json:"customer_name"`
-	Reason       string  `json:"reason"`
-	Count        int     `json:"count"`
-	CreatedAt    string  `json:"created_at,omitempty"`
-	CanMerge     bool    `json:"can_merge"`
+	ID           string                 `json:"id"`
+	Kind         string                 `json:"kind"` // screenshot | duplicate | anonymous
+	CustomerID   *int64                 `json:"customer_id,omitempty"`
+	CustomerIDs  []int64                `json:"customer_ids,omitempty"`
+	CustomerName string                 `json:"customer_name"`
+	Reason       string                 `json:"reason"`
+	Count        int                    `json:"count"`
+	CreatedAt    string                 `json:"created_at,omitempty"`
+	CanMerge     bool                   `json:"can_merge"`
+	Members      []IdentityReviewMember `json:"members,omitempty"`
+}
+
+// IdentityReviewMember 疑似重复组里的候选客户。
+type IdentityReviewMember struct {
+	ID    int64  `json:"id"`
+	Name  string `json:"name"`
+	Phone string `json:"phone,omitempty"`
 }
 
 func (h *Handler) listIdentityReviews(w http.ResponseWriter, r *http.Request) {
@@ -32,7 +40,11 @@ func (h *Handler) listIdentityReviews(w http.ResponseWriter, r *http.Request) {
 		httputil.WriteUnauthorized(w, "invalid token")
 		return
 	}
-	items, err := h.service.identityReviews(r.Context(), *claims.TenantID)
+	kind := strings.TrimSpace(r.URL.Query().Get("kind"))
+	if kind != "pending" && kind != "duplicate" {
+		kind = "pending"
+	}
+	items, err := h.service.identityReviews(r.Context(), *claims.TenantID, kind)
 	if err != nil {
 		slog.Error("patientops: identity reviews", "error", err)
 		httputil.WriteInternalError(w, "failed to list identity reviews")
@@ -41,8 +53,12 @@ func (h *Handler) listIdentityReviews(w http.ResponseWriter, r *http.Request) {
 	httputil.WriteSuccess(w, map[string]any{"items": items, "total": len(items)})
 }
 
-func (s *Service) identityReviews(ctx context.Context, tenantID int64) ([]IdentityReviewItem, error) {
+func (s *Service) identityReviews(ctx context.Context, tenantID int64, kind string) ([]IdentityReviewItem, error) {
 	items := make([]IdentityReviewItem, 0, 64)
+
+	if kind == "duplicate" {
+		return s.duplicateIdentityReviews(ctx, tenantID)
+	}
 
 	// 1. 截图待确认线索。
 	rows, err := s.pool.Query(ctx, `
@@ -74,7 +90,42 @@ func (s *Service) identityReviews(ctx context.Context, tenantID int64) ([]Identi
 	}
 	rows.Close()
 
-	// 2. 重复客户组：同手机号或同姓名，活客户 ≥ 2。
+	// 3. 匿名录音建档客户（占位名，身份未确认）。
+	anonRows, err := s.pool.Query(ctx, `
+		SELECT id, name, created_at
+		FROM customers
+		WHERE tenant_id=$1 AND deleted_at IS NULL AND name ~ '^\['
+		ORDER BY created_at DESC, id DESC
+		LIMIT 200`, tenantID)
+	if err != nil {
+		return nil, fmt.Errorf("list anonymous customers: %w", err)
+	}
+	for anonRows.Next() {
+		var id int64
+		var name string
+		var createdAt time.Time
+		if err := anonRows.Scan(&id, &name, &createdAt); err != nil {
+			anonRows.Close()
+			return nil, err
+		}
+		items = append(items, IdentityReviewItem{
+			ID:           fmt.Sprintf("anonymous-%d", id),
+			Kind:         "anonymous",
+			CustomerID:   &id,
+			CustomerName: name,
+			Reason:       "录音自动建档，未确认身份",
+			Count:        1,
+			CreatedAt:    createdAt.Format(time.RFC3339),
+		})
+	}
+	anonRows.Close()
+
+	return items, nil
+}
+
+// duplicateIdentityReviews 疑似重复：同手机号/同姓名出现多个活客户。
+func (s *Service) duplicateIdentityReviews(ctx context.Context, tenantID int64) ([]IdentityReviewItem, error) {
+	items := make([]IdentityReviewItem, 0, 32)
 	type dup struct {
 		key   string
 		label string
@@ -121,6 +172,26 @@ func (s *Service) identityReviews(ctx context.Context, tenantID int64) ([]Identi
 		}
 	}
 	dupRows.Close()
+	idsAll := make([]int64, 0, 64)
+	for _, group := range groups {
+		idsAll = append(idsAll, group.ids...)
+	}
+	members := map[int64]IdentityReviewMember{}
+	if len(idsAll) > 0 {
+		mRows, err := s.pool.Query(ctx, `SELECT id, COALESCE(name,''), COALESCE(phone,'') FROM customers WHERE tenant_id=$1 AND id = ANY($2)`, tenantID, idsAll)
+		if err != nil {
+			return nil, fmt.Errorf("load duplicate members: %w", err)
+		}
+		for mRows.Next() {
+			var m IdentityReviewMember
+			if err := mRows.Scan(&m.ID, &m.Name, &m.Phone); err != nil {
+				mRows.Close()
+				return nil, err
+			}
+			members[m.ID] = m
+		}
+		mRows.Close()
+	}
 	for _, group := range groups {
 		if len(group.ids) < 2 {
 			continue
@@ -129,45 +200,21 @@ func (s *Service) identityReviews(ctx context.Context, tenantID int64) ([]Identi
 		if group.label == "phone" {
 			reason = "同手机号"
 		}
-		items = append(items, IdentityReviewItem{
+		item := IdentityReviewItem{
 			ID:           fmt.Sprintf("dup-%s-%s", group.label, strings.ToLower(strings.TrimSpace(group.key))),
 			Kind:         "duplicate",
 			CustomerIDs:  group.ids,
 			CustomerName: group.key,
-			Reason:       reason + "出现 " + strconv.Itoa(len(group.ids)) + " 个客户",
+			Reason:       reason + "，共 " + strconv.Itoa(len(group.ids)) + " 个客户",
 			Count:        len(group.ids),
-		})
-	}
-
-	// 3. 匿名录音建档客户（占位名，身份未确认）。
-	anonRows, err := s.pool.Query(ctx, `
-		SELECT id, name, created_at
-		FROM customers
-		WHERE tenant_id=$1 AND deleted_at IS NULL AND name ~ '^\['
-		ORDER BY created_at DESC, id DESC
-		LIMIT 200`, tenantID)
-	if err != nil {
-		return nil, fmt.Errorf("list anonymous customers: %w", err)
-	}
-	for anonRows.Next() {
-		var id int64
-		var name string
-		var createdAt time.Time
-		if err := anonRows.Scan(&id, &name, &createdAt); err != nil {
-			anonRows.Close()
-			return nil, err
+			Members:      make([]IdentityReviewMember, 0, len(group.ids)),
 		}
-		items = append(items, IdentityReviewItem{
-			ID:           fmt.Sprintf("anonymous-%d", id),
-			Kind:         "anonymous",
-			CustomerID:   &id,
-			CustomerName: name,
-			Reason:       "录音自动建档，未确认身份",
-			Count:        1,
-			CreatedAt:    createdAt.Format(time.RFC3339),
-		})
+		for _, id := range group.ids {
+			if m, ok := members[id]; ok {
+				item.Members = append(item.Members, m)
+			}
+		}
+		items = append(items, item)
 	}
-	anonRows.Close()
-
 	return items, nil
 }
