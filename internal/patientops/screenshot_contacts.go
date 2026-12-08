@@ -66,6 +66,16 @@ func saveScreenshotContact(ctx context.Context, tx pgx.Tx, tenantID, customerID 
 	platform = cleanScreenshotIdentityValue(platform)
 	channel := customercontact.NormalizeChannel(platform)
 	account, nickname = cleanScreenshotIdentityValue(account), cleanScreenshotIdentityValue(nickname)
+	// 旧版分析会把平台名写进账号列（如“账号：微信”）。账号本身是平台名时，
+	// 把它提升为平台，账号留空，避免存出“社交平台待确认：账号：微信”。
+	if account != "" {
+		if asChannel := customercontact.NormalizeChannel(account); asChannel != "unknown" {
+			if channel == "unknown" || channel == "" {
+				channel = asChannel
+			}
+			account = ""
+		}
+	}
 	var lockedID int64
 	if err := tx.QueryRow(ctx, `SELECT id FROM customers WHERE tenant_id=$1 AND id=$2 AND deleted_at IS NULL FOR UPDATE`, tenantID, customerID).Scan(&lockedID); err != nil {
 		return fmt.Errorf("lock contact customer: %w", err)
