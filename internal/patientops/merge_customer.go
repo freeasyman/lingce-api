@@ -28,6 +28,9 @@ var mergeLabels = map[string]string{
 	"emr_records":                      "电子病历",
 	"encounters":                       "就诊记录",
 	"his_registrations":                "HIS 挂号",
+	"his_orders":                       "HIS 订单",
+	"his_treatment_orders":             "治疗订单",
+	"his_service_requests":             "服务申请",
 	"customer_identities":              "平台账号",
 	"patient_ops_plan_members":         "经营计划",
 }
@@ -45,6 +48,9 @@ var mergeTables = map[string]string{
 	"emr_records":                      "customer_id",
 	"encounters":                       "patient_id",
 	"his_registrations":                "customer_id",
+	"his_orders":                       "customer_id",
+	"his_treatment_orders":             "customer_id",
+	"his_service_requests":             "customer_id",
 	"customer_identities":              "customer_id",
 	"patient_ops_plan_members":         "customer_id",
 }
