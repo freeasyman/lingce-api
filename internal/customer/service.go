@@ -689,9 +689,6 @@ func encounterInteractionSummary(e EncounterSummary) CustomerInteractionSummary 
 		"return_visit": "复诊",
 		"follow_up":    "随访",
 	}[e.VisitType]
-	if visitTypeCN == "" {
-		visitTypeCN = "就诊"
-	}
 	parts := []string{}
 	if e.Diagnosis != "" {
 		parts = append(parts, "诊断："+e.Diagnosis)
@@ -699,7 +696,11 @@ func encounterInteractionSummary(e EncounterSummary) CustomerInteractionSummary 
 	if e.ProviderName != "" {
 		parts = append(parts, "医生："+e.ProviderName)
 	}
-	summary := "就诊：" + visitTypeCN
+	// 就诊类型未知时不再拼成“就诊：就诊”，只写“就诊记录”，有诊断/医生再补齐。
+	summary := "就诊记录"
+	if visitTypeCN != "" {
+		summary = "就诊：" + visitTypeCN
+	}
 	if len(parts) > 0 {
 		summary += " · " + strings.Join(parts, " · ")
 	}
