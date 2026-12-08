@@ -15,6 +15,23 @@ import (
 )
 
 // mergeTables 合并时迁移的业务表：表名 -> 客户外键列。
+var mergeLabels = map[string]string{
+	"patient_conversation_sources":     "沟通截图",
+	"patient_operation_tasks":          "客户待办",
+	"patient_operation_task_drafts":    "待办草稿",
+	"patient_operation_records":        "操作记录",
+	"patient_operation_recording_runs": "录音分析记录",
+	"customer_follow_ups":              "随访记录",
+	"customer_memberships":             "会员权益",
+	"customer_interactions":            "互动记录",
+	"recordings":                       "录音",
+	"emr_records":                      "电子病历",
+	"encounters":                       "就诊记录",
+	"his_registrations":                "HIS 挂号",
+	"customer_identities":              "平台账号",
+	"patient_ops_plan_members":         "经营计划",
+}
+
 var mergeTables = map[string]string{
 	"patient_conversation_sources":     "customer_id",
 	"patient_operation_tasks":          "customer_id",
@@ -32,11 +49,33 @@ var mergeTables = map[string]string{
 	"patient_ops_plan_members":         "customer_id",
 }
 
+type mergeMoveItem struct {
+	Key   string `json:"key"`
+	Label string `json:"label"`
+	Count int    `json:"count"`
+}
+
+type mergeMemberProfile struct {
+	ID         int64          `json:"id"`
+	Name       string         `json:"name"`
+	Phone      string         `json:"phone,omitempty"`
+	IDCardTail string         `json:"id_card_tail,omitempty"`
+	Gender     string         `json:"gender,omitempty"`
+	Age        int            `json:"age,omitempty"`
+	Source     string         `json:"source,omitempty"`
+	Status     string         `json:"status,omitempty"`
+	CreatedAt  string         `json:"created_at,omitempty"`
+	AssignedTo string         `json:"assigned_to_name,omitempty"`
+	Counts     map[string]int `json:"counts"`
+}
+
 type mergePreviewResponse struct {
-	TargetID  int64             `json:"target_id"`
-	SourceIDs []int64           `json:"source_ids"`
-	Counts    map[string]int    `json:"counts"`
-	Conflicts map[string]string `json:"conflicts"`
+	TargetID  int64                `json:"target_id"`
+	SourceIDs []int64              `json:"source_ids"`
+	Members   []mergeMemberProfile `json:"members"`
+	Moves     []mergeMoveItem      `json:"moves"`
+	Counts    map[string]int       `json:"counts"`
+	Conflicts map[string]string    `json:"conflicts"`
 }
 
 func (h *Handler) previewCustomerMerge(w http.ResponseWriter, r *http.Request) {
@@ -79,6 +118,7 @@ func (s *Service) previewCustomerMerge(ctx context.Context, tenantID, targetID i
 		return nil, fmt.Errorf("存在无效或已删除的客户")
 	}
 	counts := map[string]int{}
+	moves := []mergeMoveItem{}
 	for table, col := range mergeTables {
 		exists, err := s.tableExists(ctx, table)
 		if err != nil {
@@ -92,6 +132,40 @@ func (s *Service) previewCustomerMerge(ctx context.Context, tenantID, targetID i
 			return nil, err
 		}
 		counts[table] = count
+		if count > 0 {
+			label := mergeLabels[table]
+			if label == "" {
+				label = table
+			}
+			moves = append(moves, mergeMoveItem{Key: table, Label: label, Count: count})
+		}
+	}
+	members := []mergeMemberProfile{}
+	for _, id := range ids {
+		var countRecordings, countScreenshots, countTasks, countEmr, countEncounters int
+		var m mergeMemberProfile
+		if err := s.pool.QueryRow(ctx, `
+			SELECT c.id, COALESCE(c.name,''), COALESCE(c.phone,''),
+			       COALESCE(RIGHT(NULLIF(TRIM(c.extra_data->>'id_card'),''),4),''),
+			       COALESCE(c.gender,''), COALESCE(c.age,0),
+			       COALESCE(c.source,''), COALESCE(c.status,''),
+			       COALESCE(c.assigned_to_name,''),
+			       COALESCE(to_char(c.created_at,'YYYY-MM-DD"T"HH24:MI:SS'),''),
+			       (SELECT COUNT(*) FROM recordings r WHERE r.customer_id=c.id),
+			       (SELECT COUNT(*) FROM patient_conversation_sources s2 WHERE s2.customer_id=c.id),
+			       (SELECT COUNT(*) FROM patient_operation_tasks t2 WHERE t2.customer_id=c.id),
+			       (SELECT COUNT(*) FROM emr_records e2 WHERE e2.customer_id=c.id),
+			       (SELECT COUNT(*) FROM encounters en2 WHERE en2.patient_id=c.id)
+			FROM customers c WHERE c.tenant_id=$1 AND c.id=$2`, tenantID, id).Scan(&m.ID, &m.Name, &m.Phone, &m.IDCardTail, &m.Gender, &m.Age, &m.Source, &m.Status, &m.AssignedTo, &m.CreatedAt, &countRecordings, &countScreenshots, &countTasks, &countEmr, &countEncounters); err == nil {
+			m.Counts = map[string]int{
+				"recordings":  countRecordings,
+				"screenshots": countScreenshots,
+				"tasks":       countTasks,
+				"emr":         countEmr,
+				"encounters":  countEncounters,
+			}
+			members = append(members, m)
+		}
 	}
 	conflicts := map[string]string{}
 	var tName, tPhone, tGender string
@@ -109,7 +183,7 @@ func (s *Service) previewCustomerMerge(ctx context.Context, tenantID, targetID i
 	if tGender != sGender {
 		conflicts["gender"] = "保留「" + tGender + "」/ 舍弃「" + sGender + "」"
 	}
-	return &mergePreviewResponse{TargetID: targetID, SourceIDs: sourceIDs, Counts: counts, Conflicts: conflicts}, nil
+	return &mergePreviewResponse{TargetID: targetID, SourceIDs: sourceIDs, Members: members, Moves: moves, Counts: counts, Conflicts: conflicts}, nil
 }
 
 func (h *Handler) executeCustomerMerge(w http.ResponseWriter, r *http.Request) {
