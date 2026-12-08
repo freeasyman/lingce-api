@@ -23,15 +23,21 @@ type IdentityReviewItem struct {
 	Reason       string                 `json:"reason"`
 	Count        int                    `json:"count"`
 	CreatedAt    string                 `json:"created_at,omitempty"`
-	Missing      []string               `json:"missing,omitempty"` // 姓名 | 手机号 | 身份证号
+	Missing      []string               `json:"missing,omitempty"`   // 姓名 | 手机号 | 身份证号
+	DupField     string                 `json:"dup_field,omitempty"` // name | phone
 	Members      []IdentityReviewMember `json:"members,omitempty"`
 }
 
 // IdentityReviewMember 疑似重复组里的候选客户。
 type IdentityReviewMember struct {
-	ID    int64  `json:"id"`
-	Name  string `json:"name"`
-	Phone string `json:"phone,omitempty"`
+	ID         int64  `json:"id"`
+	Name       string `json:"name"`
+	Phone      string `json:"phone,omitempty"`
+	IDCardTail string `json:"id_card_tail,omitempty"` // 身份证后4位，脱敏展示
+	Source     string `json:"source,omitempty"`
+	Status     string `json:"status,omitempty"`
+	CreatedAt  string `json:"created_at,omitempty"`
+	AssignedTo string `json:"assigned_to_name,omitempty"`
 }
 
 func (h *Handler) listIdentityReviews(w http.ResponseWriter, r *http.Request) {
@@ -189,13 +195,20 @@ func (s *Service) duplicateIdentityReviews(ctx context.Context, tenantID int64) 
 	}
 	members := map[int64]IdentityReviewMember{}
 	if len(idsAll) > 0 {
-		mRows, err := s.pool.Query(ctx, `SELECT id, COALESCE(name,''), COALESCE(phone,'') FROM customers WHERE tenant_id=$1 AND id = ANY($2)`, tenantID, idsAll)
+		mRows, err := s.pool.Query(ctx, `
+			SELECT c.id, COALESCE(c.name,''), COALESCE(c.phone,''),
+			       COALESCE(RIGHT(NULLIF(TRIM(c.extra_data->>'id_card'),''),4),''),
+			       COALESCE(c.source,''), COALESCE(c.status,''),
+			       COALESCE(c.assigned_to_name,''),
+			       COALESCE(to_char(c.created_at,'YYYY-MM-DD"T"HH24:MI:SS'),'')
+			FROM customers c
+			WHERE c.tenant_id=$1 AND c.id = ANY($2)`, tenantID, idsAll)
 		if err != nil {
 			return nil, fmt.Errorf("load duplicate members: %w", err)
 		}
 		for mRows.Next() {
 			var m IdentityReviewMember
-			if err := mRows.Scan(&m.ID, &m.Name, &m.Phone); err != nil {
+			if err := mRows.Scan(&m.ID, &m.Name, &m.Phone, &m.IDCardTail, &m.Source, &m.Status, &m.AssignedTo, &m.CreatedAt); err != nil {
 				mRows.Close()
 				return nil, err
 			}
@@ -218,6 +231,7 @@ func (s *Service) duplicateIdentityReviews(ctx context.Context, tenantID int64) 
 			CustomerName: group.key,
 			Reason:       reason + "，共 " + strconv.Itoa(len(group.ids)) + " 个客户",
 			Count:        len(group.ids),
+			DupField:     group.label,
 			Members:      make([]IdentityReviewMember, 0, len(group.ids)),
 		}
 		for _, id := range group.ids {
