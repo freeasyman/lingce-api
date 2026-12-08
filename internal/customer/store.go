@@ -2513,3 +2513,50 @@ func isInterfaceSlice(value interface{}) bool {
 	_, ok := value.([]interface{})
 	return ok
 }
+
+// ResolveCustomerStage 按事实计算客户经营阶段（事实驱动，只升级不降级）。
+// 事实来源：his_orders（有实付 → 已购买），encounters（有就诊 → 已到院）。
+// 返回 (status, lifecycle_stage)。表不存在时按无事实处理。
+func (s *Store) ResolveCustomerStage(ctx context.Context, tenantID, customerID int64) (string, string, error) {
+	var hasOrder, hasVisit bool
+	if exists, err := s.tableExists(ctx, "his_orders"); err == nil && exists {
+		_ = s.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM his_orders WHERE tenant_id=$1 AND customer_id=$2 AND COALESCE(paid_total,0) > 0)`, tenantID, customerID).Scan(&hasOrder)
+	}
+	if exists, err := s.tableExists(ctx, "encounters"); err == nil && exists {
+		_ = s.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM encounters WHERE tenant_id=$1 AND patient_id=$2)`, tenantID, customerID).Scan(&hasVisit)
+	}
+	switch {
+	case hasOrder:
+		return "converted", "patient", nil
+	case hasVisit:
+		return "contacted", "visited", nil
+	default:
+		return "lead", "unknown", nil
+	}
+}
+
+// statusRank / stageRank 用于只升级不降级。
+var customerStatusRank = map[string]int{"lead": 0, "contacted": 1, "qualified": 2, "converted": 3}
+var customerStageRank = map[string]int{"unknown": 0, "visited": 1, "patient": 2}
+
+// ApplyResolvedStage 将事实计算出的阶段与当前存储值比较，只升级并落库。
+func (s *Store) ApplyResolvedStage(ctx context.Context, tenantID, customerID int64, currentStatus, currentStage string) (string, string, error) {
+	computedStatus, computedStage, err := s.ResolveCustomerStage(ctx, tenantID, customerID)
+	if err != nil {
+		return currentStatus, currentStage, err
+	}
+	status := currentStatus
+	if customerStatusRank[computedStatus] > customerStatusRank[currentStatus] {
+		status = computedStatus
+	}
+	stage := currentStage
+	if customerStageRank[computedStage] > customerStageRank[currentStage] {
+		stage = computedStage
+	}
+	if status != currentStatus || stage != currentStage {
+		if _, err := s.pool.Exec(ctx, `UPDATE customers SET status=$3, lifecycle_stage=$4, updated_at=NOW() WHERE tenant_id=$1 AND id=$2 AND deleted_at IS NULL`, tenantID, customerID, status, stage); err != nil {
+			return currentStatus, currentStage, err
+		}
+	}
+	return status, stage, nil
+}

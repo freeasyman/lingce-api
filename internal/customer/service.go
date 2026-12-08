@@ -174,6 +174,11 @@ func (s *Service) GetCustomerByID(ctx context.Context, id int64) (*CustomerRespo
 		return nil, err
 	}
 	s.loadCustomerIdentifiers(ctx, customer.TenantID, id, resp)
+	// 事实驱动的经营阶段：读详情时按 HIS 订单/就诊事实只升级不降级。
+	if status, stage, err := s.store.ApplyResolvedStage(ctx, customer.TenantID, id, resp.Status, resp.LifecycleStage); err == nil {
+		resp.Status = status
+		resp.LifecycleStage = stage
+	}
 
 	// External source identity (HIS import): source system and source patient number.
 	if extRows, extErr := s.store.pool.Query(ctx, `
