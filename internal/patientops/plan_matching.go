@@ -601,7 +601,7 @@ func (s *Service) buildPlanCandidates(ctx context.Context, plan *Plan) (*PlanPre
 			candidate.RiskMedical = medicalPart(risk)
 			candidate.RiskCommercial = commercialPart(risk)
 			candidate.ExpectedResult = "确认意向并推进到店/成交"
-			candidate.TaskType = "活动触达"
+			candidate.TaskType = "咨询推进"
 			candidate.TaskSubtype = "产品推荐"
 		} else {
 			reason, source := planStatusReason(f, scenario, plan.FilterConfig)

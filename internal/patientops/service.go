@@ -47,6 +47,8 @@ type patientTaskInput struct {
 	Action     string
 	Content    string
 	Evidence   string
+	Script     string
+	Driver     string
 	DueAt      *time.Time
 	ParentID   *int64
 }
@@ -64,7 +66,7 @@ func insertPatientTask(ctx context.Context, execer patientTaskExecer, input pati
 	if input.DueAt == nil || input.DueAt.IsZero() {
 		return fmt.Errorf("due_at is required for a formal task")
 	}
-	_, err := execer.Exec(ctx, `INSERT INTO patient_operation_tasks(tenant_id,customer_id,source_id,employee_id,task_type,goal,action,content,evidence,due_at,parent_task_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT (tenant_id,source_id,task_type,content) DO NOTHING`, input.TenantID, input.CustomerID, input.SourceID, input.EmployeeID, strings.TrimSpace(input.TaskType), strings.TrimSpace(input.Goal), strings.TrimSpace(input.Action), strings.TrimSpace(input.Content), strings.TrimSpace(input.Evidence), input.DueAt, input.ParentID)
+	_, err := execer.Exec(ctx, `INSERT INTO patient_operation_tasks(tenant_id,customer_id,source_id,employee_id,task_type,goal,action,content,evidence,script,driver,due_at,parent_task_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) ON CONFLICT (tenant_id,source_id,task_type,content) DO NOTHING`, input.TenantID, input.CustomerID, input.SourceID, input.EmployeeID, strings.TrimSpace(input.TaskType), strings.TrimSpace(input.Goal), strings.TrimSpace(input.Action), strings.TrimSpace(input.Content), strings.TrimSpace(input.Evidence), strings.TrimSpace(input.Script), strings.TrimSpace(input.Driver), input.DueAt, input.ParentID)
 	return err
 }
 
@@ -860,7 +862,7 @@ func (s *Service) SaveAction(ctx context.Context, tenantID, employeeID, customer
 			if req.SourceID > 0 {
 				sourceID = &req.SourceID
 			}
-			if err := insertPatientTask(ctx, s.pool, patientTaskInput{TenantID: tenantID, CustomerID: customerID, SourceID: sourceID, EmployeeID: employeeID, TaskType: taskType, Goal: req.Goal, Action: req.Action, Content: req.Content, DueAt: &dueAt}); err != nil {
+			if err := insertPatientTask(ctx, s.pool, patientTaskInput{TenantID: tenantID, CustomerID: customerID, SourceID: sourceID, EmployeeID: employeeID, TaskType: taskType, Goal: req.Goal, Action: req.ActionText, Content: firstNonEmpty(req.TaskContent, req.Content), Script: req.Script, Driver: "screenshot", DueAt: &dueAt}); err != nil {
 				return nil, fmt.Errorf("save patient operation task: %w", err)
 			}
 			return &ActionResponse{Status: "saved_with_task"}, nil
@@ -900,7 +902,7 @@ func (s *Service) SaveAction(ctx context.Context, tenantID, employeeID, customer
 			if req.SourceID > 0 {
 				sourceID = &req.SourceID
 			}
-			if err := insertPatientTask(ctx, s.pool, patientTaskInput{TenantID: tenantID, CustomerID: customerID, SourceID: sourceID, EmployeeID: employeeID, TaskType: req.TaskType, Goal: req.Goal, Action: req.Action, Content: req.Content, DueAt: &dueAt}); err != nil {
+			if err := insertPatientTask(ctx, s.pool, patientTaskInput{TenantID: tenantID, CustomerID: customerID, SourceID: sourceID, EmployeeID: employeeID, TaskType: req.TaskType, Goal: req.Goal, Action: req.ActionText, Content: firstNonEmpty(req.TaskContent, req.Content), Script: req.Script, Driver: "screenshot", DueAt: &dueAt}); err != nil {
 				return nil, fmt.Errorf("save patient operation task: %w", err)
 			}
 			return &ActionResponse{RecordID: id, Status: "saved_with_task"}, nil

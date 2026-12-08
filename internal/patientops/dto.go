@@ -237,13 +237,16 @@ type CustomerEncounterResponse struct {
 }
 
 type ActionRequest struct {
-	SourceID   int64  `json:"source_id"`
-	Action     string `json:"action"`
-	Content    string `json:"content"`
-	RecordType string `json:"record_type,omitempty"`
-	TaskType   string `json:"task_type,omitempty"`
-	Goal       string `json:"goal,omitempty"`
-	DueAt      string `json:"due_at,omitempty"`
+	SourceID    int64  `json:"source_id"`
+	Action      string `json:"action"`
+	Content     string `json:"content"`
+	RecordType  string `json:"record_type,omitempty"`
+	TaskType    string `json:"task_type,omitempty"`
+	Goal        string `json:"goal,omitempty"`
+	ActionText  string `json:"action_text,omitempty"`
+	Script      string `json:"script,omitempty"`
+	TaskContent string `json:"task_content,omitempty"`
+	DueAt       string `json:"due_at,omitempty"`
 }
 
 type GenerateActionRequest struct {
@@ -312,6 +315,8 @@ type PatientTaskResponse struct {
 	Action          string                    `json:"action"`
 	Content         string                    `json:"content"`
 	Evidence        string                    `json:"evidence,omitempty"`
+	Script          string                    `json:"script,omitempty"`
+	Driver          string                    `json:"driver,omitempty"`
 	DueAt           string                    `json:"due_at,omitempty"`
 	Status          string                    `json:"status"`
 	CreatedAt       string                    `json:"created_at"`

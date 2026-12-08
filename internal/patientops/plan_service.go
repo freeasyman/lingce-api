@@ -581,7 +581,18 @@ func (s *Service) insertPlanTask(ctx context.Context, tx pgx.Tx, plan *Plan, can
 			}
 		}
 	}
-	goal, action, content, expected := planTaskContent(plan, cand, cand.Interest)
+	goal, action, script, expected := planTaskContent(plan, cand, cand.Interest)
+	reason := strings.TrimSpace(cand.Reason)
+	if strings.TrimSpace(cand.Concern) != "" {
+		if reason != "" {
+			reason = "顾虑：" + strings.TrimSpace(cand.Concern) + "；" + reason
+		} else {
+			reason = "顾虑：" + strings.TrimSpace(cand.Concern)
+		}
+	}
+	if reason == "" {
+		reason = "经营计划匹配"
+	}
 	if strings.TrimSpace(cand.Goal) != "" {
 		goal = cand.Goal
 	}
@@ -589,14 +600,14 @@ func (s *Service) insertPlanTask(ctx context.Context, tx pgx.Tx, plan *Plan, can
 		action = cand.Action
 	}
 	if strings.TrimSpace(cand.Content) != "" {
-		content = cand.Content
+		script = cand.Content
 	}
 	if strings.TrimSpace(cand.ExpectedResult) != "" {
 		expected = cand.ExpectedResult
 	}
 	if cand.AdmissionStatus == "needs_confirmation" {
 		action = "先核实实际使用者的年龄和适用条件，再介绍产品；" + action
-		content = fmt.Sprintf("%s，您好。关于您咨询的%s，方便先确认实际使用者的年龄吗？我们核对适用条件后，再向您说明产品和评估安排。", cand.CustomerName, fallbackPlanText(cand.Interest, "相关需求"))
+		script = fmt.Sprintf("%s，您好。关于您咨询的%s，方便先确认实际使用者的年龄吗？我们核对适用条件后，再向您说明产品和评估安排。", cand.CustomerName, fallbackPlanText(cand.Interest, "相关需求"))
 	}
 	evidence := cand.Reason
 	if strings.TrimSpace(cand.ConditionSummary) != "" {
@@ -622,15 +633,15 @@ func (s *Service) insertPlanTask(ctx context.Context, tx pgx.Tx, plan *Plan, can
 	var taskID int64
 	err := tx.QueryRow(ctx, `
 		INSERT INTO patient_operation_tasks(
-			tenant_id,customer_id,source_id,employee_id,task_type,goal,action,content,evidence,due_at,status,
+			tenant_id,customer_id,source_id,employee_id,task_type,goal,action,content,evidence,script,driver,due_at,status,
 			plan_id,plan_member_id,task_subtype,product_id,priority,match_score,risk_medical,risk_commercial,
 			next_action,next_due_at,dedupe_key,expected_result,amount_source,created_by
-		) VALUES($1,$2,NULL,$3,$4,$5,$6,$7,$8,$9,'待处理',
-			$10,NULL,$11,$12,$13,$14,$15,$16,'',NULL,$17,$18,'',$19)
+		) VALUES($1,$2,NULL,$3,$4,$5,$6,$7,$8,$9,'plan',$10,'待处理',
+			$11,NULL,$12,$13,$14,$15,$16,$17,'',NULL,$18,$19,'',$20)
 		ON CONFLICT DO NOTHING
 		RETURNING id
-	`, plan.TenantID, cand.CustomerID, *owner, taskType, goal, action, content,
-		evidence, due, plan.ID, cand.TaskSubtype, cand.RecommendedProductID, priority, matchScore,
+	`, plan.TenantID, cand.CustomerID, *owner, taskType, goal, action, reason,
+		evidence, script, due, plan.ID, cand.TaskSubtype, cand.RecommendedProductID, priority, matchScore,
 		cand.RiskMedical, cand.RiskCommercial, dedupeKey, expected, *owner).Scan(&taskID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		if err := tx.QueryRow(ctx, `SELECT id FROM patient_operation_tasks WHERE tenant_id=$1 AND dedupe_key=$2`, plan.TenantID, dedupeKey).Scan(&taskID); err != nil {
@@ -824,7 +835,7 @@ func (s *Service) ClosePlan(ctx context.Context, tenantID, planID int64) error {
 }
 
 const patientTaskSelect = `
-	t.id,t.customer_id,t.employee_id,COALESCE(c.name,''),COALESCE(c.phone,''),COALESCE(emp.name,''),t.source_id,t.task_type,t.goal,t.action,t.content,t.evidence,
+	t.id,t.customer_id,t.employee_id,COALESCE(c.name,''),COALESCE(c.phone,''),COALESCE(emp.name,''),t.source_id,t.task_type,t.goal,t.action,t.content,t.evidence,t.script,t.driver,
 	COALESCE(t.due_at::text,'') AS due_at,t.status,t.created_at::text AS created_at,t.result,t.result_note,COALESCE(t.completed_at::text,''),
 	t.parent_task_id,t.plan_id,t.plan_member_id,t.task_subtype,t.product_id,COALESCE(p.name,''),
 	t.priority,t.match_score,t.risk_medical,t.risk_commercial,t.next_action,COALESCE(t.next_due_at::text,''),
@@ -845,7 +856,7 @@ func scanPatientTask(row interface {
 	var planID, planMemberID, productID, parentTaskID, matchScore, resultProductID sql.NullInt64
 	var resultAmount sql.NullFloat64
 	dest := []any{
-		&item.ID, &item.CustomerID, &item.OwnerID, &item.CustomerName, &item.CustomerPhone, &item.OwnerName, &item.SourceID, &item.TaskType, &item.Goal, &item.Action, &item.Content, &item.Evidence,
+		&item.ID, &item.CustomerID, &item.OwnerID, &item.CustomerName, &item.CustomerPhone, &item.OwnerName, &item.SourceID, &item.TaskType, &item.Goal, &item.Action, &item.Content, &item.Evidence, &item.Script, &item.Driver,
 		&item.DueAt, &item.Status, &item.CreatedAt, &item.Result, &item.ResultNote, &item.CompletedAt,
 		&parentTaskID, &planID, &planMemberID, &item.TaskSubtype, &productID, &item.ProductName,
 		&item.Priority, &matchScore, &item.RiskMedical, &item.RiskCommercial, &item.NextAction, &item.NextDueAt,
