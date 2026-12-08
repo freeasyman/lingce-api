@@ -188,6 +188,8 @@ func (s *Store) ListCustomers(ctx context.Context, req CustomerListRequest) ([]*
 		       COALESCE(ds.total_converted_amount, 0)::float8 AS total_converted_amount,
 		       COALESCE(pt.pending_count, 0) AS pending_count,
 		       it.last_interaction_at,
+		       la.last_activity_kind,
+		       la.last_activity_at,
 		       lr.last_consultation_item,
 		       lr.last_deal_result,
 		       notes, extra_data, created_by, created_at, updated_at
@@ -212,6 +214,22 @@ func (s *Store) ListCustomers(ctx context.Context, req CustomerListRequest) ([]*
 			WHERE r.customer_id IS NOT NULL AND __TENANT_FILTER__ AND r.customer_id = ANY($__PAGE_IDS__)
 			GROUP BY r.customer_id
 		) it ON it.customer_id = customers.id
+		LEFT JOIN (
+			SELECT customer_id,
+			       (ARRAY_AGG(kind ORDER BY at DESC))[1] AS last_activity_kind,
+			       (ARRAY_AGG(at ORDER BY at DESC))[1] AS last_activity_at
+			FROM (
+				SELECT customer_id, CASE WHEN source_type='screenshot' THEN 'screenshot' ELSE 'audio' END AS kind, captured_at AS at
+				FROM patient_conversation_sources WHERE customer_id = ANY($__PAGE_IDS__)
+				UNION ALL
+				SELECT customer_id, 'interaction' AS kind, COALESCE(occurred_at, created_at) AS at
+				FROM customer_interactions WHERE customer_id = ANY($__PAGE_IDS__)
+				UNION ALL
+				SELECT patient_id AS customer_id, 'visit' AS kind, started_at AS at
+				FROM encounters WHERE patient_id = ANY($__PAGE_IDS__)
+			) ev
+			GROUP BY customer_id
+		) la ON la.customer_id = customers.id
 		LEFT JOIN (
 			SELECT r.customer_id,
 			       COUNT(*) FILTER (WHERE (
@@ -288,7 +306,7 @@ func (s *Store) ListCustomers(ctx context.Context, req CustomerListRequest) ([]*
 		if err := rows.Scan(&c.ID, &c.TenantID, &c.Name, &c.Phone, &c.Email, &c.Gender, &c.Age,
 			&c.Source, &c.Status, &c.Momentum, &c.AssignedTo, &c.AssignedAt, &c.ConvertedAt,
 			&c.LastContactedAt, &c.NextFollowUpAt, &c.LifecycleStage, &c.ValueScore, &c.FirstChannel,
-			&c.IdentityCount, &c.TotalInteractions, &c.DealCount, &c.TotalConvertedAmount, &c.PendingCount, &c.LastInteractionAt, &c.LastConsultationItem, &c.LastDealResult, &c.Notes, &c.ExtraData, &c.CreatedBy,
+			&c.IdentityCount, &c.TotalInteractions, &c.DealCount, &c.TotalConvertedAmount, &c.PendingCount, &c.LastInteractionAt, &c.LastActivityKind, &c.LastActivityAt, &c.LastConsultationItem, &c.LastDealResult, &c.Notes, &c.ExtraData, &c.CreatedBy,
 			&c.CreatedAt, &c.UpdatedAt); err != nil {
 			return nil, 0, fmt.Errorf("failed to scan customer: %w", err)
 		}

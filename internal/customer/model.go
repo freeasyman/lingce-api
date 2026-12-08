@@ -34,6 +34,8 @@ type Customer struct {
 	PendingCount         int        `json:"pending_count"`
 	TotalConvertedAmount float64    `json:"total_converted_amount,omitempty"`
 	LastInteractionAt    *time.Time `json:"last_interaction_at,omitempty"`
+	LastActivityKind     string     `json:"last_activity_kind,omitempty"`
+	LastActivityAt       *time.Time `json:"last_activity_at,omitempty"`
 	LastConsultationItem *string    `json:"last_consultation_item,omitempty"`
 	LastDealResult       *string    `json:"last_deal_result,omitempty"`
 	Tags                 []string   `json:"tags,omitempty"`

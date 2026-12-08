@@ -80,6 +80,8 @@ type CustomerResponse struct {
 	TotalConvertedAmount float64                      `json:"total_converted_amount,omitempty"`
 	PendingCount         int                          `json:"pending_count"`
 	LastInteractionAt    *string                      `json:"last_interaction_at,omitempty"`
+	LastActivityKind     string                       `json:"last_activity_kind,omitempty"`
+	LastActivityAt       *string                      `json:"last_activity_at,omitempty"`
 	LastConsultationItem *string                      `json:"last_consultation_item,omitempty"`
 	LastDealResult       *string                      `json:"last_deal_result,omitempty"`
 	LatestFollowUpStatus *string                      `json:"latest_follow_up_status,omitempty"`

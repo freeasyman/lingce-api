@@ -757,7 +757,7 @@ func toCustomerResponse(c *Customer) *CustomerResponse {
 		LastDealResult:       c.LastDealResult,
 		Notes:                c.Notes,
 		ExtraData:            c.ExtraData,
-		CreatedAt:            c.CreatedAt.Format("2006-01-02T15:04:05Z07:00"),
+		CreatedAt:            formatWallClock(c.CreatedAt),
 		UpdatedAt:            c.UpdatedAt.Format("2006-01-02T15:04:05Z07:00"),
 	}
 	resp.FirstContactAt = stringPtr(resp.CreatedAt)
@@ -768,17 +768,17 @@ func toCustomerResponse(c *Customer) *CustomerResponse {
 	}
 
 	if c.ConvertedAt != nil {
-		formatted := c.ConvertedAt.Format("2006-01-02T15:04:05Z07:00")
+		formatted := formatWallClock(*c.ConvertedAt)
 		resp.ConvertedAt = &formatted
 	}
 
 	if c.LastContactedAt != nil {
-		formatted := c.LastContactedAt.Format("2006-01-02T15:04:05Z07:00")
+		formatted := formatWallClock(*c.LastContactedAt)
 		resp.LastContactedAt = &formatted
 	}
 
 	if c.NextFollowUpAt != nil {
-		formatted := c.NextFollowUpAt.Format("2006-01-02T15:04:05Z07:00")
+		formatted := formatWallClock(*c.NextFollowUpAt)
 		resp.NextFollowUpAt = &formatted
 	}
 	if c.LastInteractionAt != nil {
@@ -787,8 +787,19 @@ func toCustomerResponse(c *Customer) *CustomerResponse {
 		// last_contacted_at 不再由库表维护：对外出口统一用实时聚合值，兼容老读者。
 		resp.LastContactedAt = &formatted
 	}
+	resp.LastActivityKind = c.LastActivityKind
+	if c.LastActivityAt != nil {
+		formatted := c.LastActivityAt.Format("2006-01-02T15:04:05Z07:00")
+		resp.LastActivityAt = &formatted
+	}
 
 	return resp
+}
+
+// formatWallClock 用于 customers 表的 timestamp without time zone 列：
+// 库里存的是墙上时间，直接按原样输出、不带时区，避免前端再按 UTC 加 8 小时。
+func formatWallClock(t time.Time) string {
+	return t.Format("2006-01-02T15:04:05")
 }
 
 func stringPtr(value string) *string {
