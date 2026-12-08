@@ -13,17 +13,17 @@ import (
 	"github.com/freeasyman/lingce-api/pkg/httputil"
 )
 
-// IdentityReviewItem 待确认身份事项：截图线索、重复客户组、匿名录音客户。
+// IdentityReviewItem 身份未实名事项或疑似重复组。
 type IdentityReviewItem struct {
 	ID           string                 `json:"id"`
-	Kind         string                 `json:"kind"` // screenshot | duplicate | anonymous
+	Kind         string                 `json:"kind"` // unverified | duplicate
 	CustomerID   *int64                 `json:"customer_id,omitempty"`
 	CustomerIDs  []int64                `json:"customer_ids,omitempty"`
 	CustomerName string                 `json:"customer_name"`
 	Reason       string                 `json:"reason"`
 	Count        int                    `json:"count"`
 	CreatedAt    string                 `json:"created_at,omitempty"`
-	CanMerge     bool                   `json:"can_merge"`
+	Missing      []string               `json:"missing,omitempty"` // 姓名 | 手机号 | 身份证号
 	Members      []IdentityReviewMember `json:"members,omitempty"`
 }
 
@@ -41,86 +41,97 @@ func (h *Handler) listIdentityReviews(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	kind := strings.TrimSpace(r.URL.Query().Get("kind"))
-	if kind != "pending" && kind != "duplicate" {
-		kind = "pending"
+	if kind != "unverified" && kind != "duplicate" {
+		kind = "unverified"
 	}
-	items, err := h.service.identityReviews(r.Context(), *claims.TenantID, kind)
+	page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+	pageSize, _ := strconv.Atoi(r.URL.Query().Get("page_size"))
+	if page <= 0 {
+		page = 1
+	}
+	if pageSize <= 0 || pageSize > 500 {
+		pageSize = 50
+	}
+	items, total, err := h.service.identityReviews(r.Context(), *claims.TenantID, kind, page, pageSize)
 	if err != nil {
 		slog.Error("patientops: identity reviews", "error", err)
 		httputil.WriteInternalError(w, "failed to list identity reviews")
 		return
 	}
-	httputil.WriteSuccess(w, map[string]any{"items": items, "total": len(items)})
+	httputil.WriteSuccess(w, map[string]any{"items": items, "total": total, "page": page, "page_size": pageSize})
 }
 
-func (s *Service) identityReviews(ctx context.Context, tenantID int64, kind string) ([]IdentityReviewItem, error) {
-	items := make([]IdentityReviewItem, 0, 64)
-
+func (s *Service) identityReviews(ctx context.Context, tenantID int64, kind string, page, pageSize int) ([]IdentityReviewItem, int, error) {
 	if kind == "duplicate" {
-		return s.duplicateIdentityReviews(ctx, tenantID)
+		items, err := s.duplicateIdentityReviews(ctx, tenantID)
+		return items, len(items), err
 	}
 
-	// 1. 截图待确认线索。
+	// 身份未实名：姓名（非占位）+ 手机号 + 身份证号，三者缺任一即未实名。
+	// 判定基于客户事实，不看截图/录音的流转状态：即使截图已确认，客户仍可能是占位或缺实名要素。
+	var total int
+	if err := s.pool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM customers
+		WHERE tenant_id=$1 AND deleted_at IS NULL AND (
+			name IS NULL OR BTRIM(name)='' OR name ~ '^\[' OR
+			phone IS NULL OR BTRIM(phone)='' OR
+			COALESCE(NULLIF(TRIM(extra_data->>'id_card'),''),'')=''
+		)`, tenantID).Scan(&total); err != nil {
+		return nil, 0, fmt.Errorf("count unverified customers: %w", err)
+	}
+
+	items := make([]IdentityReviewItem, 0, pageSize)
 	rows, err := s.pool.Query(ctx, `
-		SELECT s.id, s.customer_id, COALESCE(c.name, s.original_name, ''), s.captured_at,
-		       COALESCE(c.extra_data->>'identity_status'='pending_confirm', false)
-		FROM patient_conversation_sources s
-		LEFT JOIN customers c ON c.id = s.customer_id AND c.tenant_id = s.tenant_id
-		WHERE s.tenant_id=$1 AND s.source_type='screenshot' AND s.match_status='pending_confirm'
-		ORDER BY s.captured_at DESC, s.id DESC
-		LIMIT 200`, tenantID)
-	if err != nil {
-		return nil, fmt.Errorf("list screenshot reviews: %w", err)
-	}
-	for rows.Next() {
-		var item IdentityReviewItem
-		item.Kind = "screenshot"
-		item.ID = fmt.Sprintf("screenshot-%d", 0)
-		var id int64
-		var captured time.Time
-		if err := rows.Scan(&id, &item.CustomerID, &item.CustomerName, &captured, &item.CanMerge); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		item.ID = fmt.Sprintf("screenshot-%d", id)
-		item.CreatedAt = captured.Format(time.RFC3339)
-		item.Reason = "截图线索待确认身份"
-		item.Count = 1
-		items = append(items, item)
-	}
-	rows.Close()
-
-	// 3. 匿名录音建档客户（占位名，身份未确认）。
-	anonRows, err := s.pool.Query(ctx, `
-		SELECT id, name, created_at
+		SELECT id, COALESCE(name,''), COALESCE(phone,''),
+		       COALESCE(NULLIF(TRIM(extra_data->>'id_card'),''),''),
+		       (name IS NULL OR BTRIM(name)='' OR name ~ '^\[')::int,
+		       (phone IS NULL OR BTRIM(phone)='')::int,
+		       created_at
 		FROM customers
-		WHERE tenant_id=$1 AND deleted_at IS NULL AND name ~ '^\['
-		ORDER BY created_at DESC, id DESC
-		LIMIT 200`, tenantID)
+		WHERE tenant_id=$1 AND deleted_at IS NULL AND (
+			name IS NULL OR BTRIM(name)='' OR name ~ '^\[' OR
+			phone IS NULL OR BTRIM(phone)='' OR
+			COALESCE(NULLIF(TRIM(extra_data->>'id_card'),''),'')=''
+		)
+		ORDER BY ((name IS NULL OR BTRIM(name)='' OR name ~ '^\[')::int +
+		          (phone IS NULL OR BTRIM(phone)='')::int +
+		          (COALESCE(NULLIF(TRIM(extra_data->>'id_card'),''),'')='')::int) DESC,
+		         created_at DESC, id DESC
+		LIMIT $2 OFFSET $3`, tenantID, pageSize, (page-1)*pageSize)
 	if err != nil {
-		return nil, fmt.Errorf("list anonymous customers: %w", err)
+		return nil, 0, fmt.Errorf("list unverified customers: %w", err)
 	}
-	for anonRows.Next() {
+	defer rows.Close()
+	for rows.Next() {
 		var id int64
-		var name string
+		var name, phone, idCard string
+		var missingName, missingPhone int
 		var createdAt time.Time
-		if err := anonRows.Scan(&id, &name, &createdAt); err != nil {
-			anonRows.Close()
-			return nil, err
+		if err := rows.Scan(&id, &name, &phone, &idCard, &missingName, &missingPhone, &createdAt); err != nil {
+			return nil, 0, err
+		}
+		missing := make([]string, 0, 3)
+		if missingName == 1 {
+			missing = append(missing, "姓名")
+		}
+		if missingPhone == 1 {
+			missing = append(missing, "手机号")
+		}
+		if idCard == "" {
+			missing = append(missing, "身份证号")
 		}
 		items = append(items, IdentityReviewItem{
-			ID:           fmt.Sprintf("anonymous-%d", id),
-			Kind:         "anonymous",
+			ID:           fmt.Sprintf("unverified-%d", id),
+			Kind:         "unverified",
 			CustomerID:   &id,
 			CustomerName: name,
-			Reason:       "录音自动建档，未确认身份",
+			Reason:       "缺" + strings.Join(missing, " · 缺"),
 			Count:        1,
 			CreatedAt:    createdAt.Format(time.RFC3339),
+			Missing:      missing,
 		})
 	}
-	anonRows.Close()
-
-	return items, nil
+	return items, total, rows.Err()
 }
 
 // duplicateIdentityReviews 疑似重复：同手机号/同姓名出现多个活客户。
