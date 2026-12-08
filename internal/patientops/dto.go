@@ -317,6 +317,9 @@ type PatientTaskResponse struct {
 	Evidence        string                    `json:"evidence,omitempty"`
 	Script          string                    `json:"script,omitempty"`
 	Driver          string                    `json:"driver,omitempty"`
+	PlanName        string                    `json:"plan_name,omitempty"`
+	PlanPeriodStart string                    `json:"plan_period_start,omitempty"`
+	PlanPeriodEnd   string                    `json:"plan_period_end,omitempty"`
 	DueAt           string                    `json:"due_at,omitempty"`
 	Status          string                    `json:"status"`
 	CreatedAt       string                    `json:"created_at"`
