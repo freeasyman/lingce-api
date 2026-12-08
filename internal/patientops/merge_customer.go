@@ -305,13 +305,14 @@ func (s *Service) executeCustomerMerge(ctx context.Context, tenantID, targetID i
 }
 
 type mergeRequestRow struct {
-	ID         int64   `json:"id"`
-	TargetID   int64   `json:"target_id"`
-	SourceIDs  []int64 `json:"source_ids"`
-	OperatorID int64   `json:"operator_id"`
-	Reason     string  `json:"reason"`
-	Status     string  `json:"status"`
-	CreatedAt  string  `json:"created_at"`
+	ID           int64   `json:"id"`
+	TargetID     int64   `json:"target_id"`
+	SourceIDs    []int64 `json:"source_ids"`
+	OperatorID   int64   `json:"operator_id"`
+	OperatorName string  `json:"operator_name"`
+	Reason       string  `json:"reason"`
+	Status       string  `json:"status"`
+	CreatedAt    string  `json:"created_at"`
 }
 
 func (h *Handler) listCustomerMergeRequests(w http.ResponseWriter, r *http.Request) {
@@ -321,8 +322,11 @@ func (h *Handler) listCustomerMergeRequests(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	rows, err := h.service.pool.Query(r.Context(), `
-		SELECT id, target_id, source_ids, operator_id, COALESCE(reason,''), COALESCE(status,''), created_at
-		FROM customer_merge_requests WHERE tenant_id=$1 ORDER BY id DESC LIMIT 100`, *claims.TenantID)
+		SELECT r.id, r.target_id, r.source_ids, r.operator_id,
+		       COALESCE(NULLIF(op.full_name,''), NULLIF(op.name,''), ''), COALESCE(r.reason,''), COALESCE(r.status,''), r.created_at
+		FROM customer_merge_requests r
+		LEFT JOIN employees op ON op.id = r.operator_id
+		WHERE r.tenant_id=$1 ORDER BY r.id DESC LIMIT 100`, *claims.TenantID)
 	if err != nil {
 		httputil.WriteInternalError(w, err.Error())
 		return
@@ -332,7 +336,7 @@ func (h *Handler) listCustomerMergeRequests(w http.ResponseWriter, r *http.Reque
 	for rows.Next() {
 		var item mergeRequestRow
 		var createdAt time.Time
-		if err := rows.Scan(&item.ID, &item.TargetID, &item.SourceIDs, &item.OperatorID, &item.Reason, &item.Status, &createdAt); err != nil {
+		if err := rows.Scan(&item.ID, &item.TargetID, &item.SourceIDs, &item.OperatorID, &item.OperatorName, &item.Reason, &item.Status, &createdAt); err != nil {
 			httputil.WriteInternalError(w, err.Error())
 			return
 		}
