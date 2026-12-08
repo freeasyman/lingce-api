@@ -462,6 +462,33 @@ func (s *Service) CompletePatientTask(ctx context.Context, tenantID, employeeID,
 	if _, err := tx.Exec(ctx, `UPDATE patient_ops_plan_members SET status='completed',updated_at=NOW() WHERE tenant_id=$1 AND task_id=$2`, tenantID, taskID); err != nil {
 		return fmt.Errorf("complete plan member: %w", err)
 	}
+	// 最小点选推进（事实尚未进入 HIS 时的补充）：只升级，不降级。
+	if req.ConversionEvent != nil {
+		switch strings.TrimSpace(*req.ConversionEvent) {
+		case "booked":
+			if _, err := tx.Exec(ctx, `UPDATE customers SET status='qualified', updated_at=NOW() WHERE tenant_id=$1 AND id=$2 AND deleted_at IS NULL AND status IN ('lead','contacted')`, tenantID, customerID); err != nil {
+				return fmt.Errorf("advance customer stage: %w", err)
+			}
+		case "arrived":
+			if _, err := tx.Exec(ctx, `UPDATE customers SET status=CASE WHEN status IN ('lead') THEN 'contacted' ELSE status END, lifecycle_stage=CASE WHEN lifecycle_stage IN ('unknown','') OR lifecycle_stage IS NULL THEN 'visited' ELSE lifecycle_stage END, updated_at=NOW() WHERE tenant_id=$1 AND id=$2 AND deleted_at IS NULL`, tenantID, customerID); err != nil {
+				return fmt.Errorf("advance customer stage: %w", err)
+			}
+		case "repurchased":
+			if _, err := tx.Exec(ctx, `UPDATE customers SET status='converted', lifecycle_stage='patient', updated_at=NOW() WHERE tenant_id=$1 AND id=$2 AND deleted_at IS NULL`, tenantID, customerID); err != nil {
+				return fmt.Errorf("advance customer stage: %w", err)
+			}
+		}
+	}
+	// 层1回流：下次跟进时间（留空不写，不覆盖已有值）。
+	if req.NextFollowUpAt != nil && strings.TrimSpace(*req.NextFollowUpAt) != "" {
+		parsed, parseErr := parsePatientDueAt(*req.NextFollowUpAt, time.Now())
+		if parseErr != nil {
+			return fmt.Errorf("invalid next_follow_up_at: %w", parseErr)
+		}
+		if _, err := tx.Exec(ctx, `UPDATE customers SET next_follow_up_at=$3, updated_at=NOW() WHERE tenant_id=$1 AND id=$2 AND deleted_at IS NULL`, tenantID, customerID, parsed); err != nil {
+			return fmt.Errorf("set next follow up: %w", err)
+		}
+	}
 	if req.NextTask != nil {
 		next := req.NextTask
 		if strings.TrimSpace(next.TaskType) == "" || strings.TrimSpace(next.Goal) == "" || strings.TrimSpace(next.Action) == "" || strings.TrimSpace(next.DueAt) == "" {

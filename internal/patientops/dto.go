@@ -342,6 +342,10 @@ type CompletePatientTaskRequest struct {
 	ResultAmount    *float64                `json:"result_amount,omitempty"`
 	ResultProductID *int64                  `json:"result_product_id,omitempty"`
 	NextTask        *NextPatientTaskRequest `json:"next_task,omitempty"`
+	// ConversionEvent 事实补充推进：booked / arrived / repurchased（可选）。
+	ConversionEvent *string `json:"conversion_event,omitempty"`
+	// NextFollowUpAt 层1回流：下次跟进时间（可选，空 = 关系告一段落）。
+	NextFollowUpAt *string `json:"next_follow_up_at,omitempty"`
 }
 
 type UpdatePatientTaskRequest struct {
