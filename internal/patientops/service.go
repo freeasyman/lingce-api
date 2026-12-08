@@ -195,6 +195,12 @@ func recordingAnalysisContent(analysis *ScreenshotAnalysis) string {
 	if len(analysis.EmployeeCommitments) > 0 {
 		parts = append(parts, "员工承诺："+strings.Join(analysis.EmployeeCommitments, "；"))
 	}
+	if len(analysis.StaffAdvice) > 0 {
+		parts = append(parts, "员工叮嘱："+strings.Join(analysis.StaffAdvice, "；"))
+	}
+	if len(analysis.StaffRequirements) > 0 {
+		parts = append(parts, "员工要求："+strings.Join(analysis.StaffRequirements, "；"))
+	}
 	if len(analysis.SuggestedActions) > 0 {
 		parts = append(parts, "建议动作："+strings.Join(analysis.SuggestedActions, "；"))
 	}

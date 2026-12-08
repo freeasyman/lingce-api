@@ -111,6 +111,8 @@ type ScreenshotAnalysis struct {
 	DecisionMaker       string     `json:"decision_maker"`
 	RelationshipClues   StringList `json:"relationship_clues"`
 	EmployeeCommitments StringList `json:"employee_commitments"`
+	StaffAdvice         StringList `json:"staff_advice"`
+	StaffRequirements   StringList `json:"staff_requirements"`
 	SuggestedActions    StringList `json:"suggested_actions"`
 	ProductInterest     StringList `json:"product_interest"`
 	SuggestedIcebreaker string     `json:"suggested_icebreaker"`
@@ -129,6 +131,8 @@ func (a *ScreenshotAnalysis) Normalize() {
 	a.Evidence = cleanStringList(a.Evidence)
 	a.RelationshipClues = cleanStringList(a.RelationshipClues)
 	a.EmployeeCommitments = cleanStringList(a.EmployeeCommitments)
+	a.StaffAdvice = cleanStringList(a.StaffAdvice)
+	a.StaffRequirements = cleanStringList(a.StaffRequirements)
 	a.SuggestedActions = cleanStringList(a.SuggestedActions)
 }
 
@@ -146,6 +150,7 @@ func (a ScreenshotAnalysis) hasDeliverableContent() bool {
 		}
 	}
 	return len(a.SuggestedActions) > 0 || len(a.EmployeeCommitments) > 0 ||
+		len(a.StaffAdvice) > 0 || len(a.StaffRequirements) > 0 ||
 		len(a.Evidence) > 0 || len(a.ProductInterest) > 0 ||
 		len(a.RelationshipClues) > 0 || len(a.PatientUtterances) > 0
 }
