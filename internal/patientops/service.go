@@ -129,22 +129,8 @@ func (s *Service) processRecordingRun(ctx context.Context, tenantID, recordingID
 	if err == nil {
 		content := recordingAnalysisContent(analysis)
 		_, _ = s.pool.Exec(ctx, `INSERT INTO patient_operation_records(tenant_id,customer_id,source_id,employee_id,action_type,record_type,content,status) SELECT tenant_id,customer_id,$1,employee_id,'录音分析','insight',$2,'pending' FROM patient_operation_recording_runs WHERE id=$3`, sourceID, content, runID)
-		var dueAt *time.Time
-		if parsed, parseErr := parsePatientDueAt(analysis.NextContactAt, time.Now()); parseErr == nil {
-			dueAt = &parsed
-		}
-		for _, commitment := range analysis.EmployeeCommitments {
-			commitment = strings.TrimSpace(commitment)
-			if commitment == "" || dueAt == nil {
-				continue
-			}
-			// A recording commitment is already an explicit employee action. Create the
-			// real work item directly; the employee should only see the resulting task.
-			if err := insertPatientTask(ctx, s.pool, patientTaskInput{TenantID: tenantID, CustomerID: customerID, SourceID: &sourceID, EmployeeID: employeeID, TaskType: "员工承诺跟进", Goal: "完成录音中的员工承诺并记录实际结果", Action: commitment, Content: commitment, Evidence: commitment, DueAt: dueAt}); err != nil {
-				_, _ = s.pool.Exec(ctx, `UPDATE patient_operation_recording_runs SET status='failed',error_message=$2,updated_at=NOW() WHERE id=$1`, runID, err.Error())
-				return
-			}
-		}
+		// 员工承诺不再自动生成任务：同一通录音的随访/销售跟进由随访中心与赢客专家负责，
+		// 承诺本身只作为洞察进入客户历程展示，避免一录音多任务、跨部门信息不同步。
 		_, _ = s.pool.Exec(ctx, `UPDATE patient_operation_recording_runs SET status='succeeded',updated_at=NOW() WHERE id=$1`, runID)
 		// 录音分析已成功落库：按录音时长扣 hour（时长未知跳过）。worker 异步交付
 		// 不设预检闸门，扣量失败只告警，不影响已生成的分析结果。
