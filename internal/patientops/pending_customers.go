@@ -68,6 +68,7 @@ func (s *Service) ListPendingCustomers(ctx context.Context, tenantID, employeeID
 		JOIN customers c ON c.id=t.customer_id AND c.tenant_id=t.tenant_id
 		LEFT JOIN employees emp ON emp.id=t.employee_id
 		LEFT JOIN products p ON p.id=t.product_id
+		LEFT JOIN patient_ops_plans pl ON pl.id=t.plan_id
 		WHERE ` + whereFilter
 
 	queue = strings.TrimSpace(queue)
