@@ -18,10 +18,21 @@ func (s *Service) generateImageAsync(ctx context.Context, tenantID, contentID in
 	_ = s.store.setContentGenerationStatus(ctx, tenantID, contentID, "running", -1)
 	defer func() { _ = s.store.setContentGenerationStatus(ctx, tenantID, contentID, "", -1) }()
 
-	urls, err := s.GenerateCardImageWithMeta(ctx, tenantID, &ImageAssetMeta{
+	meta := &ImageAssetMeta{
 		ContentID: contentID, Kind: "image", Prompt: prompt,
 		ImageSize: normalizeImageSize(size), BatchID: batchIDFor(contentID, "single"),
-	}, prompt, referenceImage, logoURL, qrURL, 1, size)
+	}
+	var urls []string
+	var err error
+	for attempt := 0; attempt < 2; attempt++ {
+		imgCtx, cancel := context.WithTimeout(ctx, imageGenerateTimeout)
+		urls, err = s.GenerateCardImageWithMeta(imgCtx, tenantID, meta, prompt, referenceImage, logoURL, qrURL, 1, size)
+		cancel()
+		if err == nil {
+			break
+		}
+		slog.Warn("async image: generate failed, retrying", "error", err, "content_id", contentID, "attempt", attempt+1)
+	}
 	if err != nil {
 		slog.Error("async image: generate", "error", err, "content_id", contentID)
 		return
@@ -48,7 +59,7 @@ func (s *Service) generateImageAsync(ctx context.Context, tenantID, contentID in
 
 // imageGenerateTimeout 单张生图的硬超时。provider 正常 40–120 秒，慢的时候 150 秒以上，
 // 网关侧上限是 300 秒；这里取 200 秒，既不误杀慢但成功的请求，也不会无限等。
-const imageGenerateTimeout = 200 * time.Second
+const imageGenerateTimeout = 300 * time.Second
 
 // GenerateImageAsync 触发后台生成单张内容图片，立即返回，不阻塞请求。
 func (h *Handler) GenerateImageAsync(w http.ResponseWriter, r *http.Request) {
@@ -131,12 +142,21 @@ func (s *Service) generateImagesAsyncWithSizes(ctx context.Context, tenantID, co
 		if i < len(sizes) && strings.TrimSpace(sizes[i]) != "" {
 			curSize = sizes[i]
 		}
-		imgCtx, cancel := context.WithTimeout(ctx, imageGenerateTimeout)
-		urls, err := s.GenerateCardImageWithMeta(imgCtx, tenantID, &ImageAssetMeta{
+		meta := &ImageAssetMeta{
 			ContentID: contentID, Form: formOfContent(rec.Form), Kind: imageKindForForm(rec.Form),
 			Prompt: prompt, ImageSize: normalizeImageSize(curSize), BatchID: batchIDFor(contentID, stage), SlotStart: i,
-		}, prompt, referenceImage, logoURL, qrURL, 1, curSize)
-		cancel()
+		}
+		var urls []string
+		var err error
+		for attempt := 0; attempt < 2; attempt++ {
+			imgCtx, cancel := context.WithTimeout(ctx, imageGenerateTimeout)
+			urls, err = s.GenerateCardImageWithMeta(imgCtx, tenantID, meta, prompt, referenceImage, logoURL, qrURL, 1, curSize)
+			cancel()
+			if err == nil {
+				break
+			}
+			slog.Warn("async images: generate failed, retrying", "error", err, "index", i, "content_id", contentID, "attempt", attempt+1)
+		}
 		if err != nil {
 			failed++
 			slog.Error("async images: generate", "error", err, "index", i, "content_id", contentID)
