@@ -74,6 +74,7 @@ func (h *Handler) registerStyleRoutes(mux *http.ServeMux, deps router.RouteDeps)
 		{Method: "GET", Path: "/api/v1/content-style/catalog", Handler: h.GetStyleCatalog, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
 		{Method: "POST", Path: "/api/v1/content-style/actions/recommend", Handler: h.RecommendStyle, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
 		{Method: "POST", Path: "/api/v1/content-style/actions/prompts", Handler: h.BuildStylePrompts, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
+		{Method: "GET", Path: "/api/v1/content-style/brand-palette", Handler: h.BrandPaletteHandler, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
 		{Method: "POST", Path: "/api/v1/content-style/actions/article-cover", Handler: h.ArticleCoverHandler, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
 		{Method: "POST", Path: "/api/v1/content-style/actions/article-inline-plan", Handler: h.ArticleInlinePlanHandler, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
 	}
@@ -118,4 +119,21 @@ func (h *Handler) ArticleInlinePlanHandler(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	httputil.WriteSuccess(w, res)
+}
+
+// BrandPaletteHandler 从机构 logo 提取品牌色（机构级缓存，logo 变了才重算）。
+//
+// GET /api/v1/content-style/brand-palette
+func (h *Handler) BrandPaletteHandler(w http.ResponseWriter, r *http.Request) {
+	tenantID, ok := tenantOf(r)
+	if !ok {
+		httputil.WriteUnauthorized(w, "Invalid token")
+		return
+	}
+	p := h.service.orgBrandPalette(r.Context(), tenantID)
+	if p == nil {
+		httputil.WriteJSON(w, http.StatusOK, map[string]any{"colors": []BrandColor{}})
+		return
+	}
+	httputil.WriteJSON(w, http.StatusOK, map[string]any{"colors": p.Colors})
 }

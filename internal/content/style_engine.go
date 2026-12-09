@@ -705,7 +705,18 @@ func (s *Service) BuildStylePrompts(ctx context.Context, tenantID int64, req Sty
 	}
 	// 主题色 / 排版留空表示"自动，不指定"，不是错误。
 	var color *StyleCandidate
-	if strings.TrimSpace(req.ColorCode) != "" {
+	colorLabelText := ""
+	brandColorName := ""
+	brandColorHex := ""
+	if strings.HasPrefix(strings.TrimSpace(req.ColorCode), "brand:") {
+		// 品牌色：从机构 logo 提取 + 明度微调（浅/标准/深）
+		name, hex, desc, ok := s.resolveBrandColorCode(ctx, tenantID, req.ColorCode)
+		if !ok {
+			return nil, NewBizError("color_not_found", "品牌色已经不可用，请重新提取")
+		}
+		brandColorName, brandColorHex = name, hex
+		colorLabelText = fmt.Sprintf("%s %s（%s）", name, hex, desc)
+	} else if strings.TrimSpace(req.ColorCode) != "" {
 		color = resolveColorCandidate(colors, req.ColorCode, "")
 		if color == nil {
 			return nil, NewBizError("color_not_found", "所选主题色已经不可用，请重新选一个")
@@ -740,7 +751,7 @@ func (s *Service) BuildStylePrompts(ctx context.Context, tenantID int64, req Sty
 		"form":       form,
 		"count":      strconv.Itoa(count),
 		"style":      fmt.Sprintf("%s（%s）｜特征：%s｜垫图：%s", style.Code, style.Name, style.Traits, boolLabel(style.NeedRef, "必须", "不需要")),
-		"color":      colorLabel(color),
+		"color":      firstNonEmpty(colorLabelText, colorLabel(color)),
 		"layout":     layoutLabel,
 		"copy_block": copyBlock,
 		// 与文稿生成同源：机构知识库 / 品牌素材 / 合规硬规则
@@ -762,6 +773,13 @@ func (s *Service) BuildStylePrompts(ctx context.Context, tenantID int64, req Sty
 	if form == "poster" || form == "graphic" || form == "moments" {
 		for i := range prompts {
 			prompts[i] = prompts[i] + "\n" + overlaySafeAreaBlock()
+		}
+	}
+	// 品牌色：模型常把主题色改写成自己的说法并丢掉色值，
+	// 这里强制把「主题色：…」一句换回我们给出的名称 + hex + 描述。
+	if brandColorHex != "" {
+		for i := range prompts {
+			prompts[i] = enforceColorLabel(prompts[i], colorLabelText)
 		}
 	}
 	// 医生形象版面要求：海报/图文/朋友圈共用；位置三档由前端选
@@ -796,6 +814,9 @@ func (s *Service) BuildStylePrompts(ctx context.Context, tenantID int64, req Sty
 	}
 	if color != nil {
 		plan.ColorCode, plan.ColorName = color.Code, color.Name
+	}
+	if brandColorName != "" {
+		plan.ColorCode, plan.ColorName = strings.TrimSpace(req.ColorCode), brandColorName
 	}
 	return &StylePromptsResult{
 		Prompts:   prompts,
@@ -1077,4 +1098,33 @@ func overlaySafeAreaBlock() string {
 		"注意：不要在画面里画任何 logo、图标、文字或占位框（这些由系统添加）。" +
 		"为了让叠加后的 logo 清晰好看，请让这块区域保持简洁：低对比、柔和渐变，" +
 		"或与背景同色的自然留白，避免复杂纹理、主体人物、文字和强烈明暗交界。"
+}
+
+// firstNonEmpty 取第一个非空字符串。
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// enforceColorLabel 把提示词里的「主题色：…」统一换回给定的品牌色描述；
+// 没有这句时插到「风格名称：…。」之后。
+func enforceColorLabel(prompt, label string) string {
+	if strings.TrimSpace(label) == "" {
+		return prompt
+	}
+	want := "主题色：" + strings.TrimSpace(label) + "。"
+	re := regexp.MustCompile(`主题色：[^。]*。?`)
+	if re.MatchString(prompt) {
+		return re.ReplaceAllString(prompt, want)
+	}
+	// 没有主题色句：插在风格名称句后面
+	styleRe := regexp.MustCompile(`风格名称：[^。]*。`)
+	if loc := styleRe.FindStringIndex(prompt); loc != nil {
+		return prompt[:loc[1]] + want + prompt[loc[1]:]
+	}
+	return want + prompt
 }
