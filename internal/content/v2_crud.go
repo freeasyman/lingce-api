@@ -915,9 +915,12 @@ func (s *Store) claimContentGeneration(ctx context.Context, tenantID, id int64, 
 		return true, nil // 测试桩：无存储时视为抢占成功
 	}
 	var got int64
+	// 状态为空才能抢占；但若上一次任务留下"僵尸状态"（超过 15 分钟没更新），
+	// 允许新任务接管，否则内容会被永久锁死、再也无法出图。
 	err := s.pool.QueryRow(ctx, `
 		UPDATE content_items SET generation_status = $3, generation_shot_index = -1, updated_at = now()
-		WHERE id = $1 AND tenant_id = $2 AND COALESCE(generation_status, '') = ''
+		WHERE id = $1 AND tenant_id = $2
+		  AND (COALESCE(generation_status, '') = '' OR updated_at < now() - interval '15 minutes')
 		RETURNING id`, id, tenantID, stage).Scan(&got)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
