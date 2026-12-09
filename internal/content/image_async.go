@@ -14,7 +14,7 @@ import (
 // generateImageAsync 后台生成单张内容图片（知识内容海报等单图形式）。
 // 生成后写回 content.images（替换为这一张），并清空 generation_status。
 // 复用分镜异步的 generation_status 机制：浏览器退出不中断。
-func (s *Service) generateImageAsync(ctx context.Context, tenantID, contentID int64, prompt, referenceImage, logoURL, qrURL, size string) {
+func (s *Service) generateImageAsync(ctx context.Context, tenantID, contentID int64, prompt, referenceImage, logoURL, qrURL, size string, slot int) {
 	_ = s.store.setContentGenerationStatus(ctx, tenantID, contentID, "running", -1)
 	defer func() { _ = s.store.setContentGenerationStatus(ctx, tenantID, contentID, "", -1) }()
 
@@ -42,9 +42,24 @@ func (s *Service) generateImageAsync(ctx context.Context, tenantID, contentID in
 		slog.Error("async image: load content", "error", err, "content_id", contentID)
 		return
 	}
-	imgs := []string{}
-	if len(urls) > 0 {
-		imgs = []string{urls[0]}
+	var imgs []string
+	if len(rec.Images) > 0 {
+		_ = json.Unmarshal(rec.Images, &imgs)
+	}
+	if slot >= 0 {
+		// 单卡重出：只更新第 slot 张，其它卡图保持不动
+		for len(imgs) <= slot {
+			imgs = append(imgs, "")
+		}
+		if len(urls) > 0 {
+			imgs[slot] = urls[0]
+		}
+	} else {
+		// 无槽位（如老的单图形式）：整组替换为这一张
+		imgs = []string{}
+		if len(urls) > 0 {
+			imgs = []string{urls[0]}
+		}
 	}
 	newImgs, _ := json.Marshal(imgs)
 	if err := s.store.updateContentItemV2(ctx, tenantID, contentID, "", rec.Title, rec.Body, rec.PublishPackage, newImgs); err != nil {
@@ -52,7 +67,13 @@ func (s *Service) generateImageAsync(ctx context.Context, tenantID, contentID in
 		return
 	}
 	// 图片生成并写入内容成功：扣 shot 1 张；扣量失败只告警，不回滚图片。
-	if len(imgs) > 0 && imgs[0] != "" {
+	newURL := ""
+	if slot >= 0 && slot < len(imgs) {
+		newURL = imgs[slot]
+	} else if len(imgs) > 0 {
+		newURL = imgs[0]
+	}
+	if newURL != "" {
 		s.chargeSingleImage(ctx, tenantID, contentID)
 	}
 }
@@ -75,6 +96,7 @@ func (h *Handler) GenerateImageAsync(w http.ResponseWriter, r *http.Request) {
 		LogoURL        string `json:"logo_url"`
 		QRURL          string `json:"qr_url"`
 		Size           string `json:"size"`
+		Slot           int    `json:"slot"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.ContentID <= 0 || strings.TrimSpace(req.Prompt) == "" {
 		httputil.WriteBadRequest(w, "content_id and prompt are required")
@@ -97,7 +119,7 @@ func (h *Handler) GenerateImageAsync(w http.ResponseWriter, r *http.Request) {
 	}
 	go func() {
 		slog.Info("async image started", "tenant_id", tenantID, "content_id", req.ContentID, "prompt", req.Prompt)
-		h.service.generateImageAsync(context.Background(), tenantID, req.ContentID, req.Prompt, req.ReferenceImage, req.LogoURL, req.QRURL, req.Size)
+		h.service.generateImageAsync(context.Background(), tenantID, req.ContentID, req.Prompt, req.ReferenceImage, req.LogoURL, req.QRURL, req.Size, req.Slot)
 	}()
 	httputil.WriteSuccess(w, map[string]any{"started": true})
 }
