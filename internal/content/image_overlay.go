@@ -36,6 +36,12 @@ func (s *Service) composeBrandAssets(ctx context.Context, data []byte, contentTy
 			targetW := minInt(96, width/10)
 			targetH := targetW * logo.Bounds().Dy() / maxInt(1, logo.Bounds().Dx())
 			rect := image.Rect(margin, margin, margin+targetW, margin+targetH)
+			// 自适应底板：左上角底色偏深/偏杂时，先垫一层半透明白，
+			// 保证任何 logo 压上去都看得清（浅底则不加，避免多余色块）。
+			if avgLuminance(dst, rect) < 0.62 {
+				// 半透明白底，保留画面肌理，不像贴一块死白
+				blendWhite(dst, rect.Inset(-6), 0.88)
+			}
 			xdraw.CatmullRom.Scale(dst, rect, logo, logo.Bounds(), draw.Over, nil)
 		}
 	}
@@ -87,4 +93,40 @@ func maxInt(a, b int) int {
 		return a
 	}
 	return b
+}
+
+// avgLuminance 计算矩形区域的平均亮度（0 黑 ~ 1 白）。
+func avgLuminance(img image.Image, r image.Rectangle) float64 {
+	b := img.Bounds()
+	r = r.Intersect(b)
+	if r.Empty() {
+		return 1
+	}
+	var sum, n float64
+	for y := r.Min.Y; y < r.Max.Y; y += 2 {
+		for x := r.Min.X; x < r.Max.X; x += 2 {
+			cr, cg, cb, _ := img.At(x, y).RGBA()
+			// ITU-R BT.601 亮度
+			sum += 0.299*float64(cr>>8) + 0.587*float64(cg>>8) + 0.114*float64(cb>>8)
+			n++
+		}
+	}
+	if n == 0 {
+		return 1
+	}
+	return sum / n / 255.0
+}
+
+// blendWhite 把矩形区域按 alpha 混向白色（1=全白）。
+func blendWhite(img *image.RGBA, r image.Rectangle, alpha float64) {
+	b := img.Bounds()
+	r = r.Intersect(b)
+	for y := r.Min.Y; y < r.Max.Y; y++ {
+		for x := r.Min.X; x < r.Max.X; x++ {
+			i := img.PixOffset(x, y)
+			for c := 0; c < 3; c++ {
+				img.Pix[i+c] = uint8(float64(img.Pix[i+c])*(1-alpha) + 255*alpha)
+			}
+		}
+	}
 }

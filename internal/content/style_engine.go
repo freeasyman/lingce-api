@@ -757,6 +757,13 @@ func (s *Service) BuildStylePrompts(ctx context.Context, tenantID int64, req Sty
 		return nil, fmt.Errorf("style prompts returned empty")
 	}
 	prompts = s.normalizePrompts(prompts, style, form, layout)
+	// 叠加躲让区：左上角给机构 logo、右下角给二维码（系统后置叠加），
+	// 让模型主动把这两块留干净；同时明确禁止它自己画 logo/二维码占位框。
+	if form == "poster" || form == "graphic" || form == "moments" {
+		for i := range prompts {
+			prompts[i] = prompts[i] + "\n" + overlaySafeAreaBlock()
+		}
+	}
 	// 医生形象版面要求：海报/图文/朋友圈共用；位置三档由前端选
 	if form == "poster" || form == "graphic" || form == "moments" {
 		if block := doctorPlacementBlock(req.DoctorPosition); block != "" {
@@ -1061,4 +1068,13 @@ func doctorPlacementBlock(position string) string {
 	default: // right
 		return head + "医生放在画面右侧 1/3 竖带内，人物总高度占画面高度的 58%~65%，宽度不超过画面宽度的 1/3，头顶到画面上边留 8% 空白，截取位置在大腿中部（不要在脖子、腰、膝盖关节处截断）；医生面朝左、看向左侧的标题与正文区，表情温和可信；穿白大褂；人物与文字互不重叠。"
 	}
+}
+
+// overlaySafeAreaBlock 叠加躲让区：告诉模型"这两块会被系统叠 logo / 二维码"，
+// 让它主动留干净；同时禁止它自己画这些元素（历史上它会把要求画成占位框）。
+func overlaySafeAreaBlock() string {
+	return "画面左上角约 15% 宽 × 10% 高的区域，后期会被系统叠加机构 logo；" +
+		"注意：不要在画面里画任何 logo、图标、文字或占位框（这些由系统添加）。" +
+		"为了让叠加后的 logo 清晰好看，请让这块区域保持简洁：低对比、柔和渐变，" +
+		"或与背景同色的自然留白，避免复杂纹理、主体人物、文字和强烈明暗交界。"
 }
