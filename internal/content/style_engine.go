@@ -451,7 +451,7 @@ const stylePromptsFallbackSystem = `你是医疗新媒体视觉总监兼生图�
 
 const stylePromptsFallbackUser = `【形式】{{form}}
 【图位数量】{{count}}
-【图位约定】article（公众号文章）：第 1 条提示词是封面（2.35:1 横版，标题与主体放在中间安全区，左右留边，避免分享时被裁成 1:1 切掉），其余按章节顺序是内图（4:3）；graphic/moments/poster 图位之间无特殊顺序。
+【图位约定】article（公众号文章）：第 1 条提示词是封面（2.35:1 横版，标题与主体放在中间安全区，左右留边，避免分享时被裁成 1:1 切掉），其余按章节顺序是内图（4:3）。poster（知识海报）：单张 3:4；图上文字=主标题（最醒目）+副标题（若有）+文稿内容段的每个小标题（heading，逐字保留，按段落顺序排布）；画面主体=把文稿所有内容段的 visual 合并成一个统一场景（可以是"一个主画面+小配图"的分区排布），任何一段的 visual 都不得省略；内容段正文（body）不画进图，只用于理解 visual。graphic/moments：每个图位对应一张卡，图上文字=该卡的 card_title（逐字保留），画面主体=该卡 image_prompt 的画面描述，逐卡一一对应、不得张冠李戴、不得混用其它卡的内容。
 【已选画风】{{style}}
 【已选配色】{{color}}
 【已选版式】{{layout}}
@@ -468,7 +468,9 @@ const stylePromptsFallbackUser = `【形式】{{form}}
 2. 每条都遵守上面的提示词规则；同一批图风格必须一致；
 3. 海报与朋友圈不要出现版式说明；图文卡必须包含版式说明；
 4. 不要把编号写进任何一条提示词；
-5. 一张图只画一个场景。画面可以分区（左文右图、上下分区），但严禁把一张图分成多个独立场景（如四格漫画）、严禁出现「第一格/第二格」这类按格切分的写法。`
+5. 文稿里的「画面主体/visual」和「图上文字」必须严格按图位约定保留，不能省略、不能换成你自己的想象；
+6. 一张图只画一个场景。画面可以分区（左文右图、上下分区、主图+小配图），但严禁把一张图分成多个独立场景（如四格漫画）、严禁出现「第一格/第二格」这类按格切分的写法；
+7. 图上文字只允许来自文稿（title/subtitle/card_title/heading），严禁自行添加文稿里没有的文字（医生姓名、职称、机构名、口号、水印、落款）；机构名、医生名、logo、二维码由系统叠加，不在提示词里生成。`
 
 // ---------------------------------------------------------------------------
 // 推荐
@@ -774,6 +776,15 @@ func (s *Service) BuildStylePrompts(ctx context.Context, tenantID int64, req Sty
 	if form == "poster" || form == "graphic" || form == "moments" {
 		for i := range prompts {
 			prompts[i] = prompts[i] + "\n" + overlaySafeAreaBlock()
+		}
+	}
+	// 海报：在提示词末尾追加"图上文字逐字清单"，由代码从文稿直接提取，
+	// 和模型自由转述的版本形成双保险，把"编辑文案 → 重出图"的口径锁死。
+	if form == "poster" {
+		if checklist := posterTextChecklist(req.Copy); checklist != "" {
+			for i := range prompts {
+				prompts[i] = prompts[i] + "\n" + checklist
+			}
 		}
 	}
 	// 品牌色：模型常把主题色改写成自己的说法并丢掉色值，
@@ -1185,4 +1196,40 @@ func styleSupportsSolidBg(name, traits string) bool {
 		}
 	}
 	return false
+}
+
+// posterTextChecklist 从海报文稿直接提取标题/副标题/各段小标题，
+// 组成"图上文字逐字清单"。由代码拼、不经模型转述，保证编辑过的文案能原样上画。
+func posterTextChecklist(copy json.RawMessage) string {
+	if len(copy) == 0 {
+		return ""
+	}
+	var d struct {
+		Title    string `json:"title"`
+		Subtitle string `json:"subtitle"`
+		Sections []struct {
+			Heading string `json:"heading"`
+		} `json:"sections"`
+	}
+	if json.Unmarshal(copy, &d) != nil {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("图上文字逐字清单（绘制文字时必须与下面每一条完全一致，一个字、一个标点都不能改，不要复述、不要缩写）：")
+	if strings.TrimSpace(d.Title) != "" {
+		b.WriteString("\n主标题：" + strings.TrimSpace(d.Title))
+	}
+	if strings.TrimSpace(d.Subtitle) != "" {
+		b.WriteString("\n副标题：" + strings.TrimSpace(d.Subtitle))
+	}
+	for i, sec := range d.Sections {
+		if strings.TrimSpace(sec.Heading) == "" {
+			continue
+		}
+		b.WriteString(fmt.Sprintf("\n小标题%d：%s", i+1, strings.TrimSpace(sec.Heading)))
+	}
+	if b.Len() == 0 {
+		return ""
+	}
+	return b.String()
 }
