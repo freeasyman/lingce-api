@@ -194,6 +194,7 @@ type CheckItemListItem struct {
 	RelatedRiskTypes json.RawMessage `json:"related_risk_types"`
 	Evidence         json.RawMessage `json:"evidence"`
 	CheckBasis       json.RawMessage `json:"check_basis"`
+	LegalBasis       json.RawMessage `json:"legal_basis,omitempty"`
 	SuggestedActions json.RawMessage `json:"suggested_actions"`
 	Priority         string          `json:"priority"`
 	Status           string          `json:"status"`
