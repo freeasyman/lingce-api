@@ -444,6 +444,22 @@ func (s *Service) manualTopicFallbackBrief(ctx context.Context, tenantID, topicI
 }
 
 // brandContext 组装品牌素材注入文本。
+// brandAssetTypeLabel 素材类型的中文名（写进提示词里的说明用）。
+func brandAssetTypeLabel(t string) string {
+	switch t {
+	case "logo":
+		return "机构 logo"
+	case "qr_code":
+		return "机构二维码"
+	case "doctor_photo":
+		return "医生照片"
+	case "env_photo":
+		return "环境照片"
+	default:
+		return t
+	}
+}
+
 func (s *Service) brandContext(ctx context.Context, tenantID int64) string {
 	k, err := s.store.getOrgKnowledge(ctx, tenantID)
 	if err != nil || k == nil || len(k.BrandAssets) == 0 || string(k.BrandAssets) == "{}" || string(k.BrandAssets) == "[]" {
@@ -472,8 +488,14 @@ func (s *Service) brandContext(ctx context.Context, tenantID int64) string {
 				b.WriteString(fmt.Sprintf("- 字体：%s（%s）\n", a.Value, label))
 			}
 		default:
-			if a.URL != "" {
-				b.WriteString(fmt.Sprintf("- %s：%s（%s）\n", a.Type, a.URL, label))
+			// 图片类素材（logo/二维码/医生照片/环境照片）只给"有什么"，
+			// 不把私有 OSS 链接写进提示词——模型用不到链接，反而会照抄进文案。
+			if label != "" || a.URL != "" {
+				name := label
+				if name == "" {
+					name = a.Type
+				}
+				b.WriteString(fmt.Sprintf("- 品牌图片：%s（%s）\n", name, brandAssetTypeLabel(a.Type)))
 			}
 		}
 	}
