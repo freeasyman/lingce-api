@@ -506,6 +506,35 @@ func (s *Service) GetCheckItem(ctx context.Context, tenantID int64, id string) (
 	if err != nil {
 		return nil, err
 	}
+	// 详情页需要法条依据：规则库的 legal_basis 按 rule_code 关联回来。
+	// 判定输出用的是短码（B1/B4…），规则库用完整 rule_code，这里做一次映射。
+	var ruleCode, ruleName string
+	var legalBasis json.RawMessage
+	lookupRule := func(key string) error {
+		if strings.TrimSpace(key) == "" {
+			return pgx.ErrNoRows
+		}
+		return s.pool.QueryRow(ctx, `SELECT rule_code, rule_name, COALESCE(definition->'legal_basis','[]'::jsonb)
+			FROM compliance_rules WHERE rule_code=$1 ORDER BY (status='published') DESC, version DESC NULLS LAST, updated_at DESC LIMIT 1`, key).Scan(&ruleCode, &ruleName, &legalBasis)
+	}
+	ruleKey := ""
+	// 判定结果到规则的正式关联在 compliance_check_item_sources。
+	if err := s.pool.QueryRow(ctx, `SELECT rule_code FROM compliance_check_item_sources WHERE item_id=$1 ORDER BY created_at DESC LIMIT 1`, id).Scan(&ruleKey); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return nil, err
+	}
+	if strings.TrimSpace(ruleKey) == "" {
+		ruleKey = i.ThemeKey
+	}
+	if full, ok := ruleCodeAliases[ruleKey]; ok {
+		ruleKey = full
+	}
+	if err := lookupRule(ruleKey); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return nil, err
+	} else if err == nil {
+		i.RuleCode = ruleCode
+		i.RuleName = ruleName
+		i.LegalBasis = legalBasis
+	}
 	rows, err := s.pool.Query(ctx, `SELECT id::text,actor_id,conclusion,reason,actions,note,created_at FROM compliance_check_item_process_records WHERE tenant_id=$1 AND item_id=$2::uuid ORDER BY created_at ASC`, tenantID, id)
 	if err != nil {
 		return nil, err
@@ -2712,4 +2741,20 @@ func detectCommunicationOutputContract(schemaJSON []byte) (string, error) {
 		}
 	}
 	return "legacy", nil
+}
+
+// ruleCodeAliases 把判定输出里的短码映射到规则库的完整 rule_code。
+// 判定提示词沿用历史短码（A1/B1/C1…），规则库从 2026-09 起改用领域化编码。
+var ruleCodeAliases = map[string]string{
+	"A1": "communication.scope.cross_department",
+	"A2": "communication.scope.untrained_technology",
+	"A5": "content.privacy.patient",
+	"B1": "communication.guarantee.direct",
+	"B2": "communication.guarantee.absolute",
+	"B3": "communication.guarantee.duration",
+	"B4": "communication.misleading.data_unverified",
+	"B5": "communication.misleading.disparage",
+	"B6": "communication.other.peer_disparagement",
+	"B7": "communication.fear.exaggeration",
+	"C1": "communication.misleading.urgency",
 }
