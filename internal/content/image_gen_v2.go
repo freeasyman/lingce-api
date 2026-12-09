@@ -22,6 +22,9 @@ func (s *Service) GenerateCardImage(ctx context.Context, tenantID int64, prompt,
 		return nil, fmt.Errorf("prompt is required")
 	}
 	n = normalizeCardImageCount(n)
+	// 参考图必须是上游能抓到的公网地址：自有私有桶的直链要签名，
+	// 否则图片模型下载 403，整张图就生成失败了（海报医生形象踩过）。
+	referenceImage = s.publicImageURL(referenceImage)
 
 	selectedModel, err := s.resolveLLMModelConfig(ctx, tenantID, []string{"image_generation"})
 	if err != nil {
@@ -163,4 +166,20 @@ func normalizeImageSize(size string) string {
 	default:
 		return "768x1024"
 	}
+}
+
+// publicImageURL 把自有 OSS 链接换成可公网抓取的临时签名地址（2 小时）；
+// 已是 http(s) 外链或空值原样返回。
+func (s *Service) publicImageURL(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	if strings.Contains(raw, "Expires=") && strings.Contains(raw, "Signature=") {
+		return raw
+	}
+	if strings.Contains(raw, "aliyuncs.com") {
+		return s.signOSSURLWithExpiry(raw, 7200)
+	}
+	return raw
 }
