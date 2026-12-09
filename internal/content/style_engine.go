@@ -778,8 +778,12 @@ func (s *Service) BuildStylePrompts(ctx context.Context, tenantID int64, req Sty
 	// 品牌色：模型常把主题色改写成自己的说法并丢掉色值，
 	// 这里强制把「主题色：…」一句换回我们给出的名称 + hex + 描述。
 	if brandColorHex != "" {
+		area := brandAreaFromCode(req.ColorCode)
 		for i := range prompts {
 			prompts[i] = enforceColorLabel(prompts[i], colorLabelText)
+			// 品牌色：按"面积档"控制占比，并禁止整张晕染。
+			// 只对品牌色生效，各套预设配色的样张已校准，不去改它们。
+			prompts[i] = prompts[i] + "\n" + brandFlatColorBlock(area)
 		}
 	}
 	// 医生形象版面要求：海报/图文/朋友圈共用；位置三档由前端选
@@ -1096,8 +1100,8 @@ func doctorPlacementBlock(position string) string {
 func overlaySafeAreaBlock() string {
 	return "画面左上角约 15% 宽 × 10% 高的区域，后期会被系统叠加机构 logo；" +
 		"注意：不要在画面里画任何 logo、图标、文字或占位框（这些由系统添加）。" +
-		"为了让叠加后的 logo 清晰好看，请让这块区域保持简洁：低对比、柔和渐变，" +
-		"或与背景同色的自然留白，避免复杂纹理、主体人物、文字和强烈明暗交界。"
+		"为了让叠加后的 logo 清晰好看，请让这块区域保持简洁：低对比、柔和过渡" +
+		"（不得出现明显色块边界），或与背景同色的自然留白，避免复杂纹理、主体人物、文字和强烈明暗交界。"
 }
 
 // firstNonEmpty 取第一个非空字符串。
@@ -1127,4 +1131,36 @@ func enforceColorLabel(prompt, label string) string {
 		return prompt[:loc[1]] + want + prompt[loc[1]:]
 	}
 	return want + prompt
+}
+
+// brandAreaFromCode 从 brand:<idx>:<shift>:<area> 里取面积档（0 主色 / 1 中等 / 2 点缀）。
+func brandAreaFromCode(code string) int {
+	parts := strings.Split(strings.TrimPrefix(strings.TrimSpace(code), "brand:"), ":")
+	if len(parts) < 3 {
+		return 0 // 默认主色
+	}
+	v, err := strconv.Atoi(parts[2])
+	if err != nil || v < 0 || v > 2 {
+		return 0
+	}
+	return v
+}
+
+// brandFlatColorBlock 品牌色的平涂约束：让色值和 logo 对得上，
+// 避免模型把整张图做成水彩晕染/渐变（那样品牌色就"看不准"了）。
+func brandFlatColorBlock(area int) string {
+	base := "配色表现：主题色以平涂纯色呈现，不要整张图做渐变、水彩晕染或雾化过渡；" +
+		"只允许在阴影、体积感和色块交界处出现极轻微的明度变化，保持色块边界清晰、颜色准确。"
+	switch area {
+	case 0: // 主色：品牌色占画面 40%~60%
+		return base + "品牌色是画面的主要颜色，请让它占据画面 40%~60% 的面积" +
+			"（大面积底色或主体色块），不要用白色、浅灰把品牌色稀释掉；文字与细节用同色系的深浅变化。" +
+			"注意：画面的大面积底色请直接使用这个颜色本身（深色底），不要用白色、米白、浅灰做底；" +
+			"风格描述里的\"留白\"\"呼吸感\"只体现在局部构图，不体现在底色上；文字用浅色（白或同色系更浅）压在品牌色底上。"
+	case 1: // 中等：25%~35%
+		return base + "品牌色占画面 25%~35% 的面积，用在标题区底色、色带或主体块上，" +
+			"其余部分可以用浅色留白，不要把品牌色稀释成点缀。"
+	default: // 点缀：小面积
+		return base + "品牌色只用于小面积细节（图标、线条、局部色块），画面整体以浅色为主。"
+	}
 }
