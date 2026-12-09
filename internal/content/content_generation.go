@@ -351,7 +351,10 @@ conclusion  结论条，一句收口（没有就空）
 
 【字段怎么写】
 copy           配文：口语化、短（约 6 行内，避免被折叠）、重点前置、有温度，含软引导（"有类似情况的可以问我"）
-image_points[] 配图要点：每一条对应一张图（写给生图看），条数 = 用户选的张数（1~9，微信上限）
+cards[]        配图（条数 = 用户选的张数，1~9，微信上限），每条：
+  card_title   图上文字（这一张图上要印的字，短句，≤12 字）
+  image_prompt 画面描述：只写这张图画什么（主体/场景/动作），不写任何文字
+  ratio        1:1
 publish_package 发布包：copy / tags / pinned_comment，无 CTA（软引导已经写在配文里）
 
 【锁死 vs 发挥】
@@ -821,10 +824,24 @@ func buildContentOutputSchema(form string) (*llmgateway.OutputSchema, error) {
 		hasCover = false
 	case "moments":
 		bodyProps = map[string]any{
-			"copy":         strProp(),
+			"copy": strProp(),
+			"cards": map[string]any{
+				"type": "array",
+				"items": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"card_title":   strProp(), // 图上文字（大字/一句话）
+						"image_prompt": strProp(), // 只写画面：这张图画什么
+						"ratio":        strProp(),
+					},
+					"required":             []string{"card_title", "image_prompt"},
+					"additionalProperties": false,
+				},
+			},
+			// 兼容旧数据（此前用纯字符串数组）
 			"image_points": map[string]any{"type": "array", "items": strProp()},
 		}
-		bodyRequired = []string{"copy", "image_points"}
+		bodyRequired = []string{"copy", "cards"}
 		hasCover = false
 	default:
 		return nil, fmt.Errorf("unsupported form: %s", form)
