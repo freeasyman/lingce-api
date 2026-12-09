@@ -2,6 +2,9 @@ package content
 
 import (
 	"bytes"
+	"encoding/json"
+	"math"
+	"strings"
 	"context"
 	"fmt"
 	"image"
@@ -14,7 +17,7 @@ import (
 	xdraw "golang.org/x/image/draw"
 )
 
-func (s *Service) composeBrandAssets(ctx context.Context, data []byte, contentType, logoURL, qrURL string) ([]byte, string) {
+func (s *Service) composeBrandAssets(ctx context.Context, tenantID int64, data []byte, contentType, logoURL, qrURL string) ([]byte, string) {
 	if logoURL == "" && qrURL == "" {
 		return data, contentType
 	}
@@ -36,11 +39,27 @@ func (s *Service) composeBrandAssets(ctx context.Context, data []byte, contentTy
 			targetW := minInt(96, width/10)
 			targetH := targetW * logo.Bounds().Dy() / maxInt(1, logo.Bounds().Dx())
 			rect := image.Rect(margin, margin, margin+targetW, margin+targetH)
-			// 自适应底板：左上角底色偏深/偏杂时，先垫一层半透明白，
-			// 保证任何 logo 压上去都看得清（浅底则不加，避免多余色块）。
-			if avgLuminance(dst, rect) < 0.62 {
-				// 半透明白底，保留画面肌理，不像贴一块死白
-				blendWhite(dst, rect.Inset(-6), 0.88)
+			// 对比度判断（不再只看亮度）：
+			// 品牌色常常和 logo 同色系，只看亮度会漏掉"浅 logo 压浅底"的情况。
+			// 对比度 < 3:1 就垫底板，底板取与 logo 反差大的那个颜色。
+			bgLum := avgLuminance(dst, rect)
+			// 深底 + 机构上传过"反白版"logo：优先换用反白版，观感比"白底 + 深 logo"干净
+			if bgLum < 0.45 {
+				if rev := s.reverseLogoURL(ctx, tenantID, logoURL); rev != "" {
+					if revImg, err2 := fetchRemoteImage(ctx, rev); err2 == nil {
+						logo = revImg
+						logoURL = rev
+					}
+				}
+			}
+			logoLum := logoLuminance(logo)
+			if contrastRatio(bgLum, logoLum) < 3.0 {
+				plate := rect.Inset(-6)
+				if logoLum < 0.5 {
+					blendToward(dst, plate, 255, 255, 255, 0.88) // 深 logo → 白底
+				} else {
+					blendToward(dst, plate, 24, 24, 24, 0.80) // 浅 logo → 深底
+				}
 			}
 			xdraw.CatmullRom.Scale(dst, rect, logo, logo.Bounds(), draw.Over, nil)
 		}
@@ -129,4 +148,83 @@ func blendWhite(img *image.RGBA, r image.Rectangle, alpha float64) {
 			}
 		}
 	}
+}
+
+// relativeLuminance 归一化相对亮度（WCAG）：0 黑 ~ 1 白。
+func relativeLuminance(lum float64) float64 {
+	if lum <= 0.03928 {
+		return lum / 12.92
+	}
+	return math.Pow((lum+0.055)/1.055, 2.4)
+}
+
+// contrastRatio WCAG 对比度（1~21）。
+func contrastRatio(a, b float64) float64 {
+	la, lb := relativeLuminance(a), relativeLuminance(b)
+	if la < lb {
+		la, lb = lb, la
+	}
+	return (la + 0.05) / (lb + 0.05)
+}
+
+// logoLuminance logo 自身不透明像素的平均亮度；全透明时按深色处理。
+func logoLuminance(img image.Image) float64 {
+	b := img.Bounds()
+	var sum, n float64
+	for y := b.Min.Y; y < b.Max.Y; y += 2 {
+		for x := b.Min.X; x < b.Max.X; x += 2 {
+			cr, cg, cb, ca := img.At(x, y).RGBA()
+			if ca>>8 < 200 {
+				continue
+			}
+			sum += (0.299*float64(cr>>8) + 0.587*float64(cg>>8) + 0.114*float64(cb>>8)) / 255
+			n++
+		}
+	}
+	if n == 0 {
+		return 0.2
+	}
+	return sum / n
+}
+
+// blendToward 把矩形区域按 alpha 混向指定颜色（保留画面肌理，不像贴一块死色）。
+func blendToward(img *image.RGBA, r image.Rectangle, tr, tg, tb uint8, alpha float64) {
+	r = r.Intersect(img.Bounds())
+	for y := r.Min.Y; y < r.Max.Y; y++ {
+		for x := r.Min.X; x < r.Max.X; x++ {
+			i := img.PixOffset(x, y)
+			img.Pix[i] = uint8(float64(img.Pix[i])*(1-alpha) + float64(tr)*alpha)
+			img.Pix[i+1] = uint8(float64(img.Pix[i+1])*(1-alpha) + float64(tg)*alpha)
+			img.Pix[i+2] = uint8(float64(img.Pix[i+2])*(1-alpha) + float64(tb)*alpha)
+		}
+	}
+}
+
+// reverseLogoURL 在机构品牌素材里找"同用途的反白版 logo"，没有就返回空。
+func (s *Service) reverseLogoURL(ctx context.Context, tenantID int64, current string) string {
+	if s == nil || s.store == nil || tenantID <= 0 {
+		return ""
+	}
+	k, err := s.store.getOrgKnowledge(ctx, tenantID)
+	if err != nil || k == nil || len(k.BrandAssets) == 0 {
+		return ""
+	}
+	var assets []struct {
+		Type  string `json:"type"`
+		URL   string `json:"url"`
+		Shape string `json:"shape"`
+	}
+	if json.Unmarshal(k.BrandAssets, &assets) != nil {
+		return ""
+	}
+	for _, a := range assets {
+		if a.Type != "logo" || a.Shape != "reverse" {
+			continue
+		}
+		if strings.TrimSpace(a.URL) == "" || a.URL == current {
+			continue
+		}
+		return s.publicImageURL(a.URL)
+	}
+	return ""
 }

@@ -126,7 +126,7 @@ func (s *Service) downloadComposeUpload(ctx context.Context, tenantID int64, sou
 		}
 	}
 
-	data, contentType = s.composeBrandAssets(ctx, data, contentType, logoURL, qrURL)
+	data, contentType = s.composeBrandAssets(ctx, tenantID, data, contentType, logoURL, qrURL)
 
 	if s.ossClient == nil {
 		return source, nil
