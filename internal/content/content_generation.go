@@ -389,6 +389,9 @@ facts[] 必须来自简报 facts；quotes[]/golden_quote 必须来自简报 quot
 4. 每个字段都必须出现，没有内容写 null 或 []，不许省略字段。
 5. 只返回一个 JSON 对象，不要解释、不要 markdown 代码块。
 6. 不许在正文或文案里写「// 标题」「// 正文」「---」这类分隔标记，也不许用 markdown 语法。
+7. 画面里不要绘制机构 logo、二维码、医生照片，也不要画它们的占位框或示意框
+   （不要出现写着「机构logo」「机构二维码」「医生照片」的空框、空圆），
+   这些元素由系统在出图后叠加。
 
 【发布包（publish_package）怎么写】
 copy：发布文案，直接能贴到平台描述框里——2~3 句、口语，不重复标题，
@@ -444,22 +447,6 @@ func (s *Service) manualTopicFallbackBrief(ctx context.Context, tenantID, topicI
 }
 
 // brandContext 组装品牌素材注入文本。
-// brandAssetTypeLabel 素材类型的中文名（写进提示词里的说明用）。
-func brandAssetTypeLabel(t string) string {
-	switch t {
-	case "logo":
-		return "机构 logo"
-	case "qr_code":
-		return "机构二维码"
-	case "doctor_photo":
-		return "医生照片"
-	case "env_photo":
-		return "环境照片"
-	default:
-		return t
-	}
-}
-
 func (s *Service) brandContext(ctx context.Context, tenantID int64) string {
 	k, err := s.store.getOrgKnowledge(ctx, tenantID)
 	if err != nil || k == nil || len(k.BrandAssets) == 0 || string(k.BrandAssets) == "{}" || string(k.BrandAssets) == "[]" {
@@ -475,7 +462,9 @@ func (s *Service) brandContext(ctx context.Context, tenantID int64) string {
 		return ""
 	}
 	var b strings.Builder
-	b.WriteString("品牌素材（做视觉时用）：\n")
+	// 只给"视觉能用的"（配色/字体）。机构 logo、二维码、医生照片由系统后置叠加，
+	// 不写进提示词——否则模型会在画面里画一堆占位框（"机构logo""医生照片"）。
+	b.WriteString("品牌视觉（只作风格参考）：\n")
 	for _, a := range assets {
 		label := strings.TrimSpace(a.Label)
 		switch a.Type {
@@ -488,15 +477,7 @@ func (s *Service) brandContext(ctx context.Context, tenantID int64) string {
 				b.WriteString(fmt.Sprintf("- 字体：%s（%s）\n", a.Value, label))
 			}
 		default:
-			// 图片类素材（logo/二维码/医生照片/环境照片）只给"有什么"，
-			// 不把私有 OSS 链接写进提示词——模型用不到链接，反而会照抄进文案。
-			if label != "" || a.URL != "" {
-				name := label
-				if name == "" {
-					name = a.Type
-				}
-				b.WriteString(fmt.Sprintf("- 品牌图片：%s（%s）\n", name, brandAssetTypeLabel(a.Type)))
-			}
+			// 图片类素材一律跳过：它们不参与生成，由系统在出图后叠加。
 		}
 	}
 	return strings.TrimSpace(b.String())

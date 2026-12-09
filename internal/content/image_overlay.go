@@ -27,6 +27,10 @@ func (s *Service) composeBrandAssets(ctx context.Context, data []byte, contentTy
 	width := dst.Bounds().Dx()
 	margin := maxInt(18, width/50)
 
+	// logo / 二维码通常是私有桶素材：先换成可公网抓取的签名地址，
+	// 否则 fetchRemoteImage 会 403，叠加静默失败（海报上看不到 logo/二维码）。
+	logoURL = s.publicImageURL(logoURL)
+	qrURL = s.publicImageURL(qrURL)
 	if logoURL != "" {
 		if logo, err := fetchRemoteImage(ctx, logoURL); err == nil {
 			targetW := minInt(96, width/10)
