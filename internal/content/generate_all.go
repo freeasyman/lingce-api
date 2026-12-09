@@ -22,6 +22,8 @@ type GenerateAllRequest struct {
 	ColorCode      string `json:"color_code,omitempty"`
 	LayoutCode     string `json:"layout_code,omitempty"`
 	ReferenceImage string `json:"reference_image,omitempty"`
+	// 医生形象位置：right/left/corner；空=不放医生
+	DoctorPosition string `json:"doctor_position,omitempty"`
 	LogoURL        string `json:"logo_url,omitempty"`
 	QRURL          string `json:"qr_url,omitempty"`
 }
@@ -100,7 +102,7 @@ func (s *Service) runGenerateAll(ctx context.Context, tenantID, contentID int64,
 		pr, err := s.BuildStylePrompts(ctx, tenantID, StylePromptsRequest{
 			Form: form, TopicID: req.TopicID, Copy: copyRaw,
 			StyleCode: plan.StyleCode, ColorCode: plan.ColorCode, LayoutCode: plan.LayoutCode,
-			Count: promptCount,
+			Count: promptCount, DoctorPosition: req.DoctorPosition,
 		})
 		if err != nil {
 			fail("prompts", err)
@@ -154,12 +156,6 @@ func (s *Service) runGenerateAll(ctx context.Context, tenantID, contentID int64,
 		}
 	}
 	slog.Info("generate-all images started", "tenant_id", tenantID, "content_id", contentID, "count", len(prompts), "style", plan.StyleCode)
-	// 海报 + 有参考图（医生照片）：明确要求照着参考照片画人像，别画占位框
-	if form == "poster" && strings.TrimSpace(refURL) != "" {
-		for i := range prompts {
-			prompts[i] = prompts[i] + "\n画面中请画一位医生（严格按参考照片的五官、发型与气质重画成插画），不要画成占位框、空圆或示意图标。"
-		}
-	}
 	s.generateImagesAsyncWithSizes(ctx, tenantID, contentID, prompts, refURL, req.LogoURL, req.QRURL, size, sizes, "running")
 }
 

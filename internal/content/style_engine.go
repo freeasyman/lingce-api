@@ -128,6 +128,8 @@ type StylePromptsRequest struct {
 	ColorCode  string          `json:"color_code"`
 	LayoutCode string          `json:"layout_code"`
 	Count      int             `json:"count"`
+	// 医生形象要求：right=右侧半身像 left=左侧半身像 corner=右下角头像；空=不放医生
+	DoctorPosition string `json:"doctor_position,omitempty"`
 }
 
 // StylePromptsResult 逐图提示词结果。
@@ -755,6 +757,14 @@ func (s *Service) BuildStylePrompts(ctx context.Context, tenantID int64, req Sty
 		return nil, fmt.Errorf("style prompts returned empty")
 	}
 	prompts = s.normalizePrompts(prompts, style, form, layout)
+	// 医生形象版面要求：海报/图文/朋友圈共用；位置三档由前端选
+	if form == "poster" || form == "graphic" || form == "moments" {
+		if block := doctorPlacementBlock(req.DoctorPosition); block != "" {
+			for i := range prompts {
+				prompts[i] = prompts[i] + "\n" + block
+			}
+		}
+	}
 
 	needRef := style.NeedRef
 	refURL := ""
@@ -1031,4 +1041,23 @@ func (s *Service) LoadStyleCatalog(ctx context.Context, tenantID int64) (*StyleC
 		res.Colors = append(res.Colors, StyleCatalogItem{Code: c.Code, Name: c.Name, NameEN: c.NameEN, ImageURL: s.styleRefURL(ctx, &c), Motto: c.Motto})
 	}
 	return res, nil
+}
+
+// doctorPlacementBlock 医生形象的版面控制提示词（位置三档）。
+// 参考图在提示词之外由调用方传；这段只管"放哪、多大、什么姿态"。
+func doctorPlacementBlock(position string) string {
+	pos := strings.TrimSpace(position)
+	if pos == "" || pos == "none" {
+		return ""
+	}
+	// 共通头：按照片重画、禁占位框（与参考图联动）
+	head := "画面中放一位医生（严格按照参考照片的五官、发型与气质重画成本画风的插画，不是照片滤镜；不要画成占位框、空圆、剪影或图标）："
+	switch pos {
+	case "left":
+		return head + "医生放在画面左侧 1/3 竖带内，人物总高度占画面高度的 58%~65%，宽度不超过画面宽度的 1/3，头顶到画面上边留 8% 空白，截取位置在大腿中部（不要在脖子、腰、膝盖关节处截断）；医生面朝右、看向右侧的标题与正文区，表情温和可信；穿白大褂；人物与文字互不重叠。"
+	case "corner":
+		return head + "医生以头像形式放在画面右下角：头像为正方形，边长约占画面宽度的 22%，距离右边缘与下边缘各留 4% 空白；面带微笑看向镜头；头像下方不要画姓名条（姓名由系统叠加）。"
+	default: // right
+		return head + "医生放在画面右侧 1/3 竖带内，人物总高度占画面高度的 58%~65%，宽度不超过画面宽度的 1/3，头顶到画面上边留 8% 空白，截取位置在大腿中部（不要在脖子、腰、膝盖关节处截断）；医生面朝左、看向左侧的标题与正文区，表情温和可信；穿白大褂；人物与文字互不重叠。"
+	}
 }
