@@ -266,14 +266,14 @@ func hexToRGB(h string) (float64, float64, float64) {
 
 // resolveBrandColorCode 解析 "brand:<idx>:<shift>"，返回展示名/色值/描述。
 // shift: -1 浅一点 / 0 标准 / +1 深一点（明度 ±8%，色相与饱和度不变）。
-func (s *Service) resolveBrandColorCode(ctx context.Context, tenantID int64, code string) (name, hex, desc string, ok bool) {
+func (s *Service) resolveBrandColorName(ctx context.Context, tenantID int64, code string) (name string, ok bool) {
 	parts := strings.Split(strings.TrimPrefix(code, "brand:"), ":")
 	if len(parts) == 0 {
-		return "", "", "", false
+		return "", false
 	}
 	idx, err := strconv.Atoi(parts[0])
 	if err != nil {
-		return "", "", "", false
+		return "", false
 	}
 	shift := 0
 	if len(parts) > 1 {
@@ -283,18 +283,17 @@ func (s *Service) resolveBrandColorCode(ctx context.Context, tenantID int64, cod
 	}
 	p := s.orgBrandPalette(ctx, tenantID)
 	if p == nil || idx < 0 || idx >= len(p.Colors) {
-		return "", "", "", false
+		return "", false
 	}
 	base := p.Colors[idx]
 	r, g, b := hexToRGB(base.Hex)
-	h, sat, l := rgbToHSL(r, g, b)
+	h, _, l := rgbToHSL(r, g, b)
 	switch {
 	case shift < 0:
 		l = math.Min(0.88, l+0.08)
 	case shift > 0:
 		l = math.Max(0.10, l-0.08)
 	}
-	hex = hslToHex(h, sat, l)
 	word := ""
 	switch {
 	case shift < 0:
@@ -302,9 +301,10 @@ func (s *Service) resolveBrandColorCode(ctx context.Context, tenantID int64, cod
 	case shift > 0:
 		word = "深"
 	}
-	name = word + base.Name // 浅品牌主色 / 深品牌主色
-	desc = fmt.Sprintf("%s低饱和%s", spanWord(shift), hueWord(h))
-	return name, hex, desc, true
+	// 提示词里只用简短中文色名（深紫 / 浅紫 / 紫）：
+	// 写 hex 或长描述会被模型当成"图上文字"渲染，导致标题乱码。
+	name = word + hueWord(h)
+	return name, true
 }
 
 func spanWord(shift int) string {
@@ -330,9 +330,9 @@ func hueWord(h float64) string {
 		return "绿"
 	case h < 200:
 		return "青"
-	case h < 255:
+	case h < 245:
 		return "蓝"
-	case h < 300:
+	case h < 295:
 		return "紫"
 	default:
 		return "品红"

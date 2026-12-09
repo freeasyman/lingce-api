@@ -709,15 +709,14 @@ func (s *Service) BuildStylePrompts(ctx context.Context, tenantID int64, req Sty
 	var color *StyleCandidate
 	colorLabelText := ""
 	brandColorName := ""
-	brandColorHex := ""
 	if strings.HasPrefix(strings.TrimSpace(req.ColorCode), "brand:") {
 		// 品牌色：从机构 logo 提取 + 明度微调（浅/标准/深）
-		name, hex, desc, ok := s.resolveBrandColorCode(ctx, tenantID, req.ColorCode)
+		name, ok := s.resolveBrandColorName(ctx, tenantID, req.ColorCode)
 		if !ok {
 			return nil, NewBizError("color_not_found", "品牌色已经不可用，请重新提取")
 		}
-		brandColorName, brandColorHex = name, hex
-		colorLabelText = fmt.Sprintf("%s %s（%s）", name, hex, desc)
+		brandColorName = name
+		colorLabelText = name
 	} else if strings.TrimSpace(req.ColorCode) != "" {
 		color = resolveColorCandidate(colors, req.ColorCode, "")
 		if color == nil {
@@ -779,13 +778,11 @@ func (s *Service) BuildStylePrompts(ctx context.Context, tenantID int64, req Sty
 	}
 	// 品牌色：模型常把主题色改写成自己的说法并丢掉色值，
 	// 这里强制把「主题色：…」一句换回我们给出的名称 + hex + 描述。
-	if brandColorHex != "" {
-		area := brandAreaFromCode(req.ColorCode)
+	if brandColorName != "" {
+		// 品牌色走与预设配色完全相同的路径：只把「主题色：…」换成简短中文色名，
+		// 不额外追加任何段落（附加约束会挤占模型注意力，导致图上文字乱码）。
 		for i := range prompts {
 			prompts[i] = enforceColorLabel(prompts[i], colorLabelText)
-			// 品牌色：按"面积档"控制占比，并禁止整张晕染。
-			// 只对品牌色生效，各套预设配色的样张已校准，不去改它们。
-			prompts[i] = prompts[i] + "\n" + brandFlatColorBlock(area)
 		}
 	}
 	// 医生形象版面要求：海报/图文/朋友圈共用；位置三档由前端选
