@@ -1103,7 +1103,8 @@ func overlaySafeAreaBlock() string {
 	return "画面左上角约 15% 宽 × 10% 高的区域，后期会被系统叠加机构 logo；" +
 		"注意：不要在画面里画任何 logo、图标、文字或占位框（这些由系统添加）。" +
 		"为了让叠加后的 logo 清晰好看，请让这块区域保持简洁：低对比、柔和过渡" +
-		"（不得出现明显色块边界），或与背景同色的自然留白，避免复杂纹理、主体人物、文字和强烈明暗交界。"
+		"（不得出现明显色块边界），或与背景同色的自然留白，避免复杂纹理、主体人物、文字和强烈明暗交界。" +
+		"画面上的文字必须与所在底色反差明显（深底用浅色字、浅底用深色字），确保清晰可读。"
 }
 
 // firstNonEmpty 取第一个非空字符串。
@@ -1139,11 +1140,11 @@ func enforceColorLabel(prompt, label string) string {
 func brandAreaFromCode(code string) int {
 	parts := strings.Split(strings.TrimPrefix(strings.TrimSpace(code), "brand:"), ":")
 	if len(parts) < 3 {
-		return 0 // 默认主色
+		return 1 // 默认中等：保证有品牌色，但不会把整张图压成深底
 	}
 	v, err := strconv.Atoi(parts[2])
 	if err != nil || v < 0 || v > 2 {
-		return 0
+		return 1
 	}
 	return v
 }
