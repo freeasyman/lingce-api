@@ -88,6 +88,8 @@ type StyleCatalogItem struct {
 	ImageURL string `json:"image_url,omitempty"`
 	NeedRef  bool   `json:"need_ref,omitempty"`
 	Motto    string `json:"motto,omitempty"`
+	// SolidBg 这套画风能否做大面积实色底（品牌色"主色档"用）。
+	SolidBg bool `json:"solid_bg,omitempty"`
 }
 
 // StylePlan 一套样式组合。
@@ -1064,7 +1066,7 @@ func (s *Service) LoadStyleCatalog(ctx context.Context, tenantID int64) (*StyleC
 	styles, layouts, colors := splitCandidates(all)
 	res := newStyleCatalog(true)
 	for _, c := range styles {
-		res.Styles = append(res.Styles, StyleCatalogItem{Code: c.Code, Name: c.Name, NameEN: c.NameEN, Group: c.Group, ImageURL: s.styleRefURL(ctx, &c), NeedRef: c.NeedRef})
+		res.Styles = append(res.Styles, StyleCatalogItem{Code: c.Code, Name: c.Name, NameEN: c.NameEN, Group: c.Group, ImageURL: s.styleRefURL(ctx, &c), NeedRef: c.NeedRef, SolidBg: styleSupportsSolidBg(c.Name, c.Traits)})
 	}
 	for _, c := range layouts {
 		res.Layouts = append(res.Layouts, StyleCatalogItem{Code: c.Code, Name: c.Name, NameEN: c.NameEN, ImageURL: s.styleRefURL(ctx, &c)})
@@ -1163,4 +1165,26 @@ func brandFlatColorBlock(area int) string {
 	default: // 点缀：小面积
 		return base + "品牌色只用于小面积细节（图标、线条、局部色块），画面整体以浅色为主。"
 	}
+}
+
+// styleSupportsSolidBg 判断这套画风能不能撑住"大面积实色底"（品牌色主色档）。
+//
+// 依据画风名与特征里的关键词：
+//   平涂/扁平/平面色块/海报/版画/色块 → 能（这类画风本来就是硬边色块）
+//   水彩/粉彩/留白/线稿/白底/水墨/绘本 → 不能（美学依赖浅底与呼吸感）
+func styleSupportsSolidBg(name, traits string) bool {
+	text := name + " " + traits
+	good := []string{"平涂", "扁平", "平面色块", "色块", "海报", "版画", "几何构成", "剪纸"}
+	bad := []string{"水彩", "粉彩", "水粉", "留白", "线稿", "线描", "白底", "水墨", "绘本", "淡彩", "速写", "铅笔", "摄影", "肖像"}
+	for _, k := range bad {
+		if strings.Contains(text, k) {
+			return false
+		}
+	}
+	for _, k := range good {
+		if strings.Contains(text, k) {
+			return true
+		}
+	}
+	return false
 }
