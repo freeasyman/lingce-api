@@ -138,6 +138,26 @@ func (s *Store) InsertGrantLedgerTx(ctx context.Context, tx pgx.Tx, tenantID int
 	return nil
 }
 
+// insertGrantLedgerIdempotentSQL 写带幂等键的发放流水：键已存在时什么都不写，
+// 由 RowsAffected 判断本次是否真正插入（插入成功才允许加额度）。
+const insertGrantLedgerIdempotentSQL = `
+INSERT INTO entitlement_ledger
+    (tenant_id, product_code, unit, type, amount, source, reason, idempotency_key, operator)
+VALUES ($1, $2, $3, 'grant', $4::numeric, $5, $6, $7, $8)
+ON CONFLICT DO NOTHING`
+
+// InsertGrantLedgerIdempotentTx 写一条带幂等键的发放流水（grant）。
+// 幂等键已存在时不写并返回 false，调用方据此跳过额度写入，避免重复发放。
+func (s *Store) InsertGrantLedgerIdempotentTx(ctx context.Context, tx pgx.Tx, tenantID int64, productCode, unit string,
+	amount Decimal, source, reason, key, operator string) (bool, error) {
+	tag, err := tx.Exec(ctx, insertGrantLedgerIdempotentSQL,
+		tenantID, productCode, unit, amount.String(), source, reason, key, operator)
+	if err != nil {
+		return false, fmt.Errorf("insert idempotent grant ledger %s/%s: %w", productCode, unit, err)
+	}
+	return tag.RowsAffected() > 0, nil
+}
+
 // InsertUsageLedgerTx 写一条扣减流水（usage，amount 为负数；续期清理试用额度用）。
 func (s *Store) InsertUsageLedgerTx(ctx context.Context, tx pgx.Tx, tenantID int64, productCode, unit string,
 	amount Decimal, source, reason string, operator string) error {

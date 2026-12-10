@@ -309,6 +309,15 @@ func (f *smokeFlow) run() {
 	// ---------- 12. 到期清零 ----------
 	f.section("到期清零：服务期到期后清空全部额度并写 expired 流水")
 	setSubscriptionExpiredOn(f.t, f.ctx, f.pool, f.tenantID, "CURRENT_DATE - 1")
+	// 主线的到期任务按合同行（subscription_periods）选人；冒烟租户走旧链路没有合同行，
+	// 这里补一条与旧订阅同口径、到期日已过的 active 合同行。
+	if _, err := f.pool.Exec(f.ctx, `
+INSERT INTO subscription_periods (tenant_id, started_on, expired_on, status, source, contract_type)
+VALUES ($1, CURRENT_DATE - 400, CURRENT_DATE - 1, 'active', 'legacy_subscription', 'formal')
+ON CONFLICT (tenant_id) WHERE status = 'active' AND contract_type IN ('formal', 'trial')
+DO UPDATE SET expired_on = EXCLUDED.expired_on, status = 'active'`, f.tenantID); err != nil {
+		t.Fatalf("补合同行失败: %v", err)
+	}
 	processed, err := f.svc.ExpireDueSubscriptions(f.ctx)
 	if err != nil {
 		t.Fatalf("到期处理失败: %v", err)
@@ -318,11 +327,11 @@ func (f *smokeFlow) run() {
 	}
 	f.expectEntitlement("hour", billing.QuotaTypeOfficial, "0", "0", "0", "0", "cleared")
 	f.expectEntitlement("record", billing.QuotaTypeOfficial, "0", "0", "0", "0", "cleared")
-	var subscriptionStatus string
-	if err := f.pool.QueryRow(f.ctx, `SELECT status FROM tenant_subscriptions WHERE tenant_id=$1`, f.tenantID).Scan(&subscriptionStatus); err != nil {
-		t.Fatalf("读取订阅状态失败: %v", err)
+	var periodStatus string
+	if err := f.pool.QueryRow(f.ctx, `SELECT status FROM subscription_periods WHERE tenant_id=$1`, f.tenantID).Scan(&periodStatus); err != nil {
+		t.Fatalf("读取合同状态失败: %v", err)
 	}
-	f.expectEqual("订阅状态=expired", "expired", subscriptionStatus)
+	f.expectEqual("合同状态=expired", "expired", periodStatus)
 	f.expectLedgerContains([]ledgerRow{
 		{Unit: "hour", Type: "usage", Amount: "-10", Source: "expired"},
 		{Unit: "record", Type: "usage", Amount: "-5", Source: "expired"},
@@ -653,6 +662,7 @@ func cleanupSmokeTenant(t *testing.T, pool *pgxpool.Pool, tenantID int64) {
 		`DELETE FROM entitlement_ledger WHERE tenant_id=$1`,
 		`DELETE FROM product_entitlements WHERE tenant_id=$1`,
 		`DELETE FROM billing_orders WHERE tenant_id=$1`,
+		`DELETE FROM subscription_periods WHERE tenant_id=$1`,
 		`DELETE FROM tenant_subscription_events WHERE tenant_id=$1`,
 		`DELETE FROM tenant_subscriptions WHERE tenant_id=$1`,
 		`DELETE FROM tenants WHERE id=$1`,

@@ -84,7 +84,7 @@ FROM information_schema.tables
 WHERE table_schema = 'public'
   AND table_name IN ('tenant_ownerships','subscription_periods','billing_payments',
                      'billing_payment_allocations','billing_industry_dict',
-                     'billing_department_dict','tenant_departments','billing_bundles')`).Scan(&tables); err != nil {
+                     'organization_department_dict','tenant_departments','billing_bundles')`).Scan(&tables); err != nil {
 		t.Fatalf("检查新增表失败: %v", err)
 	}
 	if tables != 8 {
@@ -94,7 +94,7 @@ WHERE table_schema = 'public'
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM billing_industry_dict`).Scan(&industries); err != nil {
 		t.Fatalf("检查行业字典失败: %v", err)
 	}
-	if err := pool.QueryRow(ctx, `SELECT count(*) FROM billing_department_dict`).Scan(&departments); err != nil {
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM organization_department_dict`).Scan(&departments); err != nil {
 		t.Fatalf("检查科室字典失败: %v", err)
 	}
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM billing_bundles`).Scan(&bundles); err != nil {
@@ -267,8 +267,9 @@ INSERT INTO ops_organizations (name, type, status) VALUES ($1, 'agency', 'active
 	if institution.Legal != "测试口腔门诊有限公司" {
 		t.Fatalf("机构全称未落库: %q", institution.Legal)
 	}
-	if strings.Join(institution.Departments, ",") != "口腔科,咨询客服" {
-		t.Fatalf("涉及科室不对: %v", institution.Departments)
+	// 建档不自动挂科室（涉及科室走「编辑」流程的 departmentIds 全量替换）。
+	if len(institution.Departments) != 0 {
+		t.Fatalf("建档不应自动挂科室: %v", institution.Departments)
 	}
 	if institution.Channel != channelName || institution.Sales != salesName {
 		t.Fatalf("归属不对: channel=%q sales=%q", institution.Channel, institution.Sales)
@@ -363,19 +364,17 @@ WHERE tenant_id = $1 AND status = 'active'`, institution.ID).Scan(&periodStatus,
 	if periodStatus != "active" || periodEnd != endDate {
 		t.Fatalf("服务期不对: status=%s end=%s", periodStatus, periodEnd)
 	}
+	// 两套分开后，开通只写合同表与额度，不再同步 tenant_subscriptions / tenants.valid_to（老产品数据）。
+	var legacySubCount int
 	if err := env.pool.QueryRow(ctx, `
-SELECT to_char(expired_on,'YYYY-MM-DD') FROM tenant_subscriptions WHERE tenant_id = $1`, institution.ID).Scan(&subscriptionEnd); err != nil {
+SELECT count(*) FROM tenant_subscriptions WHERE tenant_id = $1`, institution.ID).Scan(&legacySubCount); err != nil {
 		t.Fatalf("读取 tenant_subscriptions 失败: %v", err)
 	}
-	if subscriptionEnd != endDate {
-		t.Fatalf("tenant_subscriptions 未同步: %s", subscriptionEnd)
+	if legacySubCount != 0 {
+		t.Fatalf("开通不应写 tenant_subscriptions，实际 %d 行", legacySubCount)
 	}
-	if err := env.pool.QueryRow(ctx, `SELECT to_char(valid_to,'YYYY-MM-DD') FROM tenants WHERE id = $1`, institution.ID).Scan(&validTo); err != nil {
-		t.Fatalf("读取 tenants.valid_to 失败: %v", err)
-	}
-	if validTo != endDate {
-		t.Fatalf("tenants.valid_to 未同步: %s", validTo)
-	}
+	_ = subscriptionEnd
+	_ = validTo
 
 	// 4. 加量：yingke × 2 包（+160 小时），生成应收 3000
 	afterIncrement, err := env.svc.AddIncrement(ctx, institution.ID, billing.IncrementRequest{Code: "yingke", Packs: 2}, env.adminID)
@@ -541,7 +540,12 @@ INSERT INTO ops_organizations (name, type, status) VALUES ($1, 'agency', 'active
 		t.Fatalf("关闭后 effectiveTo 不应为空: %+v", closed)
 	}
 
-	// 关错能改：手工补录服务期（active 会关闭旧的 active）并同步租户有效期
+	// 关错能改：手工补录服务期（active 会关闭旧的 active）。
+	// 两套分开后服务期只写合同表，不再同步 tenants.valid_to（老产品数据）。
+	validToBefore, err := tenantValidTo(ctx, env.pool, institution.ID)
+	if err != nil {
+		t.Fatalf("读取租户有效期失败: %v", err)
+	}
 	start := time.Now().Format("2006-01-02")
 	end := time.Now().AddDate(1, 0, -1).Format("2006-01-02")
 	period, err := env.svc.CreateSubscriptionPeriod(ctx, institution.ID, billing.SubscriptionPeriodPayload{
@@ -553,12 +557,12 @@ INSERT INTO ops_organizations (name, type, status) VALUES ($1, 'agency', 'active
 	if period.Status != "active" || period.ExpiredOn != end {
 		t.Fatalf("服务期落库不对: %+v", period)
 	}
-	var validTo string
-	if err := env.pool.QueryRow(ctx, `SELECT to_char(valid_to,'YYYY-MM-DD') FROM tenants WHERE id = $1`, institution.ID).Scan(&validTo); err != nil {
+	validToAfter, err := tenantValidTo(ctx, env.pool, institution.ID)
+	if err != nil {
 		t.Fatalf("读取租户有效期失败: %v", err)
 	}
-	if validTo != end {
-		t.Fatalf("手工服务期未同步 tenants.valid_to: %s", validTo)
+	if validToAfter != validToBefore {
+		t.Fatalf("手工服务期不应改 tenants.valid_to: %s -> %s", validToBefore, validToAfter)
 	}
 
 	// 调整服务期到期日
@@ -837,4 +841,16 @@ RETURNING id`, "他组织运营-"+env.suffix, env.nextPhone("19"), otherOrgID).S
 	if otherList.Total != 1 || otherList.Items[0].ID != own.ID {
 		t.Fatalf("他组织账号应只看到自己名下 1 条，实际 %+v", otherList.Items)
 	}
+}
+
+// tenantValidTo 读 tenants.valid_to（YYYY-MM-DD 文本；NULL 返回空串）。
+func tenantValidTo(ctx context.Context, pool *pgxpool.Pool, tenantID int64) (string, error) {
+	var raw *string
+	if err := pool.QueryRow(ctx, `SELECT to_char(valid_to,'YYYY-MM-DD') FROM tenants WHERE id = $1`, tenantID).Scan(&raw); err != nil {
+		return "", err
+	}
+	if raw == nil {
+		return "", nil
+	}
+	return *raw, nil
 }

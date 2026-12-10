@@ -34,6 +34,8 @@ const (
 	LedgerSourcePurchase = "purchase"
 	LedgerSourceGift     = "gift"
 	LedgerSourceTrial    = "trial"
+	// LedgerSourceLegacyMigration 是存量迁移发放流水的来源（不建订单、金额 0）。
+	LedgerSourceLegacyMigration = "legacy_migration"
 )
 
 // OrderTypes 是录单支持的全部订单类型。

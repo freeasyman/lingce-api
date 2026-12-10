@@ -52,6 +52,12 @@ func (s *DocumentService) Generate(ctx context.Context, tenantID, adminID int64,
 		return nil, err
 	}
 
+	// 数据权限最先校验：幂等命中直接返回已有函的路径也不能绕过权限，
+	// 否则别的渠道账号可以通过「生成」探到其它机构的文档记录。
+	if err := s.institutions.requireTenantAccess(ctx, tenantID, adminID); err != nil {
+		return nil, err
+	}
+
 	// 幂等：一次开通只对应一份函。同机构同类型已生成过 → 直接返回已有的那份。
 	existingDocs, err := s.store.ListDocumentsByTenant(ctx, tenantID)
 	if err != nil {

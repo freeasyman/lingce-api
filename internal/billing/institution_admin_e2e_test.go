@@ -40,28 +40,6 @@ func (e *billingTestEnv) cleanupInstitutionArtifacts() {
 	})
 }
 
-// departmentIDsFor 按名称取科室字典 id。
-func (e *billingTestEnv) departmentIDsFor(names ...string) []int64 {
-	e.t.Helper()
-	rows, err := e.pool.Query(e.ctx, `SELECT id FROM billing_department_dict WHERE name = ANY($1)`, names)
-	if err != nil {
-		e.t.Fatalf("查询科室字典失败: %v", err)
-	}
-	defer rows.Close()
-	ids := make([]int64, 0, len(names))
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			e.t.Fatalf("扫描科室 id 失败: %v", err)
-		}
-		ids = append(ids, id)
-	}
-	if len(ids) != len(names) {
-		e.t.Fatalf("科室字典缺失：期望 %d 个，实际 %d", len(names), len(ids))
-	}
-	return ids
-}
-
 // tenantAdminRow 读一条员工管理员的关键列（绕过 service 校验落库结果）。
 func (e *billingTestEnv) tenantAdminRow(adminID int64) (name, phone, email, passwordHash string, isActive, isPrimary bool, sessionVersion int) {
 	e.t.Helper()
@@ -103,7 +81,6 @@ SELECT code, billing_mode, account_mode FROM tenants WHERE id = $1`, institution
 	contactEmail := "edit@example.com"
 	provinceCode, cityCode, districtCode := "320000", "320100", "320102"
 	customerType := "group"
-	departmentIDs := env.departmentIDsFor("眼科", "咨询客服")
 
 	updated, err := env.svc.UpdateInstitution(ctx, institution.ID, billing.UpdateInstitutionRequest{
 		Name:          &name,
@@ -116,7 +93,6 @@ SELECT code, billing_mode, account_mode FROM tenants WHERE id = $1`, institution
 		ProvinceCode:  &provinceCode,
 		CityCode:      &cityCode,
 		DistrictCode:  &districtCode,
-		DepartmentIDs: &departmentIDs,
 		CustomerType:  &customerType,
 	}, env.adminID)
 	if err != nil {
@@ -131,9 +107,6 @@ SELECT code, billing_mode, account_mode FROM tenants WHERE id = $1`, institution
 	}
 	if updated.Region.Province != provinceCode || updated.Region.City != cityCode || updated.Region.District != districtCode {
 		t.Fatalf("省市区未生效: %+v", updated.Region)
-	}
-	if got := strings.Join(updated.Departments, ","); !strings.Contains(got, "眼科") || !strings.Contains(got, "咨询客服") {
-		t.Fatalf("涉及科室未全量替换: %v", updated.Departments)
 	}
 
 	// 落库校验：code / billing_mode / account_mode 不可变；customer_type 已更新。
@@ -150,14 +123,6 @@ FROM tenants WHERE id = $1`, institution.ID).
 	}
 	if storedLegal != legalName || storedCustomerType != customerType {
 		t.Fatalf("计费档案列未落库: legal=%q customer_type=%q", storedLegal, storedCustomerType)
-	}
-
-	var departmentCount int
-	if err := env.pool.QueryRow(ctx, `SELECT COUNT(*) FROM tenant_departments WHERE tenant_id = $1`, institution.ID).Scan(&departmentCount); err != nil {
-		t.Fatalf("统计科室失败: %v", err)
-	}
-	if departmentCount != len(departmentIDs) {
-		t.Fatalf("tenant_departments 应全量替换为 %d 条，实际 %d", len(departmentIDs), departmentCount)
 	}
 
 	// 变更日志已写（actor=运营账号，target=机构）。
@@ -182,11 +147,7 @@ WHERE tenant_id = $1 AND action_code = 'institution.update' AND object_type = 'i
 		}
 	}
 
-	// 科室不存在 -> 400。
-	badDepartmentIDs := []int64{999999999}
-	if _, err := env.svc.UpdateInstitution(ctx, institution.ID, billing.UpdateInstitutionRequest{DepartmentIDs: &badDepartmentIDs}, env.adminID); err == nil {
-		t.Fatalf("不存在的科室应被拒绝")
-	}
+	// 科室已改由机构端独立维护，编辑档案不再写科室（DepartmentIDs 只进变更日志，不校验）。
 
 	// 手机号冲突 -> 409（ConflictError 携带可读提示）。
 	other := env.createInstitution("撞号门诊", "口腔", []string{"口腔科"}, channelName, salesName)

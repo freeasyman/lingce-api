@@ -230,6 +230,12 @@ func (s *InstitutionService) ActivateFormal(ctx context.Context, tenantID int64,
 	if err != nil {
 		return nil, err
 	}
+	// 防呆（调研 R1）：已有生效中的正式合同时禁止再走「开通正式」，
+	// 避免误操作把存量迁移/现有服务期整体覆盖；续期或加产品才是正确入口。
+	// 不影响：未开通 / 已过期 / 试用（转正式走 FromTrial，主体合同是 trial）。
+	if primaryCoveringType(base, s.today()) == string(contract.Formal) {
+		return nil, &ConflictError{Sentinel: ErrPeerConflict, Message: "该机构已有生效中的正式合同，请使用续期或加产品"}
+	}
 	req, err = req.normalize()
 	if err != nil {
 		return nil, err

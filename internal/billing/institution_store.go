@@ -241,6 +241,100 @@ func (s *Store) GetInstitutionBase(ctx context.Context, tenantID int64) (institu
 	return item, nil
 }
 
+// legacySubscriptionRow 是旧系统订阅的一行（起止日已按缺列回退取到）。
+type legacySubscriptionRow struct {
+	StartedOn string
+	ExpiredOn string
+}
+
+// GetLegacySubscriptionRow 读旧系统订阅的最新一行：
+// tenant_subscriptions.started_on/expired_on，缺列回退 start_date/end_date，
+// 再回退 tenants.valid_from/valid_to（与迁移 20261112_006 的回填口径一致）。
+// 旧口径列在部分环境不存在，因此先查 information_schema 再拼 COALESCE 表达式。
+// 没有订阅行返回 (nil, nil)。
+func (s *Store) GetLegacySubscriptionRow(ctx context.Context, tenantID int64) (*legacySubscriptionRow, error) {
+	startExpr, endExpr, err := s.legacySubscriptionDateExprs(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if startExpr == "" || endExpr == "" {
+		return nil, nil
+	}
+	query := fmt.Sprintf(`
+SELECT to_char(COALESCE(%s), 'YYYY-MM-DD'),
+       to_char(COALESCE(%s), 'YYYY-MM-DD')
+FROM tenant_subscriptions s
+JOIN tenants t ON t.id = s.tenant_id
+WHERE s.tenant_id = $1
+ORDER BY s.created_at DESC NULLS LAST, s.id DESC
+LIMIT 1`, startExpr, endExpr)
+	var (
+		row       legacySubscriptionRow
+		startedOn *string
+		expiredOn *string
+	)
+	err = s.pool.QueryRow(ctx, query, tenantID).Scan(&startedOn, &expiredOn)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get legacy subscription: %w", err)
+	}
+	if startedOn != nil {
+		row.StartedOn = *startedOn
+	}
+	if expiredOn != nil {
+		row.ExpiredOn = *expiredOn
+	}
+	return &row, nil
+}
+
+// legacySubscriptionDateExprs 按库里实际存在的列拼出旧订阅起止日的 COALESCE 表达式。
+func (s *Store) legacySubscriptionDateExprs(ctx context.Context) (string, string, error) {
+	rows, err := s.pool.Query(ctx, `
+SELECT table_name, column_name
+FROM information_schema.columns
+WHERE table_schema = 'public'
+  AND table_name IN ('tenant_subscriptions', 'tenants')
+  AND column_name IN ('started_on', 'start_date', 'expired_on', 'end_date', 'valid_from', 'valid_to')`)
+	if err != nil {
+		return "", "", fmt.Errorf("inspect legacy subscription columns: %w", err)
+	}
+	defer rows.Close()
+	has := map[string]bool{}
+	for rows.Next() {
+		var table, column string
+		if err := rows.Scan(&table, &column); err != nil {
+			return "", "", fmt.Errorf("scan legacy subscription column: %w", err)
+		}
+		has[table+"."+column] = true
+	}
+	if err := rows.Err(); err != nil {
+		return "", "", fmt.Errorf("iterate legacy subscription columns: %w", err)
+	}
+	candidates := func(primary, secondary, tenantFallback string) []string {
+		exprs := make([]string, 0, 3)
+		if has["tenant_subscriptions."+primary] {
+			exprs = append(exprs, "s."+primary+"::date")
+		}
+		if has["tenant_subscriptions."+secondary] {
+			exprs = append(exprs, "s."+secondary+"::date")
+		}
+		if has["tenants."+tenantFallback] {
+			exprs = append(exprs, "t."+tenantFallback+"::date")
+		}
+		return exprs
+	}
+	join := func(exprs []string) string {
+		if len(exprs) == 0 {
+			return ""
+		}
+		return strings.Join(exprs, ", ")
+	}
+	return join(candidates("started_on", "start_date", "valid_from")),
+		join(candidates("expired_on", "end_date", "valid_to")), nil
+}
+
 // scanInstitutionBase 统一解析基础行（列表与详情共用）。
 func scanInstitutionBase(scan func(dest ...any) error) (institutionBaseRow, error) {
 	var (

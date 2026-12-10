@@ -50,6 +50,8 @@ const (
 	PeriodSourceTrial      = "trial"
 	PeriodSourceRenewal    = "renewal"
 	PeriodSourceManual     = "manual"
+	// PeriodSourceLegacyMigration 是存量迁移合同行的来源标记。
+	PeriodSourceLegacyMigration = "legacy_migration"
 )
 
 // 机构服务状态（GET /ops/billing/institutions/{id} 的 status）。

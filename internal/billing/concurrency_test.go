@@ -64,6 +64,18 @@ CREATE TABLE operations_admins (
     real_name TEXT
 );
 
+-- 服务闸门（GetSubscriptionState）与合同判定（contract.CanAccess）读合同表，
+-- 与主线一致：有合同行时以合同为准。并发用例不种合同行，走旧订阅回退。
+CREATE TABLE subscription_periods (
+    id BIGSERIAL PRIMARY KEY,
+    tenant_id BIGINT NOT NULL,
+    started_on DATE NOT NULL,
+    expired_on DATE NOT NULL,
+    status VARCHAR(16) NOT NULL DEFAULT 'active',
+    source VARCHAR(32) NOT NULL DEFAULT 'manual',
+    contract_type VARCHAR(16) NOT NULL DEFAULT 'formal'
+);
+
 CREATE TABLE product_catalog (
     id BIGSERIAL PRIMARY KEY,
     product_code VARCHAR(32) NOT NULL,

@@ -39,6 +39,9 @@ func (h *Handler) institutionRoutes() []router.Route {
 		ops("POST", base+"/institutions/actions/repair-access", h.RepairInstitutionAccess),
 		ops("GET", institution+"/{id}", h.GetInstitution),
 		ops("PUT", institution+"/{id}", h.UpdateInstitution),
+		// 存量迁移：读旧系统订阅 + 一次性迁移（勾选产品、按剩余天数折算额度、不建订单）
+		ops("GET", institution+"/{id}/legacy-subscription", h.LegacySubscriptionInstitution),
+		ops("POST", institution+"/{id}/migrate-legacy", h.MigrateLegacyInstitution),
 		// 机构管理员
 		ops("GET", institution+"/{id}/admins", h.ListInstitutionAdmins),
 		ops("POST", institution+"/{id}/admins", h.CreateInstitutionAdmin),
@@ -205,6 +208,47 @@ func (h *Handler) UpdateInstitution(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httputil.WriteSuccess(w, InstitutionDetailResult{Item: item, IsMock: false})
+}
+
+// LegacySubscriptionInstitution 读旧系统订阅（只读）：{data:{item:{startedOn,expiredOn,source} | null}}。
+func (h *Handler) LegacySubscriptionInstitution(w http.ResponseWriter, r *http.Request) {
+	tenantID, ok := requireInstitutionID(w, r)
+	if !ok {
+		return
+	}
+	adminID, ok := requireAdminActor(w, r)
+	if !ok {
+		return
+	}
+	item, err := h.institutions.GetLegacySubscription(r.Context(), tenantID, adminID)
+	if err != nil {
+		writeInstitutionError(w, err)
+		return
+	}
+	httputil.WriteSuccess(w, map[string]any{"item": item})
+}
+
+// MigrateLegacyInstitution 存量迁移：勾选产品、旧有效期原样照搬、按剩余天数折算额度、不建订单。
+func (h *Handler) MigrateLegacyInstitution(w http.ResponseWriter, r *http.Request) {
+	tenantID, ok := requireInstitutionID(w, r)
+	if !ok {
+		return
+	}
+	adminID, ok := requireAdminActor(w, r)
+	if !ok {
+		return
+	}
+	var req MigrateLegacyRequest
+	if err := decodeInstitutionBody(r, &req); err != nil {
+		httputil.WriteBadRequest(w, "invalid request body")
+		return
+	}
+	item, err := h.institutions.MigrateLegacy(r.Context(), tenantID, req, adminID)
+	if err != nil {
+		writeInstitutionError(w, err)
+		return
+	}
+	httputil.WriteSuccess(w, item)
 }
 
 // ListInstitutionAdmins 机构管理员列表。

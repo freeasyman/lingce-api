@@ -38,7 +38,7 @@ func TestBillingDictionaryAndChannel(t *testing.T) {
 	t.Cleanup(func() {
 		// 改名后的条目也以「测试行业/测试科室」开头，用宽前缀保证清理干净。
 		_, _ = env.pool.Exec(ctx, `DELETE FROM billing_industry_dict WHERE name LIKE $1`, "测试行业%")
-		_, _ = env.pool.Exec(ctx, `DELETE FROM billing_department_dict WHERE name LIKE $1`, "测试科室%")
+		_, _ = env.pool.Exec(ctx, `DELETE FROM organization_department_dict WHERE name LIKE $1`, "测试科室%")
 	})
 	if !created.Active || created.Order != 900 {
 		t.Fatalf("新增行业字段不对: %+v", created)
@@ -84,10 +84,10 @@ func TestBillingDictionaryAndChannel(t *testing.T) {
 		t.Fatalf("启用后 active 应为 true: %+v", toggled)
 	}
 
-	// 科室字典新增
+	// 科室字典新增（科室必须填编码与类型，与 organization_department_dict 约束一致）
 	departmentName := "测试科室-" + env.suffix
 	department, err := env.svc.SaveDictItem(ctx, billing.DictKindDepartment, billing.DictItemPayload{
-		Name: departmentName, Order: 900,
+		Name: departmentName, Order: 900, Code: "test-dept-" + env.suffix, Type: "clinical",
 	}, env.adminID)
 	if err != nil {
 		t.Fatalf("新增科室失败: %v", err)

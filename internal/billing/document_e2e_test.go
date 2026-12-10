@@ -93,23 +93,13 @@ INSERT INTO ops_organizations (name, type, status) VALUES ($1, 'agency', 'active
 		t.Fatalf("操作人不应为空")
 	}
 
-	// 再生成一次：编号递增、旧记录保留。
+	// 再生成一次：同机构同类型幂等返回同一份（一次开通只对应一份函，重排走 regenerate）。
 	second, err := documents.Generate(ctx, institution.ID, env.adminID, billing.GenerateDocumentRequest{Kind: "trial"})
 	if err != nil {
 		t.Fatalf("第二次生成失败: %v", err)
 	}
-	if second.ID == first.ID || second.DocNo == first.DocNo {
-		t.Fatalf("每次生成都应是新记录: first=%+v second=%+v", first, second)
-	}
-	var firstSeq, secondSeq int
-	if _, err := fmt.Sscanf(first.DocNo[strings.LastIndex(first.DocNo, "-")+1:], "%d", &firstSeq); err != nil {
-		t.Fatalf("解析编号失败: %v", err)
-	}
-	if _, err := fmt.Sscanf(second.DocNo[strings.LastIndex(second.DocNo, "-")+1:], "%d", &secondSeq); err != nil {
-		t.Fatalf("解析编号失败: %v", err)
-	}
-	if secondSeq != firstSeq+1 {
-		t.Fatalf("编号应递增: %s -> %s", first.DocNo, second.DocNo)
+	if second.ID != first.ID || second.DocNo != first.DocNo {
+		t.Fatalf("同类型重复生成应返回同一份函: first=%+v second=%+v", first, second)
 	}
 
 	// 正式确认函：同一机构也能生成，编号走 LC-SV 前缀。
@@ -121,13 +111,13 @@ INSERT INTO ops_organizations (name, type, status) VALUES ($1, 'agency', 'active
 		t.Fatalf("正式文档类型/编号不对: %+v", formal)
 	}
 
-	// 列表：新→旧，三条记录都在。
+	// 列表：新→旧，试用一份 + 正式一份（同类型重复生成不新增记录）。
 	list, err := documents.List(ctx, institution.ID, env.adminID)
 	if err != nil {
 		t.Fatalf("列出文档失败: %v", err)
 	}
-	if list.Total != 3 || len(list.Items) != 3 {
-		t.Fatalf("文档列表应有 3 条，实际 %+v", list)
+	if list.Total != 2 || len(list.Items) != 2 {
+		t.Fatalf("文档列表应有 2 条（试用 + 正式各一份），实际 %+v", list)
 	}
 	if list.Items[0].ID != formal.ID {
 		t.Fatalf("列表应按生成时间倒序，首条应为最新: %+v", list.Items)
