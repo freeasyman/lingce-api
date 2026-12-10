@@ -701,8 +701,25 @@ func (s *Service) BuildStylePrompts(ctx context.Context, tenantID int64, req Sty
 		return nil, err
 	}
 	styles, layouts, colors := splitCandidates(all)
+	// 风格为空 = "自动"：与 GenerateAll 一致，由系统按内容自动挑一套，
+	// 不要求用户手选（排版/配色可选、风格自动是合法组合）。
 	if strings.TrimSpace(req.StyleCode) == "" {
-		return nil, NewBizError("style_required", "请先选择一款画风")
+		rec, recErr := s.RecommendStyleCandidates(ctx, tenantID, StyleRecommendRequest{
+			Form: form, TopicID: req.TopicID, Copy: req.Copy, Count: 1,
+		})
+		if recErr != nil {
+			return nil, recErr
+		}
+		if len(rec.Candidates) == 0 {
+			return nil, NewBizError("style_catalog_empty", "没有可用的画风，请先配置样式候选集")
+		}
+		req.StyleCode = rec.Candidates[0].StyleCode
+		if strings.TrimSpace(req.ColorCode) == "" {
+			req.ColorCode = rec.Candidates[0].ColorCode
+		}
+		if strings.TrimSpace(req.LayoutCode) == "" {
+			req.LayoutCode = rec.Candidates[0].LayoutCode
+		}
 	}
 	style := resolveStyleCandidate(styles, req.StyleCode, "")
 	if style == nil {
