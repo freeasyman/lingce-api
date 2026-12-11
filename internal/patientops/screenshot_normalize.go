@@ -55,12 +55,25 @@ func normalizeScreenshotResultMap(raw map[string]any) {
 		raw[key] = normalized
 	}
 	for _, key := range []string{"concern", "decision_maker", "patient_question"} {
-		if value, ok := raw[key]; ok {
-			if _, isString := value.(string); !isString {
-				if normalized, ok := normalizeScreenshotArrayItem(value); ok {
-					raw[key] = normalized
+		value, exists := raw[key]
+		if !exists {
+			continue
+		}
+		if _, isString := value.(string); isString {
+			continue
+		}
+		if items, isList := value.([]any); isList {
+			parts := make([]string, 0, len(items))
+			for _, item := range items {
+				if text, ok := normalizeScreenshotArrayItem(item); ok && strings.TrimSpace(text) != "" {
+					parts = append(parts, text)
 				}
 			}
+			raw[key] = strings.Join(parts, "；")
+			continue
+		}
+		if normalized, ok := normalizeScreenshotArrayItem(value); ok {
+			raw[key] = normalized
 		}
 	}
 }

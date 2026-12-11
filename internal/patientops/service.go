@@ -212,6 +212,27 @@ func recordingAnalysisContent(analysis *ScreenshotAnalysis) string {
 	return strings.Join(parts, "\n")
 }
 
+// decodeScreenshotAnalysisPayload accepts model output where scalar text fields
+// (patient_question/concern/decision_maker) may be arrays, then normalizes the
+// payload before decoding into the strict ScreenshotAnalysis contract.
+func decodeScreenshotAnalysisPayload(payload []byte) (*ScreenshotAnalysis, error) {
+	var raw map[string]any
+	if err := json.Unmarshal(payload, &raw); err != nil {
+		return nil, err
+	}
+	normalizeScreenshotResultMap(raw)
+	normalized, err := json.Marshal(raw)
+	if err != nil {
+		return nil, err
+	}
+	var analysis ScreenshotAnalysis
+	if err := json.Unmarshal(normalized, &analysis); err != nil {
+		return nil, err
+	}
+	analysis.Normalize()
+	return &analysis, nil
+}
+
 func (s *Service) generateRecordingAnalysis(ctx context.Context, tenantID, recordingID, customerID, employeeID int64, customerName, businessScope, roleCode, transcript string) (*ScreenshotAnalysis, error) {
 	var systemPrompt, userTemplate string
 	if err := s.pool.QueryRow(ctx, `SELECT COALESCE(system_prompt,''),COALESCE(user_prompt_template,'') FROM recording_analysis_prompts WHERE code='patient_recording_analysis_v1' AND is_active=true ORDER BY id DESC LIMIT 1`).Scan(&systemPrompt, &userTemplate); err != nil {
@@ -233,16 +254,15 @@ func (s *Service) generateRecordingAnalysis(ctx context.Context, tenantID, recor
 	if err != nil {
 		return nil, fmt.Errorf("analyze patient recording through llm gateway: %w", err)
 	}
-	var analysis ScreenshotAnalysis
-	if err := json.Unmarshal([]byte(strings.TrimSpace(resp.Content)), &analysis); err != nil {
+	analysis, err := decodeScreenshotAnalysisPayload([]byte(strings.TrimSpace(resp.Content)))
+	if err != nil {
 		return nil, fmt.Errorf("parse patient recording analysis: %w", err)
 	}
-	analysis.Normalize()
 	// 空交付判定：模型返回 {} 或只有平台/昵称等身份字段时，不应落库也不应扣 hour。
 	if !analysis.hasDeliverableContent() {
 		return nil, ErrEmptyAnalysisDelivery
 	}
-	return &analysis, nil
+	return analysis, nil
 }
 
 type patientModelConfig struct {
