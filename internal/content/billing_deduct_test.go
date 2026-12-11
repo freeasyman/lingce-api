@@ -249,6 +249,15 @@ func TestChargeInsightSkipsUnknownDuration(t *testing.T) {
 	}
 }
 
+// imageKeyFor 返回生图扣量按 URL 生成的幂等键（与实现同源）。
+func imageKeyFor(tenantID, contentID int64, url string) string {
+	input, ok := imageURLDeductionInput(tenantID, contentID, url)
+	if !ok {
+		return ""
+	}
+	return input.IdempotencyKey
+}
+
 func TestChargeContentDeliveriesAreIdempotent(t *testing.T) {
 	fake := newFakeContentBilling()
 	svc := newContentTestService(fake, 0, nil)
@@ -260,8 +269,8 @@ func TestChargeContentDeliveriesAreIdempotent(t *testing.T) {
 	}{
 		{name: "ai visibility", key: "content:ai-visibility:9:round", run: func() { svc.chargeAIVisibility(context.Background(), 7, 9) }},
 		{name: "article", key: "content:article:11:deliver", run: func() { svc.chargeArticle(context.Background(), 7, 11) }},
-		{name: "single image", key: "content:image:13:deliver", run: func() { svc.chargeSingleImage(context.Background(), 7, 13) }},
-		{name: "image slot", key: "content:image:13-2:deliver", run: func() { svc.chargeImageSlot(context.Background(), 7, 13, 2) }},
+		{name: "single image", key: imageKeyFor(7, 13, "https://cdn.example.com/a.png"), run: func() { svc.chargeSingleImage(context.Background(), 7, 13, "https://cdn.example.com/a.png") }},
+		{name: "image slot", key: imageKeyFor(7, 13, "https://cdn.example.com/b.png"), run: func() { svc.chargeImageSlot(context.Background(), 7, 13, 2, "https://cdn.example.com/b.png") }},
 	}
 	for _, delivery := range deliveries {
 		t.Run(delivery.name, func(t *testing.T) {
@@ -283,8 +292,8 @@ func TestChargeContentFailureDoesNotPanic(t *testing.T) {
 	svc.chargeInsight(context.Background(), 7, 42)
 	svc.chargeAIVisibility(context.Background(), 7, 9)
 	svc.chargeArticle(context.Background(), 7, 11)
-	svc.chargeSingleImage(context.Background(), 7, 13)
-	svc.chargeImageSlot(context.Background(), 7, 13, 2)
+	svc.chargeSingleImage(context.Background(), 7, 13, "https://cdn.example.com/a.png")
+	svc.chargeImageSlot(context.Background(), 7, 13, 2, "https://cdn.example.com/b.png")
 
 	if fake.deductCount() != 5 {
 		t.Fatalf("deduct attempts = %d, want 5", fake.deductCount())

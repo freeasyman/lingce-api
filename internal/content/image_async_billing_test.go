@@ -1,6 +1,7 @@
 package content
 
 import (
+	"fmt"
 	"context"
 	"encoding/json"
 	"errors"
@@ -90,7 +91,8 @@ func TestEnsureAsyncImageQuotaRejectsWhenBalanceBelowImageCount(t *testing.T) {
 }
 
 // 异步多图的扣量按"成功写入内容的图位"逐张进行：N 张成功 = N 次 shot 1，
-// 失败/空交付的图位不扣；同一图位重复生成命中幂等键，不重复扣。
+// 失败/空交付的图位不扣；幂等键按图片 URL，同一张图不重复扣，
+// 但同一图位重出（新图片 URL）必须再扣一次。
 func TestAsyncMultiImageDeductionChargesDeliveredSlots(t *testing.T) {
 	fake := newFakeContentBilling()
 	service := newContentTestService(fake, 0, nil)
@@ -98,7 +100,7 @@ func TestAsyncMultiImageDeductionChargesDeliveredSlots(t *testing.T) {
 	// 一次生成 5 张，只有图位 0/1/3 成功落库。
 	delivered := []int{0, 1, 3}
 	for _, slot := range delivered {
-		service.chargeImageSlot(context.Background(), 7, 13, slot)
+		service.chargeImageSlot(context.Background(), 7, 13, slot, fmt.Sprintf("https://cdn.example.com/slot-%d-v1.png", slot))
 	}
 	if got := fake.deductCount(); got != len(delivered) {
 		t.Fatalf("deduct attempts = %d, want %d", got, len(delivered))
@@ -116,10 +118,20 @@ func TestAsyncMultiImageDeductionChargesDeliveredSlots(t *testing.T) {
 		t.Fatalf("total deducted shots = %v, want %d", total, len(delivered))
 	}
 
-	// 同一图位重试/重生成不会再扣一次。
-	service.chargeImageSlot(context.Background(), 7, 13, 3)
-	if got := fake.chargedCount("content:image:13-3:deliver"); got != 1 {
-		t.Fatalf("slot 3 charged %d times, want 1", got)
+	// 同一 URL 重放：幂等键相同 → 计费侧判定已扣，不重复计。
+	replayKey := imageKeyFor(7, 13, "https://cdn.example.com/slot-3-v1.png")
+	if got := fake.chargedCount(replayKey); got != 1 {
+		t.Fatalf("replayed url charged %d times, want 1", got)
+	}
+
+	// 同一图位重出（新 URL）：幂等键不同 → 必须再扣 1 张。
+	regenKey := imageKeyFor(7, 13, "https://cdn.example.com/slot-3-v2.png")
+	if regenKey == replayKey {
+		t.Fatalf("regenerated image must use a different idempotency key")
+	}
+	service.chargeImageSlot(context.Background(), 7, 13, 3, "https://cdn.example.com/slot-3-v2.png")
+	if got := fake.chargedCount(regenKey); got != 1 {
+		t.Fatalf("regenerated image charged %d times, want 1", got)
 	}
 }
 
