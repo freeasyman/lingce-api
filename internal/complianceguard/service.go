@@ -602,13 +602,63 @@ func (s *Service) ProcessCheckItem(ctx context.Context, tenantID int64, id strin
 	return s.GetCheckItem(ctx, tenantID, id)
 }
 
+// overviewPeriod 是总览统计的月份过滤条件。
+//
+// nil 表示不按月份过滤，保持增加 period 参数之前的全量口径。
+// 月份的边界按机构所在时区（Asia/Shanghai）计算，避免 12-01 凌晨的数据被算进 11 月。
+type overviewPeriod struct {
+	start time.Time
+	end   time.Time
+}
+
+var overviewLocation = func() *time.Location {
+	if loc, err := time.LoadLocation("Asia/Shanghai"); err == nil {
+		return loc
+	}
+	return time.FixedZone("CST", 8*60*60)
+}()
+
+// parseOverviewPeriod 解析 period=YYYY-MM；空字符串返回 nil，表示全量。
+func parseOverviewPeriod(value string) (*overviewPeriod, error) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return nil, nil
+	}
+	parsed, err := time.ParseInLocation("2006-01", value, overviewLocation)
+	if err != nil {
+		return nil, fmt.Errorf("period must be YYYY-MM")
+	}
+	start := time.Date(parsed.Year(), parsed.Month(), 1, 0, 0, 0, 0, overviewLocation)
+	return &overviewPeriod{start: start, end: start.AddDate(0, 1, 0)}, nil
+}
+
+// args 返回月份过滤需要的两个参数；nil 时返回 nil，等价于 SQL 里的 NULL。
+func (p *overviewPeriod) args() (any, any) {
+	if p == nil {
+		return nil, nil
+	}
+	return p.start, p.end
+}
+
+// condition 生成带空值保护的月份范围条件，占位固定为 $2/$3。
+// 这样同一段 SQL 在全量与按月两种模式下都能复用，不需要额外拼参数。
+func (p *overviewPeriod) condition(column string) string {
+	return fmt.Sprintf(" AND ($2::timestamptz IS NULL OR %s >= $2) AND ($3::timestamptz IS NULL OR %s < $3)", column, column)
+}
+
+// GetOverview 聚合当前租户的全量合规发现（不带月份过滤，保持旧口径）。
 func (s *Service) GetOverview(ctx context.Context, tenantID int64) (*ComplianceOverview, error) {
+	return s.getOverview(ctx, tenantID, nil)
+}
+
+func (s *Service) getOverview(ctx context.Context, tenantID int64, period *overviewPeriod) (*ComplianceOverview, error) {
 	if s.pool == nil {
 		return nil, fmt.Errorf("database pool is not configured")
 	}
 	if tenantID <= 0 {
 		return nil, fmt.Errorf("tenant_id is required")
 	}
+	start, end := period.args()
 
 	overview := &ComplianceOverview{
 		MonthlyTrend:    make([]MonthlyTrendPoint, 0, 4),
@@ -626,8 +676,7 @@ func (s *Service) GetOverview(ctx context.Context, tenantID int64) (*ComplianceO
 		  COUNT(*) FILTER (WHERE f.status = 'processed'),
 		  COUNT(*) FILTER (WHERE f.status = 'processed' AND f.conclusion IN ('management_risk_confirmed','medical_basis_needed','confirmed'))
 		FROM compliance_check_items f
-		WHERE f.tenant_id = $1
-	`, tenantID).Scan(
+		WHERE f.tenant_id = $1`+period.condition("f.created_at"), tenantID, start, end).Scan(
 		&overview.PendingCount,
 		&overview.ReviewedCount,
 		&overview.ConfirmedCount,
@@ -636,7 +685,7 @@ func (s *Service) GetOverview(ctx context.Context, tenantID int64) (*ComplianceO
 	}
 
 	// 接诊口径：接诊总量 / 有问题接诊数 / 合规率 / 覆盖医生与科室。
-	if err := s.loadEncounterStats(ctx, tenantID, overview); err != nil {
+	if err := s.loadEncounterStats(ctx, tenantID, overview, period); err != nil {
 		return nil, err
 	}
 	var err error
@@ -649,10 +698,10 @@ func (s *Service) GetOverview(ctx context.Context, tenantID int64) (*ComplianceO
 		SELECT f.scene_code, f.scene_code, COUNT(*),
 		       COUNT(*) FILTER (WHERE f.priority = 'urgent')
 		FROM compliance_check_items f
-		WHERE f.tenant_id = $1
+		WHERE f.tenant_id = $1`+period.condition("f.created_at")+`
 		GROUP BY f.scene_code
 		ORDER BY COUNT(*) DESC, f.scene_code
-	`, tenantID)
+	`, tenantID, start, end)
 	if err != nil {
 		return nil, fmt.Errorf("load compliance overview scenes: %w", err)
 	}
@@ -664,10 +713,10 @@ func (s *Service) GetOverview(ctx context.Context, tenantID int64) (*ComplianceO
 		  ON e.id = f.employee_id AND e.tenant_id = f.tenant_id AND e.deleted_at IS NULL
 		LEFT JOIN departments d
 		  ON d.id = e.department_id AND d.tenant_id = f.tenant_id AND d.deleted_at IS NULL
-		WHERE f.tenant_id = $1
+		WHERE f.tenant_id = $1`+period.condition("f.created_at")+`
 		GROUP BY d.id, d.name
 		ORDER BY COUNT(*) DESC, COALESCE(NULLIF(d.name, ''), '未记录科室')
-	`, tenantID)
+	`, tenantID, start, end)
 	if err != nil {
 		return nil, fmt.Errorf("load compliance overview departments: %w", err)
 	}
@@ -677,10 +726,10 @@ func (s *Service) GetOverview(ctx context.Context, tenantID int64) (*ComplianceO
 		FROM compliance_check_items f
 		LEFT JOIN employees e
 		  ON e.id = f.employee_id AND e.tenant_id = f.tenant_id AND e.deleted_at IS NULL
-		WHERE f.tenant_id = $1
+		WHERE f.tenant_id = $1`+period.condition("f.created_at")+`
 		GROUP BY f.employee_id, e.full_name, e.name
 		ORDER BY COUNT(*) DESC, COALESCE(NULLIF(e.full_name, ''), NULLIF(e.name, ''), '未记录人员')
-	`, tenantID)
+	`, tenantID, start, end)
 	if err != nil {
 		return nil, fmt.Errorf("load compliance overview employees: %w", err)
 	}
@@ -700,38 +749,38 @@ func (s *Service) GetOverview(ctx context.Context, tenantID int64) (*ComplianceO
 		    ORDER BY compliance_rules.updated_at DESC, compliance_rules.id DESC
 		    LIMIT 1
 		) r ON true
-		WHERE i.tenant_id = $1
+		WHERE i.tenant_id = $1`+period.condition("i.created_at")+`
 		GROUP BY src.rule_code, r.rule_name
 		ORDER BY COUNT(DISTINCT i.id) DESC, COALESCE(NULLIF(r.rule_name, ''), '其他问题')
-	`, tenantID)
+	`, tenantID, start, end)
 	if err != nil {
 		return nil, fmt.Errorf("load compliance overview rules: %w", err)
 	}
-	overview.Totals, err = s.complianceTotals(ctx, tenantID)
+	overview.Totals, err = s.complianceTotals(ctx, tenantID, period)
 	if err != nil {
 		return nil, fmt.Errorf("load compliance totals: %w", err)
 	}
-	overview.People, err = s.loadOverviewPeople(ctx, tenantID)
+	overview.People, err = s.loadOverviewPeople(ctx, tenantID, period)
 	if err != nil {
 		return nil, fmt.Errorf("load compliance overview people: %w", err)
 	}
-	overview.RecentPending, err = s.loadRecentCheckItems(ctx, tenantID, "pending")
+	overview.RecentPending, err = s.loadRecentCheckItems(ctx, tenantID, "pending", period)
 	if err != nil {
 		return nil, fmt.Errorf("load recent compliance findings: %w", err)
 	}
-	overview.RecentReviewed, err = s.loadRecentCheckItems(ctx, tenantID, "processed")
+	overview.RecentReviewed, err = s.loadRecentCheckItems(ctx, tenantID, "processed", period)
 	if err != nil {
 		return nil, fmt.Errorf("load recent reviewed compliance findings: %w", err)
 	}
-	overview.RecentConfirmed, err = s.loadRecentCheckItems(ctx, tenantID, "confirmed")
+	overview.RecentConfirmed, err = s.loadRecentCheckItems(ctx, tenantID, "confirmed", period)
 	if err != nil {
 		return nil, fmt.Errorf("load recent confirmed compliance findings: %w", err)
 	}
 	return overview, nil
 }
 
-func (s *Service) loadOverviewBuckets(ctx context.Context, query string, tenantID int64) ([]OverviewBucket, error) {
-	rows, err := s.pool.Query(ctx, query, tenantID)
+func (s *Service) loadOverviewBuckets(ctx context.Context, query string, args ...any) ([]OverviewBucket, error) {
+	rows, err := s.pool.Query(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -752,8 +801,9 @@ func (s *Service) loadOverviewBuckets(ctx context.Context, query string, tenantI
 }
 
 // complianceTotals 汇总总数/已关闭/待核实/重大风险，供总览页直接使用。
-func (s *Service) complianceTotals(ctx context.Context, tenantID int64) (OverviewTotals, error) {
+func (s *Service) complianceTotals(ctx context.Context, tenantID int64, period *overviewPeriod) (OverviewTotals, error) {
 	var totals OverviewTotals
+	start, end := period.args()
 	err := s.pool.QueryRow(ctx, `
 		SELECT COUNT(*),
 		       COUNT(*) FILTER (WHERE `+checkItemPhaseExpr+` = 'closed'),
@@ -763,8 +813,7 @@ func (s *Service) complianceTotals(ctx context.Context, tenantID int64) (Overvie
 		       COUNT(*) FILTER (WHERE i.priority = 'important'),
 		       COUNT(*) FILTER (WHERE i.priority = 'normal')
 		FROM compliance_check_items i
-		WHERE i.tenant_id = $1
-	`, tenantID).Scan(&totals.Total, &totals.Closed, &totals.Pending, &totals.UrgentTotal, &totals.UrgentPending, &totals.ImportantTotal, &totals.NormalTotal)
+		WHERE i.tenant_id = $1`+period.condition("i.created_at"), tenantID, start, end).Scan(&totals.Total, &totals.Closed, &totals.Pending, &totals.UrgentTotal, &totals.UrgentPending, &totals.ImportantTotal, &totals.NormalTotal)
 	if err != nil {
 		return totals, err
 	}
@@ -772,7 +821,8 @@ func (s *Service) complianceTotals(ctx context.Context, tenantID int64) (Overvie
 }
 
 // loadOverviewPeople 按人聚合，替代「人员核查记录」页把整本台账拉回浏览器再分组。
-func (s *Service) loadOverviewPeople(ctx context.Context, tenantID int64) ([]OverviewPerson, error) {
+func (s *Service) loadOverviewPeople(ctx context.Context, tenantID int64, period *overviewPeriod) ([]OverviewPerson, error) {
+	start, end := period.args()
 	// 按「姓名」聚合，与页面上 /people/$id 用姓名做标识的口径一致；
 	// 直接按 employee_id 分组会把同一显示名的多条记录拆成两行。
 	rows, err := s.pool.Query(ctx, `
@@ -789,10 +839,10 @@ func (s *Service) loadOverviewPeople(ctx context.Context, tenantID int64) ([]Ove
 		  ON e.id = f.employee_id AND e.tenant_id = f.tenant_id AND e.deleted_at IS NULL
 		LEFT JOIN departments d
 		  ON d.id = e.department_id AND d.tenant_id = f.tenant_id AND d.deleted_at IS NULL
-		WHERE f.tenant_id = $1
+		WHERE f.tenant_id = $1`+period.condition("f.created_at")+`
 		GROUP BY 1, 3
 		ORDER BY COUNT(*) DESC, 1
-	`, tenantID)
+	`, tenantID, start, end)
 	if err != nil {
 		return nil, err
 	}
@@ -837,10 +887,10 @@ func (s *Service) loadOverviewPeople(ctx context.Context, tenantID int64) ([]Ove
 		    ORDER BY src.created_at DESC
 		    LIMIT 1
 		) r ON true
-		WHERE i.tenant_id = $1
+		WHERE i.tenant_id = $1`+period.condition("i.created_at")+`
 		GROUP BY 1, 2
 		ORDER BY 1, COUNT(*) DESC, 2
-	`, tenantID)
+	`, tenantID, start, end)
 	if err != nil {
 		return nil, err
 	}
@@ -977,8 +1027,12 @@ func (s *Service) loadRecentFindings(ctx context.Context, tenantID int64, confir
 	return items, nil
 }
 
-func (s *Service) loadRecentCheckItems(ctx context.Context, tenantID int64, status string) ([]CheckItemListItem, error) {
+func (s *Service) loadRecentCheckItems(ctx context.Context, tenantID int64, status string, period *overviewPeriod) ([]CheckItemListItem, error) {
 	condition, args := recentCheckItemsCondition(tenantID, status)
+	if period != nil {
+		args = append(args, period.start, period.end)
+		condition += fmt.Sprintf(" AND i.created_at >= $%d AND i.created_at < $%d", len(args)-1, len(args))
+	}
 	rows, err := s.pool.Query(ctx, fmt.Sprintf(`SELECT %s FROM compliance_check_items i WHERE i.tenant_id=$1 AND %s ORDER BY i.updated_at DESC,i.id DESC LIMIT 5`, checkItemSelectColumnsAliased, condition), args...)
 	if err != nil {
 		return nil, err

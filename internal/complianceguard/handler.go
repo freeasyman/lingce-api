@@ -205,7 +205,12 @@ func (h *Handler) ListCheckItems(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	// all=1 保留给仍需全量做聚合的页面（风险总览、人员核查记录）；台账页走分页。
 	if q.Get("all") == "1" {
-		items, err := h.service.ListCheckItemsAll(r.Context(), tenantID)
+		period, err := parseOverviewPeriod(q.Get("period"))
+		if err != nil {
+			httputil.WriteBadRequest(w, err.Error())
+			return
+		}
+		items, err := h.service.ListCheckItemsAll(r.Context(), tenantID, period)
 		if err != nil {
 			httputil.WriteInternalError(w, err.Error())
 			return
@@ -492,6 +497,10 @@ func validateComplianceRuleRequest(req ComplianceRuleRequest) error {
 
 // Overview 返回当前租户的全院发现概览。
 //
+// 支持 period=YYYY-MM 按月份过滤：核查事项按 created_at、已核查接诊按
+// compliance_analyzed_encounters.analyzed_at、有问题接诊按事项来源接诊记录去重；
+// 不传 period 时返回全量，保持旧口径兼容。
+//
 // 这是发现数据的聚合接口，不是分析执行日志接口；因此只读取
 // compliance_findings，并沿用当前登录用户的租户校验。
 //
@@ -502,8 +511,12 @@ func (h *Handler) Overview(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	var err error
-	overview, err := h.service.GetOverview(r.Context(), tenantID)
+	period, err := parseOverviewPeriod(r.URL.Query().Get("period"))
+	if err != nil {
+		httputil.WriteBadRequest(w, err.Error())
+		return
+	}
+	overview, err := h.service.getOverview(r.Context(), tenantID, period)
 	if err != nil {
 		httputil.WriteInternalError(w, err.Error())
 		return

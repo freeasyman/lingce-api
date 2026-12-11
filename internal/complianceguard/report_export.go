@@ -205,10 +205,16 @@ func packDocx(documentXML, headerXML, footerXML string) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-// normalizeReportWording 统一报告口径：Demo 为单一机构，统一讲“接诊/Encounter”，不出现“录音”。
+// normalizeReportWording 统一报告口径：Demo 为单一机构，统一讲“接诊/Encounter”，
+// 不出现“录音/录像/约谈/家机构/短信”。生成式模型可能把原始分析用词写回报告，
+// 因此标题、正文与表格都过一遍这里，保证预览、示例与正式 docx 口径一致。
 func normalizeReportWording(s string) string {
+	s = strings.ReplaceAll(s, "录像", "记录")
 	s = strings.ReplaceAll(s, "录音位置", "")
 	s = strings.ReplaceAll(s, "录音", "接诊")
+	s = strings.ReplaceAll(s, "约谈", "当面沟通")
+	s = strings.ReplaceAll(s, "家机构", "机构")
+	s = strings.ReplaceAll(s, "短信", "消息")
 	s = regexp.MustCompile(`接诊核查(\d+)\s*条`).ReplaceAllString(s, "接诊核查$1次")
 	s = regexp.MustCompile(`(\d+)\s*条接诊`).ReplaceAllString(s, "$1次接诊")
 	s = regexp.MustCompile(`(\d+)\s*条录音`).ReplaceAllString(s, "$1次接诊")
