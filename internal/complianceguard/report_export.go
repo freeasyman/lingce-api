@@ -77,6 +77,33 @@ type llmReport struct {
 
 const reportPromptCode = "compliance_monthly_report_v1"
 
+// timeLocShanghai 用于按机构所在地时区判断“本月”。
+var timeLocShanghai = time.FixedZone("CST", 8*3600)
+
+// reportPeriodKey 从入参解析报告所属月份（YYYY-MM）；解析失败返回空串。
+func reportPeriodKey(in ReportInput) string {
+	text := in.Range
+	if text == "" {
+		text = in.Period
+	}
+	re := regexp.MustCompile(`(\d{4})[年/-](\d{1,2})`)
+	m := re.FindStringSubmatch(text)
+	if len(m) < 3 {
+		return ""
+	}
+	return fmt.Sprintf("%s-%02s", m[1], m[2])
+}
+
+// isPastReportPeriod 判断报告月份是否已过去：已过去的月份不允许再生成，只能查看与下载。
+func isPastReportPeriod(periodKey string) bool {
+	if periodKey == "" {
+		return false
+	}
+	now := time.Now().In(timeLocShanghai)
+	current := fmt.Sprintf("%d-%02d", now.Year(), int(now.Month()))
+	return periodKey < current
+}
+
 var reportDigitPattern = regexp.MustCompile(`\d+(?:\.\d+)?`)
 
 func maskReportDigits(value string) string {
@@ -417,6 +444,10 @@ func monthlyReportFilename(in ReportInput) string {
 
 // ExportMonthlyReportDocument 优先生成式撰写，失败回退模板式。
 func (s *Service) ExportMonthlyReportDocument(ctx context.Context, in ReportInput) (*MonthlyReportDocument, error) {
+	// 已过去月份不允许再生成：只能查看与下载历史快照；本月内可反复生成。
+	if !in.Masked && isPastReportPeriod(reportPeriodKey(in)) {
+		return nil, fmt.Errorf("该月报告已归档，仅可查看与下载")
+	}
 	// 脱敏示例报告固定走模板渲染：生成式模型可能把真实数值/人名写回来，不能用于脱敏口径。
 	if in.Masked {
 		b, err := BuildReportDocx(in)
@@ -522,6 +553,10 @@ func (h *Handler) ExportMonthlyReport(w http.ResponseWriter, r *http.Request) {
 	in.TenantID = tenantID
 	doc, err := h.service.ExportMonthlyReportDocument(r.Context(), in)
 	if err != nil {
+		if strings.Contains(err.Error(), "已归档") {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
