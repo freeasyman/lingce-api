@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/freeasyman/lingce-api/internal/compliancepermission"
+	"github.com/freeasyman/lingce-api/internal/middleware"
 	"github.com/freeasyman/lingce-api/pkg/llmgateway"
 )
 
@@ -322,12 +323,43 @@ func (s *Service) generateWithPrompt(ctx context.Context, in ReportInput) (*llmR
 	return &out, version, nil
 }
 
-// ExportMonthlyReportDocx 优先生成式撰写，失败回退模板式。
-func (s *Service) ExportMonthlyReportDocx(ctx context.Context, in ReportInput) ([]byte, string, string, error) {
+// MonthlyReportDocument 是一次月度报告导出的 docx 与元数据。
+// 导出响应用 Content/Version/Mode；历史报告入库用 Title/DocNo/Content。
+type MonthlyReportDocument struct {
+	Content []byte
+	Version string
+	Mode    string
+	Title   string
+	DocNo   string
+}
+
+// monthlyReportTitle 是模板报告落库与展示用的标题；生成式报告的标题由模型返回。
+func monthlyReportTitle(in ReportInput) string {
+	title := dash(in.Tenant, "当前机构") + "合规月度报告"
+	if in.Masked {
+		title += "（示例）"
+	}
+	return title
+}
+
+// monthlyReportFilename 统一导出响应与历史报告使用的文件名。
+func monthlyReportFilename(in ReportInput) string {
+	prefix := "合规月度报告-"
+	if in.Masked {
+		prefix = "合规月度报告-示例-"
+	}
+	return prefix + dashUTF8(in.Period, "本期") + ".docx"
+}
+
+// ExportMonthlyReportDocument 优先生成式撰写，失败回退模板式。
+func (s *Service) ExportMonthlyReportDocument(ctx context.Context, in ReportInput) (*MonthlyReportDocument, error) {
 	// 脱敏示例报告固定走模板渲染：生成式模型可能把真实数值/人名写回来，不能用于脱敏口径。
 	if in.Masked {
 		b, err := BuildReportDocx(in)
-		return b, "", "masked", err
+		if err != nil {
+			return nil, err
+		}
+		return &MonthlyReportDocument{Content: b, Mode: "masked", Title: monthlyReportTitle(in), DocNo: dash(in.DocNo, "灵医合规〔〕号")}, nil
 	}
 	if r, version, err := s.generateWithPrompt(ctx, in); err == nil {
 		title := r.Title
@@ -349,7 +381,7 @@ func (s *Service) ExportMonthlyReportDocx(ctx context.Context, in ReportInput) (
 		}
 		b, err := buildDoc(in, title, docNo, periodLine, sections)
 		if err == nil {
-			return b, version, "llm", nil
+			return &MonthlyReportDocument{Content: b, Version: version, Mode: "llm", Title: title, DocNo: docNo}, nil
 		}
 	}
 	b, err := BuildReportDocx(in)
@@ -363,8 +395,19 @@ func (s *Service) ExportMonthlyReportDocx(ctx context.Context, in ReportInput) (
 		}
 		mode = "template:llm-" + m
 	}
-	return b, "", mode, err
+	if err != nil {
+		return nil, err
+	}
+	return &MonthlyReportDocument{Content: b, Mode: mode, Title: monthlyReportTitle(in), DocNo: dash(in.DocNo, "灵医合规〔〕号")}, nil
+}
 
+// ExportMonthlyReportDocx 保留既有签名：只返回 docx 与生成信息。
+func (s *Service) ExportMonthlyReportDocx(ctx context.Context, in ReportInput) ([]byte, string, string, error) {
+	doc, err := s.ExportMonthlyReportDocument(ctx, in)
+	if err != nil {
+		return nil, "", "", err
+	}
+	return doc.Content, doc.Version, doc.Mode, nil
 }
 
 // ExportMonthlyReport 处理月度报告导出（POST JSON → docx）。
@@ -390,17 +433,24 @@ func (h *Handler) ExportMonthlyReport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	in.TenantID = tenantID
-	b, version, mode, err := h.service.ExportMonthlyReportDocx(r.Context(), in)
+	doc, err := h.service.ExportMonthlyReportDocument(r.Context(), in)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	// 历史报告：导出成功后落库；写库失败只记日志，不影响本次下载。
+	var actorID int64
+	if claims := middleware.GetUserClaims(r.Context()); claims != nil {
+		actorID = claims.UserID
+	}
+	h.saveMonthlyReportHistory(r.Context(), tenantID, actorID, in, doc)
 	w.Header().Set("Content-Type", "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
-	w.Header().Set("Content-Disposition", `attachment; filename="compliance-monthly-report.docx"; filename*=UTF-8''`+url.PathEscape("合规月度报告-"+dashUTF8(in.Period, "本期")+".docx"))
+	filename := monthlyReportFilename(in)
+	w.Header().Set("Content-Disposition", `attachment; filename="compliance-monthly-report.docx"; filename*=UTF-8''`+url.PathEscape(filename))
 	w.Header().Set("Access-Control-Expose-Headers", "Content-Disposition")
 	w.Header().Set("X-Report-Prompt", reportPromptCode)
-	w.Header().Set("X-Report-Prompt-Version", version)
-	w.Header().Set("X-Report-Mode", mode)
+	w.Header().Set("X-Report-Prompt-Version", doc.Version)
+	w.Header().Set("X-Report-Mode", doc.Mode)
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(b)
+	_, _ = w.Write(doc.Content)
 }

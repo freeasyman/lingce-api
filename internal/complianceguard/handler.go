@@ -157,6 +157,13 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux, jwtSecret, internalToken st
 			router.Route{
 				Method: "POST", Path: "/api/v1/compliance/debug/check-items/{id}/decision", Handler: h.DecideCheckItemDebug,
 			},
+			// 历史报告列表与重新下载的免鉴权别名：租户从 ?tenant_id= 读取。
+			router.Route{
+				Method: "GET", Path: "/api/v1/compliance/debug/reports", Handler: h.ListComplianceReportsDebug,
+			},
+			router.Route{
+				Method: "GET", Path: "/api/v1/compliance/debug/reports/{id}/download", Handler: h.DownloadComplianceReportDebug,
+			},
 		)
 	}
 	routes = append(routes,
@@ -177,6 +184,8 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux, jwtSecret, internalToken st
 		router.Route{Method: "POST", Path: "/api/v1/compliance/rules/{id}/disable", Handler: h.DisableRule, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
 		router.Route{Method: "DELETE", Path: "/api/v1/compliance/rules/{id}", Handler: h.DeleteRule, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
 		router.Route{Method: "POST", Path: "/api/v1/compliance/reports/monthly/export", Handler: h.ExportMonthlyReport, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
+		router.Route{Method: "GET", Path: "/api/v1/compliance/reports", Handler: h.ListComplianceReports, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
+		router.Route{Method: "GET", Path: "/api/v1/compliance/reports/{id}/download", Handler: h.DownloadComplianceReport, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
 		router.Route{Method: "POST", Path: "/api/v1/compliance/check-items/{id}/letter/export", Handler: h.ExportCheckItemLetter, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
 		router.Route{Method: "POST", Path: "/api/v1/compliance/reports/loop/export", Handler: h.ExportLoopList, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
 		router.Route{Method: "POST", Path: "/api/v1/compliance/qualifications/checklist/export", Handler: h.ExportQualificationChecklist, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
