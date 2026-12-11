@@ -2,10 +2,12 @@ package complianceguard
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -82,8 +84,21 @@ func truncateRunes(value string, max int) string {
 	return string(runes[:max])
 }
 
+var reportPeriodDisplayPattern = regexp.MustCompile(`^\s*(\d{4})\s*年\s*(\d{1,2})\s*月\s*$`)
+
+// normalizeReportPeriod 把“2026 年 10 月 / 2026年10月”统一为 YYYY-MM，
+// 保证前端按 period=YYYY-MM 查历史报告能命中；其余值原样保留。
+func normalizeReportPeriod(value string) string {
+	if matches := reportPeriodDisplayPattern.FindStringSubmatch(value); matches != nil {
+		return matches[1] + "-" + fmt.Sprintf("%02s", matches[2])
+	}
+	return value
+}
+
 // SaveComplianceReport 写入一份报告快照，返回新记录 ID。
-func (s *Service) SaveComplianceReport(ctx context.Context, tenantID, actorID int64, period, mode, title, docNo, filename string, content []byte) (string, error) {
+// reportJSON 是生成内容的 JSON 快照（title/doc_no/period_line/sections），
+// 与 content 同一次生成；为空时该列存 NULL（旧调用路径/旧数据）。
+func (s *Service) SaveComplianceReport(ctx context.Context, tenantID, actorID int64, period, mode, title, docNo, filename string, content []byte, reportJSON []byte) (string, error) {
 	if s.pool == nil {
 		return "", fmt.Errorf("database pool is not configured")
 	}
@@ -93,19 +108,23 @@ func (s *Service) SaveComplianceReport(ctx context.Context, tenantID, actorID in
 	if len(content) == 0 {
 		return "", fmt.Errorf("report content is empty")
 	}
-	period = truncateRunes(dash(strings.TrimSpace(period), "本期"), 32)
+	period = truncateRunes(dash(normalizeReportPeriod(period), "本期"), 32)
 	title = truncateRunes(dash(strings.TrimSpace(title), "合规月度报告"), 128)
 	docNo = truncateRunes(strings.TrimSpace(docNo), 64)
 	filename = truncateRunes(dash(strings.TrimSpace(filename), "合规月度报告.docx"), 160)
+	var reportJSONArg any
+	if len(reportJSON) > 0 && json.Valid(reportJSON) {
+		reportJSONArg = reportJSON
+	}
 
 	var id string
 	err := s.pool.QueryRow(ctx, `
 		INSERT INTO compliance_reports (
-			tenant_id, period, mode, title, doc_no, filename, content, created_by
+			tenant_id, period, mode, title, doc_no, filename, content, report_json, created_by
 		)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9)
 		RETURNING id::text
-	`, tenantID, period, normalizeReportMode(mode), title, docNo, filename, content, nullableActorID(actorID)).Scan(&id)
+	`, tenantID, period, normalizeReportMode(mode), title, docNo, filename, content, reportJSONArg, nullableActorID(actorID)).Scan(&id)
 	if err != nil {
 		return "", fmt.Errorf("save compliance report: %w", err)
 	}
@@ -195,12 +214,59 @@ func (s *Service) GetComplianceReportFile(ctx context.Context, tenantID int64, i
 	return content, filename, nil
 }
 
-// saveMonthlyReportHistory 把导出成功的 docx 落库；失败只记录日志。
+// ComplianceReportDetail 是报告正文 JSON：预览页与导出的 Word 渲染同一份内容。
+type ComplianceReportDetail struct {
+	ID         string          `json:"id"`
+	Period     string          `json:"period"`
+	Mode       string          `json:"mode"`
+	Title      string          `json:"title"`
+	DocNo      string          `json:"doc_no"`
+	PeriodLine string          `json:"period_line"`
+	Sections   []ReportSection `json:"sections"`
+	CreatedAt  time.Time       `json:"created_at"`
+	Filename   string          `json:"filename"`
+}
+
+// GetComplianceReport 按租户 + ID 读取报告 JSON；跨租户与不存在统一 not found。
+// 旧记录没有 report_json 时返回空 sections，由前端决定兜底展示。
+func (s *Service) GetComplianceReport(ctx context.Context, tenantID int64, id string) (*ComplianceReportDetail, error) {
+	if s.pool == nil {
+		return nil, fmt.Errorf("database pool is not configured")
+	}
+	if tenantID <= 0 {
+		return nil, fmt.Errorf("tenant_id is required")
+	}
+	item := &ComplianceReportDetail{Sections: []ReportSection{}}
+	var raw json.RawMessage
+	err := s.pool.QueryRow(ctx, `
+		SELECT id::text, period, mode, title, doc_no, COALESCE(report_json, '{}'::jsonb), created_at, filename
+		FROM compliance_reports
+		WHERE tenant_id = $1 AND id::text = $2
+	`, tenantID, strings.TrimSpace(id)).Scan(
+		&item.ID, &item.Period, &item.Mode, &item.Title, &item.DocNo, &raw, &item.CreatedAt, &item.Filename,
+	)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, errComplianceReportNotFound
+		}
+		return nil, fmt.Errorf("get compliance report: %w", err)
+	}
+	var report llmReport
+	if err := json.Unmarshal(raw, &report); err == nil {
+		item.PeriodLine = report.PeriodLine
+		if report.Sections != nil {
+			item.Sections = report.Sections
+		}
+	}
+	return item, nil
+}
+
+// saveMonthlyReportHistory 把导出成功的 docx 与报告 JSON 落库；失败只记录日志。
 func (h *Handler) saveMonthlyReportHistory(ctx context.Context, tenantID, actorID int64, in ReportInput, doc *MonthlyReportDocument) {
 	if h == nil || h.service == nil || doc == nil {
 		return
 	}
-	if _, err := h.service.SaveComplianceReport(ctx, tenantID, actorID, in.Period, reportModeFromInput(in), doc.Title, doc.DocNo, monthlyReportFilename(in), doc.Content); err != nil {
+	if _, err := h.service.SaveComplianceReport(ctx, tenantID, actorID, in.Period, reportModeFromInput(in), doc.Title, doc.DocNo, monthlyReportFilename(in), doc.Content, doc.ReportJSON); err != nil {
 		slog.Warn("compliance monthly report history not saved",
 			"tenant_id", tenantID,
 			"period", in.Period,
@@ -263,6 +329,28 @@ func (h *Handler) DownloadComplianceReport(w http.ResponseWriter, r *http.Reques
 	h.writeComplianceReportDownload(w, r, tenantID)
 }
 
+func (h *Handler) writeComplianceReportDetail(w http.ResponseWriter, r *http.Request, tenantID int64) {
+	item, err := h.service.GetComplianceReport(r.Context(), tenantID, r.PathValue("id"))
+	if err != nil {
+		if errors.Is(err, errComplianceReportNotFound) {
+			httputil.WriteNotFound(w, "report not found")
+			return
+		}
+		httputil.WriteInternalError(w, err.Error())
+		return
+	}
+	httputil.WriteSuccess(w, item)
+}
+
+// GetComplianceReport 处理 GET /api/v1/compliance/reports/{id}：返回报告正文 JSON。
+func (h *Handler) GetComplianceReport(w http.ResponseWriter, r *http.Request) {
+	_, tenantID, ok := h.requireAbility(w, r, compliancepermission.AbilityFindingRead)
+	if !ok {
+		return
+	}
+	h.writeComplianceReportDetail(w, r, tenantID)
+}
+
 // ListComplianceReportsDebug 是开发环境免鉴权列表别名，租户从 ?tenant_id= 读取。
 func (h *Handler) ListComplianceReportsDebug(w http.ResponseWriter, r *http.Request) {
 	tenantID, ok := h.debugComplianceReportTenant(w, r)
@@ -279,6 +367,15 @@ func (h *Handler) DownloadComplianceReportDebug(w http.ResponseWriter, r *http.R
 		return
 	}
 	h.writeComplianceReportDownload(w, r, tenantID)
+}
+
+// GetComplianceReportDebug 是开发环境免鉴权正文 JSON 别名。
+func (h *Handler) GetComplianceReportDebug(w http.ResponseWriter, r *http.Request) {
+	tenantID, ok := h.debugComplianceReportTenant(w, r)
+	if !ok {
+		return
+	}
+	h.writeComplianceReportDetail(w, r, tenantID)
 }
 
 // debugComplianceReportTenant 统一处理调试接口的环境校验与 tenant_id 解析。
