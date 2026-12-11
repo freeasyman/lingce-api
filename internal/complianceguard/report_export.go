@@ -77,33 +77,6 @@ type llmReport struct {
 
 const reportPromptCode = "compliance_monthly_report_v1"
 
-// timeLocShanghai 用于按机构所在地时区判断“本月”。
-var timeLocShanghai = time.FixedZone("CST", 8*3600)
-
-// reportPeriodKey 从入参解析报告所属月份（YYYY-MM）；解析失败返回空串。
-func reportPeriodKey(in ReportInput) string {
-	text := in.Range
-	if text == "" {
-		text = in.Period
-	}
-	re := regexp.MustCompile(`(\d{4})[年/-](\d{1,2})`)
-	m := re.FindStringSubmatch(text)
-	if len(m) < 3 {
-		return ""
-	}
-	return fmt.Sprintf("%s-%02s", m[1], m[2])
-}
-
-// isPastReportPeriod 判断报告月份是否已过去：已过去的月份不允许再生成，只能查看与下载。
-func isPastReportPeriod(periodKey string) bool {
-	if periodKey == "" {
-		return false
-	}
-	now := time.Now().In(timeLocShanghai)
-	current := fmt.Sprintf("%d-%02d", now.Year(), int(now.Month()))
-	return periodKey < current
-}
-
 var reportDigitPattern = regexp.MustCompile(`\d+(?:\.\d+)?`)
 
 func maskReportDigits(value string) string {
@@ -194,20 +167,7 @@ func buildDoc(in ReportInput, title, docNo, periodLine string, sections []Report
 			doc.WriteString(reportPara(normalizeReportWording(p), false, 24, "", true))
 		}
 		if sec.Table != nil && len(sec.Table.Columns) > 0 {
-			// 表格单元格同样过口径，保证 docx 与入库 JSON 文本一致。
-			cols := make([]string, len(sec.Table.Columns))
-			for i, col := range sec.Table.Columns {
-				cols[i] = normalizeReportWording(col)
-			}
-			rows := make([][]string, len(sec.Table.Rows))
-			for i, row := range sec.Table.Rows {
-				cells := make([]string, len(row))
-				for j, cell := range row {
-					cells[j] = normalizeReportWording(cell)
-				}
-				rows[i] = cells
-			}
-			doc.WriteString(reportTable(cols, rows))
+			doc.WriteString(reportTable(sec.Table.Columns, sec.Table.Rows))
 		}
 	}
 	doc.WriteString(`<w:p><w:pPr><w:spacing w:before="720"/></w:pPr></w:p>`)
@@ -364,16 +324,13 @@ func (s *Service) generateWithPrompt(ctx context.Context, in ReportInput) (*llmR
 }
 
 // MonthlyReportDocument 是一次月度报告导出的 docx 与元数据。
-// 导出响应用 Content/Version/Mode；历史报告入库用 Title/DocNo/Content；
-// ReportJSON 是本次渲染内容的结构化快照，与 docx 正文一致，预览页同源渲染用。
+// 导出响应用 Content/Version/Mode；历史报告入库用 Title/DocNo/Content。
 type MonthlyReportDocument struct {
 	Content []byte
 	Version string
 	Mode    string
 	Title   string
 	DocNo   string
-	// ReportJSON 是 title/doc_no/period_line/sections 的 JSON，入库 report_json 列。
-	ReportJSON json.RawMessage
 }
 
 // monthlyReportTitle 是模板报告落库与展示用的标题；生成式报告的标题由模型返回。
@@ -383,54 +340,6 @@ func monthlyReportTitle(in ReportInput) string {
 		title += "（示例）"
 	}
 	return title
-}
-
-// reportPeriodLine 是 docx 与报告 JSON 共用的统计周期行。
-func reportPeriodLine(in ReportInput) string {
-	return fmt.Sprintf("统计周期：%s（%s）。本报告依据合规卫士核查结果编制，抄送院长办公室。", in.Period, in.Range)
-}
-
-// normalizeReportSections 把 heading/paragraphs/表格单元格统一过口径，
-// 保证入库 JSON 与 docx 渲染出的文本一致（buildDoc 内部再做一次是幂等的）。
-func normalizeReportSections(sections []ReportSection) []ReportSection {
-	out := make([]ReportSection, 0, len(sections))
-	for _, sec := range sections {
-		sec.Heading = normalizeReportWording(sec.Heading)
-		for i := range sec.Paragraphs {
-			sec.Paragraphs[i] = normalizeReportWording(sec.Paragraphs[i])
-		}
-		if sec.Table != nil {
-			cols := make([]string, len(sec.Table.Columns))
-			for i, col := range sec.Table.Columns {
-				cols[i] = normalizeReportWording(col)
-			}
-			rows := make([][]string, len(sec.Table.Rows))
-			for i, row := range sec.Table.Rows {
-				cells := make([]string, len(row))
-				for j, cell := range row {
-					cells[j] = normalizeReportWording(cell)
-				}
-				rows[i] = cells
-			}
-			sec.Table = &ReportTable{Columns: cols, Rows: rows}
-		}
-		out = append(out, sec)
-	}
-	return out
-}
-
-// reportJSONFor 生成与本次 docx 渲染内容一致的报告 JSON 快照。
-func reportJSONFor(title, docNo, periodLine string, sections []ReportSection) json.RawMessage {
-	raw, err := json.Marshal(llmReport{
-		Title:      title,
-		DocNo:      docNo,
-		PeriodLine: normalizeReportWording(periodLine),
-		Sections:   normalizeReportSections(sections),
-	})
-	if err != nil {
-		return json.RawMessage("null")
-	}
-	return raw
 }
 
 // monthlyReportFilename 统一导出响应与历史报告使用的文件名。
@@ -444,25 +353,13 @@ func monthlyReportFilename(in ReportInput) string {
 
 // ExportMonthlyReportDocument 优先生成式撰写，失败回退模板式。
 func (s *Service) ExportMonthlyReportDocument(ctx context.Context, in ReportInput) (*MonthlyReportDocument, error) {
-	// 已过去月份不允许再生成：只能查看与下载历史快照；本月内可反复生成。
-	if !in.Masked && isPastReportPeriod(reportPeriodKey(in)) {
-		return nil, fmt.Errorf("该月报告已归档，仅可查看与下载")
-	}
 	// 脱敏示例报告固定走模板渲染：生成式模型可能把真实数值/人名写回来，不能用于脱敏口径。
 	if in.Masked {
 		b, err := BuildReportDocx(in)
 		if err != nil {
 			return nil, err
 		}
-		title := monthlyReportTitle(in)
-		docNo := dash(in.DocNo, "灵医合规〔〕号")
-		return &MonthlyReportDocument{
-			Content:    b,
-			Mode:       "masked",
-			Title:      title,
-			DocNo:      docNo,
-			ReportJSON: reportJSONFor(title, docNo, reportPeriodLine(in), deterministicMaskedSections(in)),
-		}, nil
+		return &MonthlyReportDocument{Content: b, Mode: "masked", Title: monthlyReportTitle(in), DocNo: dash(in.DocNo, "灵医合规〔〕号")}, nil
 	}
 	if r, version, err := s.generateWithPrompt(ctx, in); err == nil {
 		title := r.Title
@@ -473,7 +370,7 @@ func (s *Service) ExportMonthlyReportDocument(ctx context.Context, in ReportInpu
 		if strings.TrimSpace(docNo) == "" {
 			docNo = r.DocNo
 		}
-		periodLine := reportPeriodLine(in)
+		periodLine := fmt.Sprintf("统计周期：%s（%s）。本报告依据合规卫士核查结果编制，抄送院长办公室。", in.Period, in.Range)
 		det := deterministicSections(in)
 		sections := make([]ReportSection, 0, len(r.Sections))
 		for i, sec := range r.Sections {
@@ -484,14 +381,7 @@ func (s *Service) ExportMonthlyReportDocument(ctx context.Context, in ReportInpu
 		}
 		b, err := buildDoc(in, title, docNo, periodLine, sections)
 		if err == nil {
-			return &MonthlyReportDocument{
-				Content:    b,
-				Version:    version,
-				Mode:       "llm",
-				Title:      title,
-				DocNo:      docNo,
-				ReportJSON: reportJSONFor(title, docNo, periodLine, sections),
-			}, nil
+			return &MonthlyReportDocument{Content: b, Version: version, Mode: "llm", Title: title, DocNo: docNo}, nil
 		}
 	}
 	b, err := BuildReportDocx(in)
@@ -508,15 +398,7 @@ func (s *Service) ExportMonthlyReportDocument(ctx context.Context, in ReportInpu
 	if err != nil {
 		return nil, err
 	}
-	title := monthlyReportTitle(in)
-	docNo := dash(in.DocNo, "灵医合规〔〕号")
-	return &MonthlyReportDocument{
-		Content:    b,
-		Mode:       mode,
-		Title:      title,
-		DocNo:      docNo,
-		ReportJSON: reportJSONFor(title, docNo, reportPeriodLine(in), deterministicSections(in)),
-	}, nil
+	return &MonthlyReportDocument{Content: b, Mode: mode, Title: monthlyReportTitle(in), DocNo: dash(in.DocNo, "灵医合规〔〕号")}, nil
 }
 
 // ExportMonthlyReportDocx 保留既有签名：只返回 docx 与生成信息。
@@ -553,10 +435,6 @@ func (h *Handler) ExportMonthlyReport(w http.ResponseWriter, r *http.Request) {
 	in.TenantID = tenantID
 	doc, err := h.service.ExportMonthlyReportDocument(r.Context(), in)
 	if err != nil {
-		if strings.Contains(err.Error(), "已归档") {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
