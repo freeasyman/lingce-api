@@ -24,8 +24,10 @@ var medicalDepartmentCodes = map[string]struct{}{
 	"tcm":                {},
 	"dental":             {},
 	"dermatology":        {},
+	"medical_beauty":     {},
 	"ophthalmology":      {},
 	"otolaryngology":     {},
+	"physical_exam":      {},
 	"rehabilitation":     {},
 	"emergency":          {},
 }
