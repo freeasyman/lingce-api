@@ -118,7 +118,7 @@ func (h *Handler) requireAbility(w http.ResponseWriter, r *http.Request, ability
 }
 
 func (h *Handler) RegisterRoutes(mux *http.ServeMux, jwtSecret, internalToken string) {
-	routes := make([]router.Route, 0, 25)
+	routes := make([]router.Route, 0, 35)
 	// 调试接口只校验 JWT、不校验租户与权限，生产环境直接不注册（未匹配返回 404）。
 	// 开发/测试环境保留，便于联调提示词与规则集。
 	if h.debugRoutesEnabled() {
@@ -140,9 +140,32 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux, jwtSecret, internalToken st
 			router.Route{
 				Method: "POST", Path: "/api/v1/compliance/debug/qualifications/checklist/export", Handler: h.ExportQualificationChecklist,
 			},
+			// 资质台账 CRUD 的免鉴权别名：租户从 ?tenant_id= 读取，仅开发/测试环境可用。
+			router.Route{
+				Method: "GET", Path: "/api/v1/compliance/debug/qualifications", Handler: h.ListQualificationsDebug,
+			},
+			router.Route{
+				Method: "POST", Path: "/api/v1/compliance/debug/qualifications", Handler: h.CreateQualificationDebug,
+			},
+			router.Route{
+				Method: "PATCH", Path: "/api/v1/compliance/debug/qualifications/{id}", Handler: h.UpdateQualificationDebug,
+			},
+			router.Route{
+				Method: "DELETE", Path: "/api/v1/compliance/debug/qualifications/{id}", Handler: h.DeleteQualificationDebug,
+			},
 			// 处理决定的免鉴权别名：租户从 ?tenant_id= 读取，仅开发/测试环境可用。
 			router.Route{
 				Method: "POST", Path: "/api/v1/compliance/debug/check-items/{id}/decision", Handler: h.DecideCheckItemDebug,
+			},
+			// 历史报告列表与重新下载的免鉴权别名：租户从 ?tenant_id= 读取。
+			router.Route{
+				Method: "GET", Path: "/api/v1/compliance/debug/reports", Handler: h.ListComplianceReportsDebug,
+			},
+			router.Route{
+				Method: "GET", Path: "/api/v1/compliance/debug/reports/{id}", Handler: h.GetComplianceReportDebug,
+			},
+			router.Route{
+				Method: "GET", Path: "/api/v1/compliance/debug/reports/{id}/download", Handler: h.DownloadComplianceReportDebug,
 			},
 		)
 	}
@@ -164,9 +187,16 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux, jwtSecret, internalToken st
 		router.Route{Method: "POST", Path: "/api/v1/compliance/rules/{id}/disable", Handler: h.DisableRule, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
 		router.Route{Method: "DELETE", Path: "/api/v1/compliance/rules/{id}", Handler: h.DeleteRule, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
 		router.Route{Method: "POST", Path: "/api/v1/compliance/reports/monthly/export", Handler: h.ExportMonthlyReport, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
+		router.Route{Method: "GET", Path: "/api/v1/compliance/reports", Handler: h.ListComplianceReports, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
+		router.Route{Method: "GET", Path: "/api/v1/compliance/reports/{id}", Handler: h.GetComplianceReport, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
+		router.Route{Method: "GET", Path: "/api/v1/compliance/reports/{id}/download", Handler: h.DownloadComplianceReport, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
 		router.Route{Method: "POST", Path: "/api/v1/compliance/check-items/{id}/letter/export", Handler: h.ExportCheckItemLetter, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
 		router.Route{Method: "POST", Path: "/api/v1/compliance/reports/loop/export", Handler: h.ExportLoopList, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
 		router.Route{Method: "POST", Path: "/api/v1/compliance/qualifications/checklist/export", Handler: h.ExportQualificationChecklist, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
+		router.Route{Method: "GET", Path: "/api/v1/compliance/qualifications", Handler: h.ListQualifications, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
+		router.Route{Method: "POST", Path: "/api/v1/compliance/qualifications", Handler: h.CreateQualification, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
+		router.Route{Method: "PATCH", Path: "/api/v1/compliance/qualifications/{id}", Handler: h.UpdateQualification, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
+		router.Route{Method: "DELETE", Path: "/api/v1/compliance/qualifications/{id}", Handler: h.DeleteQualification, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
 		router.Route{
 			Method:   "POST",
 			Path:     "/api/v1/internal/compliance/communication-check",
@@ -188,7 +218,12 @@ func (h *Handler) ListCheckItems(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	// all=1 保留给仍需全量做聚合的页面（风险总览、人员核查记录）；台账页走分页。
 	if q.Get("all") == "1" {
-		items, err := h.service.ListCheckItemsAll(r.Context(), tenantID)
+		period, err := parseOverviewPeriod(q.Get("period"))
+		if err != nil {
+			httputil.WriteBadRequest(w, err.Error())
+			return
+		}
+		items, err := h.service.ListCheckItemsAll(r.Context(), tenantID, period)
 		if err != nil {
 			httputil.WriteInternalError(w, err.Error())
 			return
@@ -475,6 +510,10 @@ func validateComplianceRuleRequest(req ComplianceRuleRequest) error {
 
 // Overview 返回当前租户的全院发现概览。
 //
+// 支持 period=YYYY-MM 按月份过滤：核查事项按 created_at、已核查接诊按
+// compliance_analyzed_encounters.analyzed_at、有问题接诊按事项来源接诊记录去重；
+// 不传 period 时返回全量，保持旧口径兼容。
+//
 // 这是发现数据的聚合接口，不是分析执行日志接口；因此只读取
 // compliance_findings，并沿用当前登录用户的租户校验。
 //
@@ -485,8 +524,12 @@ func (h *Handler) Overview(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	var err error
-	overview, err := h.service.GetOverview(r.Context(), tenantID)
+	period, err := parseOverviewPeriod(r.URL.Query().Get("period"))
+	if err != nil {
+		httputil.WriteBadRequest(w, err.Error())
+		return
+	}
+	overview, err := h.service.getOverview(r.Context(), tenantID, period)
 	if err != nil {
 		httputil.WriteInternalError(w, err.Error())
 		return

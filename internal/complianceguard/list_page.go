@@ -184,10 +184,12 @@ func (s *Service) ListCheckItemsPaged(ctx context.Context, tenantID int64, param
 
 // ListCheckItemsAll 返回全量核查事项（带员工/科室/规则）。仅用于仍需要全量做聚合的
 // 页面（风险总览、人员核查记录）；台账页一律走分页接口。
-func (s *Service) ListCheckItemsAll(ctx context.Context, tenantID int64) ([]CheckItemListItem, error) {
+// 传入 period 时只返回该月份创建的事项，供月度报告按所选月份取明细。
+func (s *Service) ListCheckItemsAll(ctx context.Context, tenantID int64, period *overviewPeriod) ([]CheckItemListItem, error) {
+	start, end := period.args()
 	query := `SELECT ` + checkItemSelectColumnsAliased + checkItemEnrichedColumns +
-		checkItemEnrichedFrom + ` ORDER BY i.created_at DESC`
-	rows, err := s.pool.Query(ctx, query, tenantID)
+		checkItemEnrichedFrom + period.condition("i.created_at") + ` ORDER BY i.created_at DESC`
+	rows, err := s.pool.Query(ctx, query, tenantID, start, end)
 	if err != nil {
 		return nil, fmt.Errorf("list compliance check items: %w", err)
 	}

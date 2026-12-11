@@ -282,22 +282,24 @@ func (s *Service) monthlyTrend(ctx context.Context, tenantID int64) ([]MonthlyTr
 //
 // 接诊总量来自 recordings（排除已删除）；有问题接诊数按核查事项的
 // source_id 关联 recordings 去重，避免同一条接诊的多条事项重复计数。
-func (s *Service) loadEncounterStats(ctx context.Context, tenantID int64, overview *ComplianceOverview) error {
+// 传入 period 时三项分别按 recordings.created_at、analyzed_at、事项 created_at 落在该月。
+func (s *Service) loadEncounterStats(ctx context.Context, tenantID int64, overview *ComplianceOverview, period *overviewPeriod) error {
+	start, end := period.args()
 	if err := s.pool.QueryRow(ctx, `
 		SELECT COUNT(*), COUNT(DISTINCT r.employee_id), COUNT(DISTINCT e.department_id)
 		FROM recordings r
 		LEFT JOIN employees e
 		  ON e.id = r.employee_id AND e.tenant_id = r.tenant_id AND e.deleted_at IS NULL
-		WHERE r.tenant_id = $1 AND r.deleted_at IS NULL
-	`, tenantID).Scan(&overview.EncountersTotal, &overview.DoctorsCount, &overview.DepartmentsCount); err != nil {
+		WHERE r.tenant_id = $1 AND r.deleted_at IS NULL`+period.condition("r.created_at")+`
+	`, tenantID, start, end).Scan(&overview.EncountersTotal, &overview.DoctorsCount, &overview.DepartmentsCount); err != nil {
 		return fmt.Errorf("count compliance encounters: %w", err)
 	}
 
 	if err := s.pool.QueryRow(ctx, `
 		SELECT COUNT(*)
 		FROM compliance_analyzed_encounters
-		WHERE tenant_id = $1
-	`, tenantID).Scan(&overview.AnalyzedEncounters); err != nil {
+		WHERE tenant_id = $1`+period.condition("analyzed_at")+`
+	`, tenantID, start, end).Scan(&overview.AnalyzedEncounters); err != nil {
 		return fmt.Errorf("count analyzed encounters: %w", err)
 	}
 
@@ -306,8 +308,8 @@ func (s *Service) loadEncounterStats(ctx context.Context, tenantID int64, overvi
 		FROM compliance_check_items i
 		JOIN recordings r
 		  ON r.id::text = i.source_id AND r.tenant_id = i.tenant_id AND r.deleted_at IS NULL
-		WHERE i.tenant_id = $1
-	`, tenantID).Scan(&overview.EncountersWithFindings); err != nil {
+		WHERE i.tenant_id = $1`+period.condition("i.created_at")+`
+	`, tenantID, start, end).Scan(&overview.EncountersWithFindings); err != nil {
 		return fmt.Errorf("count compliance encounters with findings: %w", err)
 	}
 

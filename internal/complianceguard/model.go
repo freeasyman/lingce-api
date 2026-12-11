@@ -400,3 +400,44 @@ type ComplianceRuleRequest struct {
 	JudgmentStandard string          `json:"judgment_standard,omitempty"`
 	Definition       json.RawMessage `json:"definition,omitempty"`
 }
+
+// Qualification 是资质台账的一条人员资质。
+//
+// status 由 valid_until 实时计算，不用前端传值；valid_until 为空表示长期有效。
+// 署名：DSH
+// 时间：2026-12-11
+type Qualification struct {
+	ID         string    `json:"id"`
+	TenantID   int64     `json:"tenant_id"`
+	PersonName string    `json:"person_name"`
+	Role       string    `json:"role"`
+	Scope      string    `json:"scope"`
+	MultiSite  string    `json:"multi_site"`
+	Tech       string    `json:"tech"`
+	MainDoctor string    `json:"main_doctor"`
+	AdReview   string    `json:"ad_review"`
+	Status     string    `json:"status"`
+	Note       string    `json:"note"`
+	ValidUntil *string   `json:"valid_until"`
+	CreatedBy  *int64    `json:"created_by,omitempty"`
+	UpdatedBy  *int64    `json:"updated_by,omitempty"`
+	CreatedAt  time.Time `json:"created_at"`
+	UpdatedAt  time.Time `json:"updated_at"`
+}
+
+// QualificationRequest 是新增与更新资质共用的输入。
+//
+// valid_until 使用 Y-M-D；空字符串表示不设置到期日。status 字段即使传入也会被忽略。
+// 署名：DSH
+// 时间：2026-12-11
+type QualificationRequest struct {
+	PersonName string `json:"person_name"`
+	Role       string `json:"role"`
+	Scope      string `json:"scope"`
+	MultiSite  string `json:"multi_site"`
+	Tech       string `json:"tech"`
+	MainDoctor string `json:"main_doctor"`
+	AdReview   string `json:"ad_review"`
+	ValidUntil string `json:"valid_until"`
+	Note       string `json:"note"`
+}
