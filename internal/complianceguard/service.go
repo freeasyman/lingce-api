@@ -367,6 +367,13 @@ func normalizeComplianceRuleRequest(req ComplianceRuleRequest) (ComplianceRuleRe
 	if req.Code == "" || req.Name == "" {
 		return req, fmt.Errorf("code and name are required")
 	}
+	if strings.TrimSpace(req.LegalBasis) == "" {
+		return req, fmt.Errorf("legal_basis is required")
+	}
+	// 只写“《法规》第X条”不算法条依据，必须带上条文内容。
+	if !strings.ContainsAny(req.LegalBasis, "：:") && len([]rune(req.LegalBasis)) < 30 {
+		return req, fmt.Errorf("legal_basis must include article text, got %q", strings.TrimSpace(req.LegalBasis))
+	}
 	if req.Scope != "communication" && req.Scope != "content" {
 		return req, fmt.Errorf("scope must be communication or content")
 	}
