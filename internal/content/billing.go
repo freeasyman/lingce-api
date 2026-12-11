@@ -16,6 +16,7 @@ package content
 // 选题生成、预览、草稿保存、查看/下载、列表查询均不扣量。
 
 import (
+	"crypto/sha1"
 	"context"
 	"errors"
 	"fmt"
@@ -227,6 +228,23 @@ func singleImageDeductionInput(tenantID, contentID int64) (billing.DeductInput, 
 // imageSlotDeductionInput 组装多图交付的扣量请求：shot 1，
 // 幂等键 content:image:<contentID>-<slot>:deliver（图位是图片在本内容里的稳定下标，
 // 同一图位重复生成/重试不会重复扣量）。
+// imageURLDeductionInput 生图扣量的幂等键：按"图片 URL"去重。
+// 历史实现按 contentID+slot 去重，导致同一位置重出多张只扣第一张（漏计费）。
+func imageURLDeductionInput(tenantID, contentID int64, url string) (billing.DeductInput, bool) {
+	url = strings.TrimSpace(url)
+	if contentID <= 0 || url == "" {
+		return billing.DeductInput{}, false
+	}
+	sum := sha1.Sum([]byte(url))
+	return billing.DeductInput{
+		TenantID:       tenantID,
+		ProductCode:    contentBillingProductCode,
+		Items:          []billing.DeductItem{{Unit: contentBillingUnitShot, Amount: 1}},
+		IdempotencyKey: fmt.Sprintf("content:image:%d:%x:deliver", contentID, sum[:8]),
+		Reason:         contentBillingReasonImage,
+	}, true
+}
+
 func imageSlotDeductionInput(tenantID, contentID int64, slot int) (billing.DeductInput, bool) {
 	if contentID <= 0 || slot < 0 {
 		return billing.DeductInput{}, false
@@ -321,11 +339,12 @@ func (s *Service) chargeCardImages(ctx context.Context, tenantID int64, count in
 }
 
 // chargeSingleImage 在单图生成并写入内容成功后扣 shot 1。
-func (s *Service) chargeSingleImage(ctx context.Context, tenantID, contentID int64) {
+// 幂等键按"生成出来的图片 URL"算：同一张图只扣一次，但同一位置重新生成（新 URL）必须再扣。
+func (s *Service) chargeSingleImage(ctx context.Context, tenantID, contentID int64, url string) {
 	if s == nil || s.billing == nil {
 		return
 	}
-	input, ok := singleImageDeductionInput(tenantID, contentID)
+	input, ok := imageURLDeductionInput(tenantID, contentID, url)
 	if !ok {
 		return
 	}
@@ -333,12 +352,14 @@ func (s *Service) chargeSingleImage(ctx context.Context, tenantID, contentID int
 }
 
 // chargeImageSlot 在多图/分镜的某个图位生成并写入内容成功后扣 shot 1。
-func (s *Service) chargeImageSlot(ctx context.Context, tenantID, contentID int64, slot int) {
+// 同样按图片 URL 去重：重出同一图位会产生新 URL，因此会再扣 1 张。
+func (s *Service) chargeImageSlot(ctx context.Context, tenantID, contentID int64, slot int, url string) {
 	if s == nil || s.billing == nil {
 		return
 	}
-	input, ok := imageSlotDeductionInput(tenantID, contentID, slot)
+	input, ok := imageURLDeductionInput(tenantID, contentID, url)
 	if !ok {
+		slog.Warn("content image deduction skipped: empty url", "content_id", contentID, "slot", slot)
 		return
 	}
 	deductOrWarn(ctx, s.billing, input)

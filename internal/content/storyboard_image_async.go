@@ -178,8 +178,8 @@ func (s *Service) generateStoryboardImagesAsync(ctx context.Context, tenantID, c
 		if err := s.store.updateContentItemV2(ctx, tenantID, contentID, "", rec.Title, rec.Body, rec.PublishPackage, newImgs); err != nil {
 			slog.Error("async storyboard images: save", "error", err, "shot_no", job.ShotNo)
 		} else if len(urls) > 0 {
-			// 该镜图片生成并写入内容成功：扣 shot 1 张（同一图位重生成不重复扣）。
-			s.chargeImageSlot(ctx, tenantID, contentID, slot)
+			// 该镜图片生成并写入内容成功：每出一张扣 shot 1（按图片 URL 去重，重出会再扣）。
+			s.chargeImageSlot(ctx, tenantID, contentID, slot, urls[0])
 		}
 		time.Sleep(3 * time.Second)
 	}

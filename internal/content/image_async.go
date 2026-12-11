@@ -74,7 +74,7 @@ func (s *Service) generateImageAsync(ctx context.Context, tenantID, contentID in
 		newURL = imgs[0]
 	}
 	if newURL != "" {
-		s.chargeSingleImage(ctx, tenantID, contentID)
+		s.chargeSingleImage(ctx, tenantID, contentID, newURL)
 	}
 }
 
@@ -191,8 +191,8 @@ func (s *Service) generateImagesAsyncWithSizes(ctx context.Context, tenantID, co
 		if err := s.store.updateContentItemV2(ctx, tenantID, contentID, "", rec.Title, rec.Body, rec.PublishPackage, newImgs); err != nil {
 			slog.Error("async images: save", "error", err, "index", i)
 		} else if len(urls) > 0 {
-			// 该图位生成并写入内容成功：扣 shot 1 张（同一图位重复生成不重复扣）。
-			s.chargeImageSlot(ctx, tenantID, contentID, i)
+			// 该图位生成并写入内容成功：每出一张扣 shot 1（按图片 URL 去重，重出会再扣）。
+			s.chargeImageSlot(ctx, tenantID, contentID, i, urls[0])
 		}
 		time.Sleep(3 * time.Second)
 	}
