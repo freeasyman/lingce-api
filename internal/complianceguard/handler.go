@@ -118,7 +118,7 @@ func (h *Handler) requireAbility(w http.ResponseWriter, r *http.Request, ability
 }
 
 func (h *Handler) RegisterRoutes(mux *http.ServeMux, jwtSecret, internalToken string) {
-	routes := make([]router.Route, 0, 25)
+	routes := make([]router.Route, 0, 35)
 	// 调试接口只校验 JWT、不校验租户与权限，生产环境直接不注册（未匹配返回 404）。
 	// 开发/测试环境保留，便于联调提示词与规则集。
 	if h.debugRoutesEnabled() {
@@ -139,6 +139,19 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux, jwtSecret, internalToken st
 			},
 			router.Route{
 				Method: "POST", Path: "/api/v1/compliance/debug/qualifications/checklist/export", Handler: h.ExportQualificationChecklist,
+			},
+			// 资质台账 CRUD 的免鉴权别名：租户从 ?tenant_id= 读取，仅开发/测试环境可用。
+			router.Route{
+				Method: "GET", Path: "/api/v1/compliance/debug/qualifications", Handler: h.ListQualificationsDebug,
+			},
+			router.Route{
+				Method: "POST", Path: "/api/v1/compliance/debug/qualifications", Handler: h.CreateQualificationDebug,
+			},
+			router.Route{
+				Method: "PATCH", Path: "/api/v1/compliance/debug/qualifications/{id}", Handler: h.UpdateQualificationDebug,
+			},
+			router.Route{
+				Method: "DELETE", Path: "/api/v1/compliance/debug/qualifications/{id}", Handler: h.DeleteQualificationDebug,
 			},
 			// 处理决定的免鉴权别名：租户从 ?tenant_id= 读取，仅开发/测试环境可用。
 			router.Route{
@@ -167,6 +180,10 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux, jwtSecret, internalToken st
 		router.Route{Method: "POST", Path: "/api/v1/compliance/check-items/{id}/letter/export", Handler: h.ExportCheckItemLetter, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
 		router.Route{Method: "POST", Path: "/api/v1/compliance/reports/loop/export", Handler: h.ExportLoopList, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
 		router.Route{Method: "POST", Path: "/api/v1/compliance/qualifications/checklist/export", Handler: h.ExportQualificationChecklist, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
+		router.Route{Method: "GET", Path: "/api/v1/compliance/qualifications", Handler: h.ListQualifications, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
+		router.Route{Method: "POST", Path: "/api/v1/compliance/qualifications", Handler: h.CreateQualification, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
+		router.Route{Method: "PATCH", Path: "/api/v1/compliance/qualifications/{id}", Handler: h.UpdateQualification, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
+		router.Route{Method: "DELETE", Path: "/api/v1/compliance/qualifications/{id}", Handler: h.DeleteQualification, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
 		router.Route{
 			Method:   "POST",
 			Path:     "/api/v1/internal/compliance/communication-check",
