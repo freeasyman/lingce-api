@@ -10964,13 +10964,13 @@ func hospitalLocalDueTime(t time.Time) time.Time {
 // toTaskResponse converts a RecordingTask to TaskResponse
 func toTaskResponse(t *RecordingTask) *TaskResponse {
 	resp := &TaskResponse{
-		ID:            t.ID,
-		TenantID:      t.TenantID,
-		RecordingID:   t.RecordingID,
-		TaskType:      string(t.TaskType),
-		Title:         t.Title,
-		Description:   t.Description,
-		CustomerName:  t.CustomerName,
+		ID:           t.ID,
+		TenantID:     t.TenantID,
+		RecordingID:  t.RecordingID,
+		TaskType:     string(t.TaskType),
+		Title:        t.Title,
+		Description:  t.Description,
+		CustomerName: t.CustomerName, RecordingCustomerName: t.RecordingCustomerName,
 		CustomerPhone: t.CustomerPhone,
 		Priority:      t.Priority,
 		Script:        t.Script,

@@ -287,7 +287,7 @@ func TestSanitizeChannelContent(t *testing.T) {
 func TestRenderUserPromptInjectsGenderAge(t *testing.T) {
 	tmpl := "姓名：{{customer_name}}\n性别：{{customer_gender}}\n年龄：{{customer_age}}\n医生：{{doctor_name}}"
 	req := GenerateRequest{CustomerName: "郑梓涵", DoctorName: "任涛"}
-	out := renderUserPrompt(tmpl, req, "女", "42")
+	out := renderUserPrompt(tmpl, req, "侯玉涵", "女", "42")
 	for _, want := range []string{"姓名：郑梓涵", "性别：女", "年龄：42", "医生：任涛"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("renderUserPrompt output missing %q: %s", want, out)

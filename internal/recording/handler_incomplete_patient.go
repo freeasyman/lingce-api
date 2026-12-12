@@ -114,6 +114,46 @@ func (h *Handler) CompletePatient(w http.ResponseWriter, r *http.Request) {
 	httputil.WriteSuccess(w, map[string]string{"message": "patient promoted"})
 }
 
+// CorrectPatientProfile 允许执行人在任务详情里更正患者姓名/电话（以客户档案为准），
+// 并写审计记录。录音识别姓名只保留在任务快照里，不进入对外话术。
+func (h *Handler) CorrectPatientProfile(w http.ResponseWriter, r *http.Request) {
+	tenantID, id, actorID, ok := h.authorizeIncompleteMutation(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		Name  string `json:"name"`
+		Phone string `json:"phone"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		httputil.WriteBadRequest(w, "Invalid request body")
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	if name == "" || len([]rune(name)) > 50 {
+		httputil.WriteBadRequest(w, "name is required and must be at most 50 characters")
+		return
+	}
+	phone := strings.TrimSpace(req.Phone)
+	if phone != "" {
+		for _, r := range phone {
+			if r < '0' || r > '9' {
+				httputil.WriteBadRequest(w, "phone must contain digits only")
+				return
+			}
+		}
+		if len(phone) < 7 || len(phone) > 20 {
+			httputil.WriteBadRequest(w, "phone length is invalid")
+			return
+		}
+	}
+	if err := h.service.store.UpdateFollowupPatientProfile(r.Context(), tenantID, id, name, phone, actorID); err != nil {
+		httputil.WriteBadRequest(w, err.Error())
+		return
+	}
+	httputil.WriteSuccess(w, map[string]string{"message": "patient profile updated"})
+}
+
 func (h *Handler) AbandonIncompletePatient(w http.ResponseWriter, r *http.Request) {
 	tenantID, id, actorID, ok := h.authorizeIncompleteMutation(w, r)
 	if !ok {

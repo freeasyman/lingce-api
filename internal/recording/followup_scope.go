@@ -2,6 +2,7 @@ package recording
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"time"
 
@@ -230,6 +231,47 @@ func (s *Store) FollowupVisibleEmployeeIDs(ctx context.Context, tenantID, viewer
 // 明确分配给当前员工的任务直接可见；否则再按录音归属员工的数据查看范围判断。
 // 署名：Codex
 // 时间：2026-09-17
+// UpdateFollowupPatientProfile 以随访任务为入口更正客户档案里的患者姓名/电话，并写审计。
+// 录音识别姓名只作为任务快照保留（recording_customer_name），不作为对外称呼。
+func (s *Store) UpdateFollowupPatientProfile(ctx context.Context, tenantID, taskID int64, name string, phone string, actorID int64) error {
+	var customerID int64
+	var oldName, oldPhone string
+	err := s.pool.QueryRow(ctx, `
+		SELECT rt.customer_id, COALESCE(c.name, ''), COALESCE(c.phone, '')
+		FROM recording_tasks rt
+		JOIN customers c ON c.id = rt.customer_id AND c.tenant_id = rt.tenant_id
+		WHERE rt.id = $1 AND rt.tenant_id = $2
+		  AND rt.source_type IN ('follow_up', 'followup')`, taskID, tenantID).Scan(&customerID, &oldName, &oldPhone)
+	if err != nil {
+		if err == pgx.ErrNoRows {
+			return fmt.Errorf("task not found")
+		}
+		return err
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `
+		UPDATE customers
+		SET name = $1,
+		    phone = COALESCE(NULLIF($2, ''), phone),
+		    updated_at = NOW()
+		WHERE tenant_id = $3 AND id = $4`, name, phone, tenantID, customerID); err != nil {
+		return err
+	}
+	detail, _ := json.Marshal(map[string]any{
+		"old_name": oldName, "new_name": name,
+		"old_phone": oldPhone, "new_phone": phone,
+		"actor_employee_id": actorID,
+	})
+	if _, err := tx.Exec(ctx, `INSERT INTO followup_task_audits (tenant_id, task_id, action, detail) VALUES ($1, $2, 'patient_profile_corrected', $3::jsonb)`, tenantID, taskID, string(detail)); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
 // ListFollowupTaskFilterOptions 返回随访任务可用的科室与医生筛选值。
 func (s *Store) ListFollowupTaskFilterOptions(ctx context.Context, tenantID int64) (map[string]any, error) {
 	departments := make([]map[string]any, 0)
