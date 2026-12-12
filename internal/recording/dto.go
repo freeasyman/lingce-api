@@ -1149,6 +1149,7 @@ type TaskResponse struct {
 	Title                 string  `json:"title"`
 	Description           *string `json:"description,omitempty"`
 	CustomerName          *string `json:"customer_name,omitempty"`
+	RecordingCustomerName *string `json:"recording_customer_name,omitempty"`
 	CustomerPhone         *string `json:"customer_phone,omitempty"`
 	Priority              *string `json:"priority,omitempty"`
 	Script                *string `json:"script,omitempty"`

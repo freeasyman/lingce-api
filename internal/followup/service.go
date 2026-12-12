@@ -422,7 +422,7 @@ func (s *Service) processRun(parent context.Context, runID int64) {
 	claimedRun = run
 	req := run.Request
 
-	prompt, userPrompt, err := s.preparePrompt(ctx, req)
+	prompt, userPrompt, customerPromptName, err := s.preparePrompt(ctx, req)
 	if err != nil {
 		failureCtx, failureCancel := context.WithTimeout(context.Background(), 10*time.Second)
 		_ = s.markRunFailure(failureCtx, run, "", "", nil, nil, "PROMPT_ERROR", err, false)
@@ -486,7 +486,7 @@ func (s *Service) processRun(parent context.Context, runID int64) {
 		}
 	}
 	_ = s.writeLLMLog(req, prompt.SystemPrompt, userPrompt, cfg, resp, nil)
-	taskCount, generatedPayload, err := s.saveGeneratedTasks(ctx, req, resp, prompt.Version)
+	taskCount, generatedPayload, err := s.saveGeneratedTasks(ctx, req, resp, prompt.Version, customerPromptName)
 	if err != nil {
 		// LLM 已经成功返回；任务校验或入库失败只记录错误，
 		// 不改变已经返回给 Worker 的 accepted 响应。
@@ -545,15 +545,16 @@ func (s *Service) settleGeneratedTasks(ctx context.Context, run *followupGenerat
 //
 // 署名：Codex
 // 时间：2026-09-10
-func (s *Service) preparePrompt(ctx context.Context, req GenerateRequest) (*promptConfig, string, error) {
+func (s *Service) preparePrompt(ctx context.Context, req GenerateRequest) (*promptConfig, string, string, error) {
 	prompt, err := s.loadPrompt(ctx, req.TenantID)
 	if err != nil {
-		return nil, "", err
+		return nil, "", "", err
 	}
 	// 最后追加当前接口契约，避免旧数据库提示词或租户覆盖遗漏必填字段。
 	prompt.SystemPrompt += followupTimeBasisContract
-	customerGender, customerAge := s.loadCustomerProfileForPrompt(ctx, req)
-	return prompt, renderUserPrompt(prompt.UserPromptTemplate, req, customerGender, customerAge), nil
+	// 患者姓名以客户档案为准：录音识别名可能听错字，只作为审计快照保留，不进入话术。
+	customerName, customerGender, customerAge := s.loadCustomerProfileForPrompt(ctx, req)
+	return prompt, renderUserPrompt(prompt.UserPromptTemplate, req, customerName, customerGender, customerAge), customerName, nil
 }
 
 // loadCustomerProfileForPrompt 读取客户已记录的性别和年龄，注入用户提示词。
@@ -563,21 +564,22 @@ func (s *Service) preparePrompt(ctx context.Context, req GenerateRequest) (*prom
 //
 // 署名：Codex
 // 时间：2026-12-11
-func (s *Service) loadCustomerProfileForPrompt(ctx context.Context, req GenerateRequest) (gender, age string) {
+func (s *Service) loadCustomerProfileForPrompt(ctx context.Context, req GenerateRequest) (name, gender, age string) {
 	if s.pool == nil || req.TenantID <= 0 || req.CustomerID <= 0 {
-		return "", ""
+		return "", "", ""
 	}
-	var rawGender, rawAge string
+	var rawName, rawGender, rawAge string
 	_ = s.pool.QueryRow(ctx, `
-		SELECT COALESCE(NULLIF(trim(gender), ''), ''), COALESCE(age::text, '')
+		SELECT COALESCE(NULLIF(trim(name), ''), ''), COALESCE(NULLIF(trim(gender), ''), ''), COALESCE(age::text, '')
 		FROM customers
 		WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL
-	`, req.TenantID, req.CustomerID).Scan(&rawGender, &rawAge)
+	`, req.TenantID, req.CustomerID).Scan(&rawName, &rawGender, &rawAge)
+	name = greetingCustomerName(rawName)
 	switch strings.TrimSpace(rawGender) {
 	case "男", "女":
 		gender = strings.TrimSpace(rawGender)
 	}
-	return gender, strings.TrimSpace(rawAge)
+	return name, gender, strings.TrimSpace(rawAge)
 }
 
 // claimGenerationRun 把一条待处理记录原子地领取为 processing，并读取请求内容。
@@ -819,7 +821,7 @@ const maxGeneratedFollowupTasks = 2
 //
 // 署名：Codex
 // 时间：2026-09-09
-func (s *Service) saveGeneratedTasks(ctx context.Context, req GenerateRequest, response *llmgateway.TextInferenceResponse, promptVersion string) (int, []byte, error) {
+func (s *Service) saveGeneratedTasks(ctx context.Context, req GenerateRequest, response *llmgateway.TextInferenceResponse, promptVersion, customerPromptName string) (int, []byte, error) {
 	if response == nil {
 		return 0, nil, fmt.Errorf("llm response is nil")
 	}
@@ -827,7 +829,7 @@ func (s *Service) saveGeneratedTasks(ctx context.Context, req GenerateRequest, r
 		return 0, nil, fmt.Errorf("llm response content is empty")
 	}
 
-	payload, err := parseGeneratedTasks(response.Content, req.CustomerName)
+	payload, err := parseGeneratedTasks(response.Content, customerPromptName)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -1558,7 +1560,7 @@ func (s *Service) loadPrompt(ctx context.Context, tenantID int64) (*promptConfig
 //
 // 署名：Codex
 // 时间：2026-09-10
-func renderUserPrompt(template string, req GenerateRequest, customerGender, customerAge string) string {
+func renderUserPrompt(template string, req GenerateRequest, customerName, customerGender, customerAge string) string {
 	values := map[string]string{
 		"tenant_id":          fmt.Sprintf("%d", req.TenantID),
 		"recording_id":       fmt.Sprintf("%d", req.RecordingID),
@@ -1566,7 +1568,7 @@ func renderUserPrompt(template string, req GenerateRequest, customerGender, cust
 		"employee_id":        fmt.Sprintf("%d", req.EmployeeID),
 		"doctor_name":        req.DoctorName,
 		"customer_id":        fmt.Sprintf("%d", req.CustomerID),
-		"customer_name":      req.CustomerName,
+		"customer_name":      customerName,
 		"customer_gender":    customerGender,
 		"customer_age":       customerAge,
 		"recorded_at":        req.RecordedAt,
