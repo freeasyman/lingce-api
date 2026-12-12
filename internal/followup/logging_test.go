@@ -49,7 +49,7 @@ func TestSavedTasksSurviveLogFailure(t *testing.T) {
 	 assigned_to integer, assigned_by text, editable_fields jsonb, generation_source text,
 	 generation_prompt_version text, generation_model text, raw_generation_payload jsonb,
 	 phone_script text, wechat_content text, task_category text, patient_age integer, patient_gender text,
-	 anonymous_patient boolean, time_basis text
+	 anonymous_patient boolean, time_basis text, question_focus text, escalation_hint text, risk_level text, risk_notes text, compliance_notes text
 	);`)
 	if err != nil {
 		t.Fatal(err)
@@ -60,7 +60,7 @@ func TestSavedTasksSurviveLogFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.generatedTasksPath = filepath.Join(blocked, "result.log")
-	response := &llmgateway.TextInferenceResponse{Content: `{"tasks":[{"title":"了解用药困难","category":"understanding","time_basis":"hospital_default","contact_time":"2026-10-09T10:00:00+08:00","purpose":"了解困难","evidence":"患者说不知道怎么使用","phone_script":"您好，请问使用时还有什么困难？"}]}`}
+	response := &llmgateway.TextInferenceResponse{Content: `{"tasks":[{"title":"了解用药困难","category":"understanding","time_basis":"hospital_default","contact_time":"2026-10-09T10:00:00+08:00","purpose":"了解困难","evidence":"患者说不知道怎么使用","phone_script":"您好，请问使用时还有什么困难？","question_focus":"患者用药是否顺利","escalation_hint":"若患者诉明显不适请勾选需要医生关注","risk_level":"attention","risk_notes":"用药调整期需确认执行情况","compliance_notes":"不得建议调整剂量或停药"}]}`}
 	count, payload, err := s.saveGeneratedTasks(ctx, testRequest(), response, "test")
 	if err != nil || count != 1 || !strings.Contains(string(payload), "hospital_default") {
 		t.Fatalf("task result changed after log failure: count=%d payload=%s err=%v", count, payload, err)

@@ -552,7 +552,32 @@ func (s *Service) preparePrompt(ctx context.Context, req GenerateRequest) (*prom
 	}
 	// 最后追加当前接口契约，避免旧数据库提示词或租户覆盖遗漏必填字段。
 	prompt.SystemPrompt += followupTimeBasisContract
-	return prompt, renderUserPrompt(prompt.UserPromptTemplate, req), nil
+	customerGender, customerAge := s.loadCustomerProfileForPrompt(ctx, req)
+	return prompt, renderUserPrompt(prompt.UserPromptTemplate, req, customerGender, customerAge), nil
+}
+
+// loadCustomerProfileForPrompt 读取客户已记录的性别和年龄，注入用户提示词。
+// 性别只保留“男/女”两个有效值，其他值（其他/未知/空）一律视为未提供，
+// 模型按提示词规则退回到全名或“您好”。年龄只用于老年患者的表达适配。
+// 客户不存在或查询失败时返回空值，不阻断生成链路。
+//
+// 署名：Codex
+// 时间：2026-12-11
+func (s *Service) loadCustomerProfileForPrompt(ctx context.Context, req GenerateRequest) (gender, age string) {
+	if s.pool == nil || req.TenantID <= 0 || req.CustomerID <= 0 {
+		return "", ""
+	}
+	var rawGender, rawAge string
+	_ = s.pool.QueryRow(ctx, `
+		SELECT COALESCE(NULLIF(trim(gender), ''), ''), COALESCE(age::text, '')
+		FROM customers
+		WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL
+	`, req.TenantID, req.CustomerID).Scan(&rawGender, &rawAge)
+	switch strings.TrimSpace(rawGender) {
+	case "男", "女":
+		gender = strings.TrimSpace(rawGender)
+	}
+	return gender, strings.TrimSpace(rawAge)
 }
 
 // claimGenerationRun 把一条待处理记录原子地领取为 processing，并读取请求内容。
@@ -763,19 +788,24 @@ type generatedTasksPayload struct {
 }
 
 type generatedTask struct {
-	Category       string   `json:"category"`
-	PhoneScript    string   `json:"phone_script"`
-	WechatContent  string   `json:"wechat_content"`
-	TimeBasis      string   `json:"time_basis"`
-	Title          string   `json:"title"`
-	ContactTime    string   `json:"contact_time"`
-	Purpose        string   `json:"purpose"`
-	Background     string   `json:"background"`
-	Script         string   `json:"script"`
-	Evidence       string   `json:"evidence"`
-	ContactMethod  string   `json:"contact_method"`
-	Executor       string   `json:"executor"`
-	EditableFields []string `json:"editable_fields"`
+	Category        string   `json:"category"`
+	PhoneScript     string   `json:"phone_script"`
+	WechatContent   string   `json:"wechat_content"`
+	TimeBasis       string   `json:"time_basis"`
+	Title           string   `json:"title"`
+	ContactTime     string   `json:"contact_time"`
+	Purpose         string   `json:"purpose"`
+	Background      string   `json:"background"`
+	Script          string   `json:"script"`
+	Evidence        string   `json:"evidence"`
+	QuestionFocus   string   `json:"question_focus"`
+	EscalationHint  string   `json:"escalation_hint"`
+	RiskLevel       string   `json:"risk_level"`
+	RiskNotes       string   `json:"risk_notes"`
+	ComplianceNotes string   `json:"compliance_notes"`
+	ContactMethod   string   `json:"contact_method"`
+	Executor        string   `json:"executor"`
+	EditableFields  []string `json:"editable_fields"`
 }
 
 const maxGeneratedFollowupTasks = 2
@@ -797,7 +827,7 @@ func (s *Service) saveGeneratedTasks(ctx context.Context, req GenerateRequest, r
 		return 0, nil, fmt.Errorf("llm response content is empty")
 	}
 
-	payload, err := parseGeneratedTasks(response.Content)
+	payload, err := parseGeneratedTasks(response.Content, req.CustomerName)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -861,7 +891,7 @@ func (s *Service) writeGeneratedTasksLog(req GenerateRequest, response *llmgatew
 //
 // 署名：Codex
 // 时间：2026-09-09
-func parseGeneratedTasks(content string) (*generatedTasksPayload, error) {
+func parseGeneratedTasks(content, customerName string) (*generatedTasksPayload, error) {
 	normalized := strings.TrimSpace(content)
 	normalized = strings.TrimPrefix(normalized, "```json")
 	normalized = strings.TrimPrefix(normalized, "```JSON")
@@ -877,12 +907,31 @@ func parseGeneratedTasks(content string) (*generatedTasksPayload, error) {
 	}
 	for index := range payload.Tasks {
 		task := &payload.Tasks[index]
+		// 兼容旧模型输出：只写了 script 没写 phone_script 时回退；此后 script 一律是 phone_script 的副本。
 		if task.PhoneScript == "" {
 			task.PhoneScript = task.Script
 		}
-		if task.Script == "" {
-			task.Script = task.PhoneScript
+		// 面向患者的电话/微信内容必须是可直接发送的纯文本：
+		// 清洗 Markdown 符号、装饰性 emoji 和行首【关怀】等内部结构标签。
+		// 原始内容仍保存在 raw_generation_payload 中，便于追溯。
+		task.PhoneScript = sanitizeChannelContent(task.PhoneScript)
+		task.WechatContent = sanitizeChannelContent(task.WechatContent)
+		// 称呼由提示词要求模型直接产生，后端只校验不补写：
+		// 有真实姓名时，电话话术和微信内容第一句必须以“姓名+您好”开头，缺失即判不合格并重试。
+		if name := greetingCustomerName(customerName); name != "" {
+			if !strings.HasPrefix(task.PhoneScript, name+"您好") && !strings.HasPrefix(task.PhoneScript, name+"你好") {
+				return nil, fmt.Errorf("generated task %d phone_script missing patient greeting %q", index, name)
+			}
+			if !strings.HasPrefix(task.WechatContent, name+"您好") && !strings.HasPrefix(task.WechatContent, name+"你好") {
+				return nil, fmt.Errorf("generated task %d wechat_content missing patient greeting %q", index, name)
+			}
 		}
+		task.Script = task.PhoneScript
+		task.QuestionFocus = strings.TrimSpace(task.QuestionFocus)
+		task.EscalationHint = strings.TrimSpace(task.EscalationHint)
+		task.RiskLevel = strings.ToLower(strings.TrimSpace(task.RiskLevel))
+		task.RiskNotes = strings.TrimSpace(task.RiskNotes)
+		task.ComplianceNotes = strings.TrimSpace(task.ComplianceNotes)
 		switch strings.TrimSpace(task.Category) {
 		case "", "care", "execution", "understanding", "milestone":
 		default:
@@ -899,8 +948,40 @@ func parseGeneratedTasks(content string) (*generatedTasksPayload, error) {
 		default:
 			return nil, fmt.Errorf("generated task %d time_basis is invalid", index)
 		}
-		if len([]rune(task.PhoneScript)) > 120 || len([]rune(task.WechatContent)) > 600 {
+		if len([]rune(task.PhoneScript)) > 160 || len([]rune(task.WechatContent)) > 600 {
 			return nil, fmt.Errorf("generated task %d channel content exceeds length limit", index)
+		}
+		if task.QuestionFocus == "" {
+			return nil, fmt.Errorf("generated task %d question_focus is empty", index)
+		}
+		if len([]rune(task.QuestionFocus)) > 60 {
+			return nil, fmt.Errorf("generated task %d question_focus exceeds 60 characters", index)
+		}
+		if task.EscalationHint == "" {
+			return nil, fmt.Errorf("generated task %d escalation_hint is empty", index)
+		}
+		if len([]rune(task.EscalationHint)) > 80 {
+			return nil, fmt.Errorf("generated task %d escalation_hint exceeds 80 characters", index)
+		}
+		switch task.RiskLevel {
+		case "normal", "attention", "high":
+		default:
+			return nil, fmt.Errorf("generated task %d risk_level is invalid", index)
+		}
+		if task.RiskNotes == "" {
+			return nil, fmt.Errorf("generated task %d risk_notes is empty", index)
+		}
+		if len([]rune(task.RiskNotes)) > 60 {
+			return nil, fmt.Errorf("generated task %d risk_notes exceeds 60 characters", index)
+		}
+		if task.ComplianceNotes == "" {
+			return nil, fmt.Errorf("generated task %d compliance_notes is empty", index)
+		}
+		if len([]rune(task.ComplianceNotes)) > 60 {
+			return nil, fmt.Errorf("generated task %d compliance_notes exceeds 60 characters", index)
+		}
+		if task.RiskLevel == "high" && task.EscalationHint == "" {
+			return nil, fmt.Errorf("generated task %d high risk requires escalation_hint", index)
 		}
 		if strings.TrimSpace(task.Title) == "" {
 			return nil, fmt.Errorf("generated task %d title is empty", index)
@@ -925,14 +1006,146 @@ func parseGeneratedTasks(content string) (*generatedTasksPayload, error) {
 			first.Evidence = strings.Join(nonEmptyStrings(first.Evidence, second.Evidence), "\n")
 			first.PhoneScript = strings.Join(nonEmptyStrings(first.PhoneScript, second.PhoneScript), "\n")
 			first.WechatContent = strings.Join(nonEmptyStrings(first.WechatContent, second.WechatContent), "\n\n")
+			first.QuestionFocus = strings.Join(nonEmptyStrings(first.QuestionFocus, second.QuestionFocus), "；")
+			first.EscalationHint = strings.Join(nonEmptyStrings(first.EscalationHint, second.EscalationHint), "；")
+			first.RiskLevel = higherRiskLevel(first.RiskLevel, second.RiskLevel)
+			first.RiskNotes = strings.Join(nonEmptyStrings(first.RiskNotes, second.RiskNotes), "；")
+			first.ComplianceNotes = strings.Join(nonEmptyStrings(first.ComplianceNotes, second.ComplianceNotes), "；")
 			first.Script = first.PhoneScript
-			if len([]rune(first.PhoneScript)) > 120 || len([]rune(first.WechatContent)) > 600 {
+			if len([]rune(first.PhoneScript)) > 160 || len([]rune(first.WechatContent)) > 600 {
 				return nil, fmt.Errorf("merged task channel content exceeds length limit")
 			}
 			payload.Tasks = []generatedTask{first}
 		}
 	}
 	return &payload, nil
+}
+
+// 面向患者的电话/微信内容清洗规则。
+// 提示词已要求模型输出纯文本，这里是第二道防线：即使模型输出带符号，
+// 入库前也保证客户侧拿不到 Markdown、emoji 或内部结构标签。
+//
+// 署名：Codex
+// 时间：2026-12-11
+var (
+	markdownBoldRe          = regexp.MustCompile(`\*\*([^*\n]*)\*\*|__([^_\n]*)__`)
+	markdownCodeRe          = regexp.MustCompile("`([^`\n]*)`")
+	markdownLinkRe          = regexp.MustCompile(`\[([^\]\n]*)\]\([^)\n]*\)`)
+	markdownHeadingRe       = regexp.MustCompile(`(?m)^[ \t]{0,3}#{1,6}[ \t]+`)
+	markdownQuoteRe         = regexp.MustCompile(`(?m)^[ \t]{0,3}>[ \t]?`)
+	markdownOrderedListRe   = regexp.MustCompile(`(?m)^[ \t]{0,3}([0-9]+)[.)][ \t]+`)
+	markdownUnorderedListRe = regexp.MustCompile(`(?m)^[ \t]{0,3}[-*+][ \t]+`)
+)
+
+// channelLabelWhitelist 是模型历史输出中出现过的内部结构标签。
+// 只有这些词出现在行首括号里才删除；药品名等句中括号（如【粉葛】）保持不变。
+var channelLabelWhitelist = map[string]bool{
+	"关怀": true, "事项": true, "问题与帮助": true, "帮助与问题": true,
+	"问题及帮助": true, "明确问题及帮助": true, "术后关怀": true, "术前准备提醒": true,
+	"术后小贴士": true, "手术时间": true, "主刀医生": true, "重要提示": true,
+	"下一步行动": true, "复诊提醒": true, "术后注意事项": true, "术后预期": true,
+	"术后复查": true, "温馨提示": true, "需要关注": true,
+	"帮助": true, "问题": true, "提醒": true, "建议": true, "注意事项": true, "注意": true,
+}
+
+// sanitizeChannelContent 清洗 phone_script / wechat_content：
+// 去掉 Markdown 符号和装饰性 emoji，并删除行首的内部结构标签。
+func sanitizeChannelContent(content string) string {
+	if strings.TrimSpace(content) == "" {
+		return ""
+	}
+	s := content
+	s = markdownBoldRe.ReplaceAllString(s, "$1$2")
+	s = markdownCodeRe.ReplaceAllString(s, "$1")
+	s = markdownLinkRe.ReplaceAllString(s, "$1")
+	s = markdownHeadingRe.ReplaceAllString(s, "")
+	s = markdownQuoteRe.ReplaceAllString(s, "")
+	s = markdownOrderedListRe.ReplaceAllString(s, "$1. ")
+	s = markdownUnorderedListRe.ReplaceAllString(s, "• ")
+	lines := strings.Split(s, "\n")
+	for index, line := range lines {
+		lines[index] = stripLeadingLabel(stripDecorativeSymbols(line))
+	}
+	s = strings.Join(lines, "\n")
+	s = strings.ReplaceAll(s, "\n\n\n", "\n\n")
+	return strings.TrimSpace(s)
+}
+
+// stripLeadingLabel 去掉行首的【关怀】等内部结构标签；句中括号不受影响。
+func stripLeadingLabel(line string) string {
+	trimmed := strings.TrimLeft(line, " \t")
+	if !strings.HasPrefix(trimmed, "【") {
+		return line
+	}
+	end := strings.Index(trimmed, "】")
+	if end <= 0 {
+		return line
+	}
+	inner := strings.TrimSpace(trimmed[len("【"):end])
+	rest := trimmed[end+len("】"):]
+	if channelLabelWhitelist[inner] {
+		return rest
+	}
+	if strings.TrimSpace(rest) == "" && len([]rune(inner)) <= 12 {
+		return ""
+	}
+	return line
+}
+
+// higherRiskLevel 返回两档风险中更高的一档（high > attention > normal）。
+func higherRiskLevel(a, b string) string {
+	rank := func(level string) int {
+		switch strings.ToLower(strings.TrimSpace(level)) {
+		case "high":
+			return 3
+		case "attention":
+			return 2
+		case "normal":
+			return 1
+		default:
+			return 0
+		}
+	}
+	if rank(a) >= rank(b) {
+		return strings.ToLower(strings.TrimSpace(a))
+	}
+	return strings.ToLower(strings.TrimSpace(b))
+}
+
+// greetingCustomerName 返回可称呼的真实姓名；占位符/手机号返回空串。
+func greetingCustomerName(name string) string {
+	t := strings.TrimSpace(name)
+	if t == "" || strings.HasPrefix(t, "[") || strings.Contains(t, "【") {
+		return ""
+	}
+	for _, marker := range []string{"接待", "未命名", "匿名", "未知", "客户"} {
+		if strings.Contains(t, marker) {
+			return ""
+		}
+	}
+	digits := 0
+	for _, r := range t {
+		if r >= '0' && r <= '9' {
+			digits++
+		}
+	}
+	if digits >= 7 && digits == len([]rune(t)) {
+		return ""
+	}
+	return t
+}
+
+// stripDecorativeSymbols 去掉装饰性 emoji 和箭头等符号，保留中文与普通标点。
+func stripDecorativeSymbols(s string) string {
+	var builder strings.Builder
+	builder.Grow(len(s))
+	for _, r := range s {
+		if (r >= 0x2190 && r <= 0x21FF) || (r >= 0x2600 && r <= 0x27BF) || (r >= 0x1F000 && r <= 0x1FAFF) || r == 0xFE0F {
+			continue
+		}
+		builder.WriteRune(r)
+	}
+	return builder.String()
 }
 
 func parseContactTime(value string) (time.Time, error) {
@@ -1016,7 +1229,8 @@ func (s *Service) persistGeneratedTasks(ctx context.Context, req GenerateRequest
 		}
 		purpose := strings.TrimSpace(task.Purpose)
 		background := strings.TrimSpace(task.Background)
-		description := strings.Join(nonEmptyStrings(purpose, background), "\n")
+		// description 只存纯目的（一句话），背景单独放 background，避免列表/详情把背景当目的展示。
+		description := purpose
 		contactReason := purpose
 		if contactReason == "" {
 			contactReason = strings.TrimSpace(task.Title)
@@ -1061,7 +1275,8 @@ func (s *Service) persistGeneratedTasks(ctx context.Context, req GenerateRequest
 				purpose, background, evidence, contact_method, doctor_name,
 				assigned_to, assigned_by,
 				editable_fields, generation_source, generation_prompt_version,
-				generation_model, raw_generation_payload, phone_script, wechat_content, task_category, patient_age, patient_gender, anonymous_patient, time_basis
+				generation_model, raw_generation_payload, phone_script, wechat_content, task_category, patient_age, patient_gender, anonymous_patient, time_basis,
+				question_focus, escalation_hint, risk_level, risk_notes, compliance_notes
 			)
 			VALUES (
 				$1, $2, $3, $4,
@@ -1070,7 +1285,8 @@ func (s *Service) persistGeneratedTasks(ctx context.Context, req GenerateRequest
 				NULLIF($12, ''), NULLIF($13, ''), NULLIF($14, ''),
 				NULLIF($15, ''), NULLIF($16, ''),
 				$17::integer, CASE WHEN $17::integer IS NULL THEN NULL ELSE 'partnership' END,
-				$18::jsonb, 'ai_generated', $19, NULLIF($20, ''), $21::jsonb, NULLIF($22, ''), NULLIF($23, ''), NULLIF($24, ''), $25, $26, $27, NULLIF($28, '')
+				$18::jsonb, 'ai_generated', $19, NULLIF($20, ''), $21::jsonb, NULLIF($22, ''), NULLIF($23, ''), NULLIF($24, ''), $25, $26, $27, NULLIF($28, ''),
+				NULLIF($29, ''), NULLIF($30, ''), NULLIF($31, ''), NULLIF($32, ''), NULLIF($33, '')
 			)
 		`,
 			req.TenantID, req.RecordingID, req.CustomerID, req.CustomerName, customerPhone,
@@ -1079,6 +1295,8 @@ func (s *Service) persistGeneratedTasks(ctx context.Context, req GenerateRequest
 			strings.TrimSpace(task.Evidence), strings.TrimSpace(task.ContactMethod),
 			strings.TrimSpace(req.DoctorName), assignedTo, editableFieldsJSON, promptVersion,
 			response.ModelCode, rawTask, strings.TrimSpace(task.PhoneScript), strings.TrimSpace(task.WechatContent), category, patientAge, patientGender, anonymousPatient, strings.TrimSpace(task.TimeBasis),
+			strings.TrimSpace(task.QuestionFocus), strings.TrimSpace(task.EscalationHint),
+			strings.TrimSpace(task.RiskLevel), strings.TrimSpace(task.RiskNotes), strings.TrimSpace(task.ComplianceNotes),
 		)
 		if err == nil {
 			_, err = tx.Exec(ctx, `UPDATE recording_tasks SET task_category=$1 WHERE tenant_id=$2 AND recording_id=$3 AND title=$4 AND id=(SELECT MAX(id) FROM recording_tasks WHERE tenant_id=$2 AND recording_id=$3 AND title=$4)`, category, req.TenantID, req.RecordingID, strings.TrimSpace(task.Title))
@@ -1264,10 +1482,12 @@ const followupTimeBasisContract = `
 【随访接口时间依据契约】
 每条任务必须输出 time_basis，仅允许 doctor_explicit、objective_node、hospital_default。
 doctor_explicit：医生明确指定的日期或相对时间；objective_node：明确复诊、检查或治疗节点；
-hospital_default：存在明确后续执行事项或患者疑问/困难，但医生没有指定联系日期，按医院默认规则联系。
-医院默认规则：就诊后的下一个工作日上午10:00；contact_time 填写“医院默认”，由服务端计算；相对日期以 recorded_at 为基准。
+hospital_default：仅用于需要尽快联系的任务，按医院默认规则安排。
+医院默认规则：就诊后的下一个工作日上午10:00；contact_time 填写“医院默认”，由服务端计算。
+未来事项任务（复诊/复查/手术等）必须按联系时刻规则输出具体日期，不得填写“医院默认”。
+事项日期不得编造（“6月份”不能写成“6月19日复诊”）；相对日期以 recorded_at 为基准。
 不得编造医生指定日期或医学依据；没有后续动作、疑问或困难时返回 {"tasks":[]}。
-每条任务字段必须包含 title、contact_time、time_basis、purpose、background、script、phone_script、wechat_content、evidence、contact_method、executor、category、editable_fields。
+每条任务字段必须包含 title、contact_time、time_basis、purpose、background、phone_script、wechat_content、evidence、question_focus、escalation_hint、risk_level、risk_notes、compliance_notes、contact_method、executor、category、editable_fields。
 `
 
 // loadPrompt 从现有提示词管理表读取随访提示词。
@@ -1338,7 +1558,7 @@ func (s *Service) loadPrompt(ctx context.Context, tenantID int64) (*promptConfig
 //
 // 署名：Codex
 // 时间：2026-09-10
-func renderUserPrompt(template string, req GenerateRequest) string {
+func renderUserPrompt(template string, req GenerateRequest, customerGender, customerAge string) string {
 	values := map[string]string{
 		"tenant_id":          fmt.Sprintf("%d", req.TenantID),
 		"recording_id":       fmt.Sprintf("%d", req.RecordingID),
@@ -1347,6 +1567,8 @@ func renderUserPrompt(template string, req GenerateRequest) string {
 		"doctor_name":        req.DoctorName,
 		"customer_id":        fmt.Sprintf("%d", req.CustomerID),
 		"customer_name":      req.CustomerName,
+		"customer_gender":    customerGender,
+		"customer_age":       customerAge,
 		"recorded_at":        req.RecordedAt,
 		"cleaned_transcript": req.CleanedTranscript,
 	}

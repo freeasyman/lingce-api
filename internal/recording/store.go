@@ -2450,6 +2450,7 @@ func (s *Store) ListRecordingTasks(ctx context.Context, req TaskListRequest) ([]
 			COALESCE(rt.script, '') ILIKE $%d OR
 			COALESCE(rt.contact_reason, '') ILIKE $%d OR
 			COALESCE(rt.doctor_name, '') ILIKE $%d OR
+			rt.id::text ILIKE $%d OR
 			EXISTS (
 				SELECT 1
 				FROM recordings owner_recording
@@ -2457,7 +2458,7 @@ func (s *Store) ListRecordingTasks(ctx context.Context, req TaskListRequest) ([]
 				WHERE owner_recording.id = rt.recording_id
 				  AND COALESCE(NULLIF(owner_employee.full_name, ''), COALESCE(owner_employee.name, ''), '') ILIKE $%d
 			)
-		)`, argIndex, argIndex, argIndex, argIndex, argIndex, argIndex, argIndex))
+		)`, argIndex, argIndex, argIndex, argIndex, argIndex, argIndex, argIndex, argIndex))
 		args = append(args, "%"+strings.TrimSpace(*req.Keyword)+"%")
 		argIndex++
 	}
@@ -2488,6 +2489,24 @@ func (s *Store) ListRecordingTasks(ctx context.Context, req TaskListRequest) ([]
 			clause = "NOT " + clause
 		}
 		conditions = append(conditions, clause)
+	}
+
+	if req.DepartmentID != nil && *req.DepartmentID > 0 {
+		conditions = append(conditions, fmt.Sprintf(`EXISTS (
+			SELECT 1
+			FROM recordings dept_recording
+			JOIN employees dept_employee ON dept_employee.id = dept_recording.employee_id
+			WHERE dept_recording.id = rt.recording_id
+			  AND dept_recording.tenant_id = rt.tenant_id
+			  AND dept_employee.department_id = $%d
+		)`, argIndex))
+		args = append(args, *req.DepartmentID)
+		argIndex++
+	}
+	if req.DoctorName != nil && strings.TrimSpace(*req.DoctorName) != "" {
+		conditions = append(conditions, fmt.Sprintf("COALESCE(rt.doctor_name, '') = $%d", argIndex))
+		args = append(args, strings.TrimSpace(*req.DoctorName))
+		argIndex++
 	}
 
 	if req.TaskType != nil {
@@ -2578,13 +2597,25 @@ func (s *Store) ListRecordingTasks(ctx context.Context, req TaskListRequest) ([]
 	}
 	query := fmt.Sprintf(`
 		SELECT rt.id, rt.tenant_id, rt.recording_id, rt.source_type AS task_type, rt.title, rt.description,
-		       COALESCE(NULLIF(c.name, ''), rt.customer_name) AS customer_name, COALESCE(NULLIF(rt.customer_phone, ''), c.phone), rt.priority, rt.script, rt.contact_reason, rt.background, rt.evidence, rt.contact_method, rt.doctor_name, rt.task_category, rt.anonymous_patient, rt.patient_age, rt.patient_gender, rt.phone_script, rt.wechat_content, rt.execution_result, rt.execution_difficulty, rt.doctor_escalation, rt.escalation_status, rt.escalation_resolution, rt.next_contact_at, rt.patient_replied, rt.revisit_attended, rt.issue_resolved, rt.patient_understanding, rt.time_basis, rt.source_type, rt.source_detail,
+		       COALESCE(NULLIF(c.name, ''), rt.customer_name) AS customer_name, COALESCE(NULLIF(rt.customer_phone, ''), c.phone), rt.priority, rt.script, rt.contact_reason, rt.background, rt.evidence, rt.contact_method, rt.doctor_name, COALESCE(dept.name, '') AS department_name, rt.task_category, rt.anonymous_patient, rt.patient_age, rt.patient_gender, rt.phone_script, rt.wechat_content, rt.execution_result, rt.execution_difficulty, rt.doctor_escalation, rt.escalation_status, rt.escalation_resolution, rt.next_contact_at, rt.patient_replied, rt.revisit_attended, rt.issue_resolved, rt.patient_understanding, rt.time_basis, rt.question_focus, rt.escalation_hint, rt.risk_level, rt.risk_notes, rt.compliance_notes, rt.source_type, rt.source_detail,
 		       rt.assigned_to, NULL::bigint AS assigned_by, rt.assignment_status, rt.execution_status,
 		       rt.status, rt.due_at AS due_date, rt.completed_at, NULL::bigint AS completed_by,
 		       NULL::timestamp AS cancelled_at, NULL::text AS cancel_reason,
 		       rt.returned_at, rt.returned_by, rt.return_reason, rt.created_at, rt.updated_at
 		FROM recording_tasks rt
 		LEFT JOIN customers c ON c.id = rt.customer_id AND c.tenant_id = rt.tenant_id
+		LEFT JOIN LATERAL (
+			SELECT COALESCE(d.name, '') AS name
+			FROM recordings dept_recording
+			LEFT JOIN employees dept_employee ON dept_employee.id = dept_recording.employee_id
+			LEFT JOIN employees doctor_employee ON doctor_employee.tenant_id = rt.tenant_id
+				AND doctor_employee.deleted_at IS NULL
+				AND COALESCE(NULLIF(doctor_employee.full_name, ''), doctor_employee.name, '') = COALESCE(rt.doctor_name, '')
+			LEFT JOIN departments d ON d.id = COALESCE(dept_employee.department_id, doctor_employee.department_id)
+			WHERE dept_recording.id = rt.recording_id
+			  AND dept_recording.tenant_id = rt.tenant_id
+			LIMIT 1
+		) dept ON true
 		WHERE %s
 		ORDER BY %s
 		LIMIT $%d OFFSET $%d
@@ -2603,7 +2634,7 @@ func (s *Store) ListRecordingTasks(ctx context.Context, req TaskListRequest) ([]
 		var t RecordingTask
 		if err := rows.Scan(
 			&t.ID, &t.TenantID, &t.RecordingID, &t.TaskType, &t.Title, &t.Description,
-			&t.CustomerName, &t.CustomerPhone, &t.Priority, &t.Script, &t.ContactReason, &t.Background, &t.Evidence, &t.ContactMethod, &t.DoctorName, &t.TaskCategory, &t.AnonymousPatient, &t.PatientAge, &t.PatientGender, &t.PhoneScript, &t.WechatContent, &t.ExecutionResult, &t.ExecutionDifficulty, &t.DoctorEscalation, &t.EscalationStatus, &t.EscalationResolution, &t.NextContactAt, &t.PatientReplied, &t.RevisitAttended, &t.IssueResolved, &t.PatientUnderstanding, &t.TimeBasis, &t.SourceType, &t.SourceDetail,
+			&t.CustomerName, &t.CustomerPhone, &t.Priority, &t.Script, &t.ContactReason, &t.Background, &t.Evidence, &t.ContactMethod, &t.DoctorName, &t.DepartmentName, &t.TaskCategory, &t.AnonymousPatient, &t.PatientAge, &t.PatientGender, &t.PhoneScript, &t.WechatContent, &t.ExecutionResult, &t.ExecutionDifficulty, &t.DoctorEscalation, &t.EscalationStatus, &t.EscalationResolution, &t.NextContactAt, &t.PatientReplied, &t.RevisitAttended, &t.IssueResolved, &t.PatientUnderstanding, &t.TimeBasis, &t.QuestionFocus, &t.EscalationHint, &t.RiskLevel, &t.RiskNotes, &t.ComplianceNotes, &t.SourceType, &t.SourceDetail,
 			&t.AssignedTo, &t.AssignedBy, &t.AssignmentStatus, &t.ExecutionStatus, &t.Status, &t.DueDate, &t.CompletedAt,
 			&t.CompletedBy, &t.CancelledAt, &t.CancelReason, &t.ReturnedAt, &t.ReturnedBy, &t.ReturnReason, &t.CreatedAt, &t.UpdatedAt,
 		); err != nil {
@@ -2623,13 +2654,16 @@ func (s *Store) GetTaskByID(ctx context.Context, id int64, followupOnly bool) (*
 	}
 	query := `
 		SELECT rt.id, rt.tenant_id, rt.recording_id, rt.source_type AS task_type, rt.title, rt.description,
-		       COALESCE(NULLIF(c.name, ''), rt.customer_name) AS customer_name, COALESCE(NULLIF(rt.customer_phone, ''), c.phone), rt.priority, rt.script, rt.contact_reason, rt.background, rt.evidence, rt.contact_method, rt.doctor_name, rt.task_category, rt.anonymous_patient, rt.patient_age, rt.patient_gender, rt.phone_script, rt.wechat_content, rt.execution_result, rt.execution_difficulty, rt.doctor_escalation, rt.escalation_status, rt.escalation_resolution, rt.next_contact_at, rt.patient_replied, rt.revisit_attended, rt.issue_resolved, rt.patient_understanding, rt.time_basis, rt.source_type, rt.source_detail,
+		       COALESCE(NULLIF(c.name, ''), rt.customer_name) AS customer_name, COALESCE(NULLIF(rt.customer_phone, ''), c.phone), rt.priority, rt.script, rt.contact_reason, rt.background, rt.evidence, rt.contact_method, rt.doctor_name, COALESCE(dept.name, '') AS department_name, rt.task_category, rt.anonymous_patient, rt.patient_age, rt.patient_gender, rt.phone_script, rt.wechat_content, rt.execution_result, rt.execution_difficulty, rt.doctor_escalation, rt.escalation_status, rt.escalation_resolution, rt.next_contact_at, rt.patient_replied, rt.revisit_attended, rt.issue_resolved, rt.patient_understanding, rt.time_basis, rt.question_focus, rt.escalation_hint, rt.risk_level, rt.risk_notes, rt.compliance_notes, rt.source_type, rt.source_detail,
 		       rt.assigned_to, NULL::bigint AS assigned_by, rt.assignment_status, rt.execution_status,
 		       rt.status, rt.due_at AS due_date, rt.completed_at, NULL::bigint AS completed_by,
 		       NULL::timestamp AS cancelled_at, NULL::text AS cancel_reason,
 		       rt.returned_at, rt.returned_by, rt.return_reason, rt.created_at, rt.updated_at
 		FROM recording_tasks rt
 		LEFT JOIN customers c ON c.id = rt.customer_id AND c.tenant_id = rt.tenant_id
+		LEFT JOIN recordings dept_recording ON dept_recording.id = rt.recording_id AND dept_recording.tenant_id = rt.tenant_id
+		LEFT JOIN employees dept_employee ON dept_employee.id = dept_recording.employee_id
+		LEFT JOIN departments dept ON dept.id = dept_employee.department_id
 		WHERE rt.id = $1` + sourceCondition + `
 		  AND EXISTS (
 			SELECT 1 FROM recordings doctor_recording
@@ -2645,7 +2679,7 @@ func (s *Store) GetTaskByID(ctx context.Context, id int64, followupOnly bool) (*
 	var t RecordingTask
 	err := s.pool.QueryRow(ctx, query, id).Scan(
 		&t.ID, &t.TenantID, &t.RecordingID, &t.TaskType, &t.Title, &t.Description,
-		&t.CustomerName, &t.CustomerPhone, &t.Priority, &t.Script, &t.ContactReason, &t.Background, &t.Evidence, &t.ContactMethod, &t.DoctorName, &t.TaskCategory, &t.AnonymousPatient, &t.PatientAge, &t.PatientGender, &t.PhoneScript, &t.WechatContent, &t.ExecutionResult, &t.ExecutionDifficulty, &t.DoctorEscalation, &t.EscalationStatus, &t.EscalationResolution, &t.NextContactAt, &t.PatientReplied, &t.RevisitAttended, &t.IssueResolved, &t.PatientUnderstanding, &t.TimeBasis, &t.SourceType, &t.SourceDetail,
+		&t.CustomerName, &t.CustomerPhone, &t.Priority, &t.Script, &t.ContactReason, &t.Background, &t.Evidence, &t.ContactMethod, &t.DoctorName, &t.DepartmentName, &t.TaskCategory, &t.AnonymousPatient, &t.PatientAge, &t.PatientGender, &t.PhoneScript, &t.WechatContent, &t.ExecutionResult, &t.ExecutionDifficulty, &t.DoctorEscalation, &t.EscalationStatus, &t.EscalationResolution, &t.NextContactAt, &t.PatientReplied, &t.RevisitAttended, &t.IssueResolved, &t.PatientUnderstanding, &t.TimeBasis, &t.QuestionFocus, &t.EscalationHint, &t.RiskLevel, &t.RiskNotes, &t.ComplianceNotes, &t.SourceType, &t.SourceDetail,
 		&t.AssignedTo, &t.AssignedBy, &t.AssignmentStatus, &t.ExecutionStatus, &t.Status, &t.DueDate, &t.CompletedAt,
 		&t.CompletedBy, &t.CancelledAt, &t.CancelReason, &t.ReturnedAt, &t.ReturnedBy, &t.ReturnReason, &t.CreatedAt, &t.UpdatedAt,
 	)

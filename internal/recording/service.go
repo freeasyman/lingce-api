@@ -5238,6 +5238,11 @@ func (s *Service) getTask(ctx context.Context, id int64, followupOnly bool) (*Ta
 	return toTaskResponse(task), nil
 }
 
+// ListFollowupTaskFilterOptions 返回随访任务列表可用的科室与医生筛选值。
+func (s *Service) ListFollowupTaskFilterOptions(ctx context.Context, tenantID int64) (map[string]any, error) {
+	return s.store.ListFollowupTaskFilterOptions(ctx, tenantID)
+}
+
 // CanViewFollowupTask 对外提供任务可见范围校验，供移动端等其他入口复用。
 // 署名：Codex
 // 时间：2026-09-11
@@ -10947,6 +10952,15 @@ func strOrDefault(v *string, def string) string {
 
 // Helper functions
 
+// hospitalLocalDueTime treats a zone-less due_at wall clock as Beijing hospital time.
+func hospitalLocalDueTime(t time.Time) time.Time {
+	loc := time.FixedZone("CST", 8*3600)
+	if loaded, err := time.LoadLocation("Asia/Shanghai"); err == nil {
+		loc = loaded
+	}
+	return time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), 0, loc)
+}
+
 // toTaskResponse converts a RecordingTask to TaskResponse
 func toTaskResponse(t *RecordingTask) *TaskResponse {
 	resp := &TaskResponse{
@@ -10964,18 +10978,19 @@ func toTaskResponse(t *RecordingTask) *TaskResponse {
 		Background:    t.Background,
 		Evidence:      t.Evidence,
 		ContactMethod: t.ContactMethod,
-		DoctorName:    t.DoctorName,
-		TaskCategory:  t.TaskCategory, AnonymousPatient: t.AnonymousPatient, PatientAge: t.PatientAge, PatientGender: t.PatientGender,
+		DoctorName:    t.DoctorName, DepartmentName: t.DepartmentName,
+		TaskCategory: t.TaskCategory, AnonymousPatient: t.AnonymousPatient, PatientAge: t.PatientAge, PatientGender: t.PatientGender,
 		PhoneScript: t.PhoneScript, WechatContent: t.WechatContent, ExecutionResult: t.ExecutionResult, ExecutionDifficulty: t.ExecutionDifficulty,
 		DoctorEscalation: t.DoctorEscalation,
 		PatientReplied:   t.PatientReplied, RevisitAttended: t.RevisitAttended, IssueResolved: t.IssueResolved, PatientUnderstanding: t.PatientUnderstanding, TimeBasis: t.TimeBasis,
+		QuestionFocus: t.QuestionFocus, EscalationHint: t.EscalationHint, RiskLevel: t.RiskLevel, RiskNotes: t.RiskNotes, ComplianceNotes: t.ComplianceNotes,
 		EscalationStatus: t.EscalationStatus, EscalationResolution: t.EscalationResolution,
 		SourceType:       t.SourceType,
 		SourceDetail:     t.SourceDetail,
 		AssignedTo:       t.AssignedTo,
 		AssignedBy:       t.AssignedBy,
 		AssignmentStatus: t.AssignmentStatus, ExecutionStatus: t.ExecutionStatus,
-		IsOverdue:    t.ExecutionStatus != nil && *t.ExecutionStatus == "to_execute" && t.DueDate != nil && t.DueDate.Before(time.Now()),
+		IsOverdue:    t.ExecutionStatus != nil && *t.ExecutionStatus == "to_execute" && t.DueDate != nil && hospitalLocalDueTime(*t.DueDate).Before(time.Now()),
 		Status:       string(t.Status),
 		CompletedBy:  t.CompletedBy,
 		CancelReason: t.CancelReason,
@@ -10990,7 +11005,9 @@ func toTaskResponse(t *RecordingTask) *TaskResponse {
 	}
 
 	if t.DueDate != nil {
-		formatted := t.DueDate.Format("2006-01-02T15:04:05Z07:00")
+		// due_at 是医院本地墙钟时间（列无时区），统一按北京时间对外输出，
+		// 避免被前端按 UTC 解析造成 8 小时偏移。
+		formatted := hospitalLocalDueTime(*t.DueDate).Format("2006-01-02T15:04:05+08:00")
 		resp.DueDate = &formatted
 		resp.DueAt = &formatted
 	}

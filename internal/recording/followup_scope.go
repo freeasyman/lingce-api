@@ -230,6 +230,78 @@ func (s *Store) FollowupVisibleEmployeeIDs(ctx context.Context, tenantID, viewer
 // 明确分配给当前员工的任务直接可见；否则再按录音归属员工的数据查看范围判断。
 // 署名：Codex
 // 时间：2026-09-17
+// ListFollowupTaskFilterOptions 返回随访任务可用的科室与医生筛选值。
+func (s *Store) ListFollowupTaskFilterOptions(ctx context.Context, tenantID int64) (map[string]any, error) {
+	departments := make([]map[string]any, 0)
+	rows, err := s.pool.Query(ctx, `
+		SELECT DISTINCT dep.id, dep.name
+		FROM recording_tasks rt
+		JOIN recordings r ON r.id = rt.recording_id AND r.tenant_id = rt.tenant_id
+		JOIN employees e ON e.id = r.employee_id
+		JOIN departments dep ON dep.id = e.department_id
+		WHERE rt.tenant_id = $1
+		  AND rt.source_type IN ('follow_up', 'followup')
+		  AND COALESCE(dep.name, '') <> ''
+		ORDER BY dep.name`, tenantID)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var id int64
+		var name string
+		if err := rows.Scan(&id, &name); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		departments = append(departments, map[string]any{"id": id, "name": name})
+	}
+	rows.Close()
+
+	executors := make([]map[string]any, 0)
+	executorRows, err := s.pool.Query(ctx, `
+		SELECT DISTINCT e.id, COALESCE(NULLIF(e.full_name, ''), e.name, '')
+		FROM recording_tasks rt
+		JOIN employees e ON e.id = rt.assigned_to AND e.deleted_at IS NULL
+		WHERE rt.tenant_id = $1
+		  AND rt.source_type IN ('follow_up', 'followup')
+		ORDER BY 2`, tenantID)
+	if err != nil {
+		return nil, err
+	}
+	for executorRows.Next() {
+		var id int64
+		var name string
+		if err := executorRows.Scan(&id, &name); err != nil {
+			executorRows.Close()
+			return nil, err
+		}
+		executors = append(executors, map[string]any{"id": id, "name": name})
+	}
+	executorRows.Close()
+
+	doctors := make([]string, 0)
+	rows, err = s.pool.Query(ctx, `
+		SELECT DISTINCT trim(rt.doctor_name)
+		FROM recording_tasks rt
+		WHERE rt.tenant_id = $1
+		  AND rt.source_type IN ('follow_up', 'followup')
+		  AND NULLIF(trim(COALESCE(rt.doctor_name, '')), '') IS NOT NULL
+		ORDER BY 1`, tenantID)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		doctors = append(doctors, name)
+	}
+	rows.Close()
+	return map[string]any{"departments": departments, "doctors": doctors, "executors": executors}, nil
+}
+
 func (s *Store) CanViewFollowupTask(ctx context.Context, taskID, tenantID, viewerID int64) (bool, error) {
 	var allowed bool
 	err := s.pool.QueryRow(ctx, `
