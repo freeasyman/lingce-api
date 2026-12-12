@@ -15,7 +15,13 @@ import (
 // 生成后写回 content.images（替换为这一张），并清空 generation_status。
 // 复用分镜异步的 generation_status 机制：浏览器退出不中断。
 func (s *Service) generateImageAsync(ctx context.Context, tenantID, contentID int64, prompt, referenceImage, logoURL, qrURL, size string, slot int) {
-	_ = s.store.setContentGenerationStatus(ctx, tenantID, contentID, "running", -1)
+	// 单图重出：状态用 redoing + 图位，刷新后前端能精确显示"正在重出第 N 张"。
+	// （slot < 0 表示调用方没指定图位，退回 running/-1 的批量语义）
+	stage, shot := "running", -1
+	if slot >= 0 {
+		stage, shot = "redoing", slot
+	}
+	_ = s.store.setContentGenerationStatus(ctx, tenantID, contentID, stage, shot)
 	defer func() { _ = s.store.setContentGenerationStatus(ctx, tenantID, contentID, "", -1) }()
 
 	meta := &ImageAssetMeta{
@@ -101,6 +107,11 @@ func (h *Handler) GenerateImageAsync(w http.ResponseWriter, r *http.Request) {
 			httputil.WriteJSON(w, http.StatusConflict, map[string]any{"error": "该内容正在生成中，请稍后再试", "code": "generation_in_progress"})
 		}
 		return
+	}
+	// 记录本次重出的图位（generation_shot_index）：刷新后前端能精确显示
+	// 「正在重出第 N 张（其它图不动）」，而不是把它当成整篇批量在跑。
+	if req.Slot >= 0 {
+		_ = h.service.store.setContentGenerationStatus(r.Context(), tenantID, req.ContentID, "redoing", req.Slot)
 	}
 	// 图片生成入口的交付前预检：单图 shot 1 张。额度不足拒绝开始生成。
 	if err := h.service.ensureAsyncImageQuota(r.Context(), tenantID, 1); err != nil {
