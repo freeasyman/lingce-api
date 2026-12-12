@@ -96,30 +96,22 @@ func TestCardImageBilling(t *testing.T) {
 		t.Fatalf("count = %d, want 2", got)
 	}
 
-	input, ok := cardImageDeductionInput(7, 2, "content:card-image:req-1")
-	if !ok {
-		t.Fatal("expected card image deduction input")
-	}
-	if input.ProductCode != contentBillingProductCode || len(input.Items) != 1 ||
-		input.Items[0].Unit != contentBillingUnitShot || input.Items[0].Amount != 2 {
-		t.Fatalf("unexpected input: %#v", input)
-	}
-	if input.IdempotencyKey != "content:card-image:req-1" {
-		t.Fatalf("idempotency key = %q", input.IdempotencyKey)
-	}
-	if _, ok := cardImageDeductionInput(7, 0, "k"); ok {
-		t.Fatal("zero delivered images must not deduct")
-	}
-	if _, ok := cardImageDeductionInput(7, 1, " "); ok {
-		t.Fatal("empty idempotency key must not deduct")
-	}
-
 	fake := newFakeContentBilling()
 	svc := newContentTestService(fake, 0, nil)
-	svc.chargeCardImages(context.Background(), 7, 2, "content:card-image:req-1")
-	svc.chargeCardImages(context.Background(), 7, 2, "content:card-image:req-1")
+
+	// 生图唯一出口：每次成功扣 shot=张数；同一请求头键重放不重复扣；空交付不扣。
+	svc.chargeGeneratedImages(context.Background(), 7, "req-1", []string{"a.png", "b.png"})
+	svc.chargeGeneratedImages(context.Background(), 7, "req-1", []string{"a.png", "b.png"})
 	if got := fake.chargedCount("content:card-image:req-1"); got != 1 {
 		t.Fatalf("card image charged %d times, want 1", got)
+	}
+	if got := fake.deductCount(); got != 2 {
+		t.Fatalf("deduct attempts = %d, want 2", got)
+	}
+	before := fake.deductCount()
+	svc.chargeGeneratedImages(context.Background(), 7, "", nil)
+	if fake.deductCount() != before {
+		t.Fatal("empty delivery must not deduct")
 	}
 }
 
@@ -155,20 +147,20 @@ func TestContentEmptyDeliveryGuards(t *testing.T) {
 
 // 同步生图的 Idempotency-Key 必须规范化成计费层可接受的格式，否则扣量会被
 // INVALID_REQUEST 拒掉、图片却已经交付（漏扣）。
-func TestCardImageIdempotencyKey(t *testing.T) {
-	if got := cardImageIdempotencyKey("req-123"); got != "content:card-image:req-123" {
+func TestImageGenerationIdempotencyKey(t *testing.T) {
+	if got := imageGenerationIdempotencyKey("req-123"); got != "content:card-image:req-123" {
 		t.Fatalf("key = %q", got)
 	}
-	if got := cardImageIdempotencyKey("  req-456  "); got != "content:card-image:req-456" {
+	if got := imageGenerationIdempotencyKey("  req-456  "); got != "content:card-image:req-456" {
 		t.Fatalf("trimmed key = %q", got)
 	}
 	// 缺失/含空白/非法空段/超长都退回唯一键（仍可扣量）。
 	for _, header := range []string{"", "has space", "a::b", strings.Repeat("x", 200)} {
-		got := cardImageIdempotencyKey(header)
-		if !strings.HasPrefix(got, "content:card-image:") || len(got) > 128 {
+		got := imageGenerationIdempotencyKey(header)
+		if !strings.HasPrefix(got, "content:image:") || len(got) > 128 {
 			t.Fatalf("header %q -> invalid key %q", header, got)
 		}
-		if got == cardImageIdempotencyKey(header) && header != "" {
+		if got == imageGenerationIdempotencyKey(header) && header != "" {
 			t.Fatalf("unexpected deterministic key for invalid header %q", header)
 		}
 	}

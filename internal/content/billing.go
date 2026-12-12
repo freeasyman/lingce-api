@@ -16,7 +16,7 @@ package content
 // 选题生成、预览、草稿保存、查看/下载、列表查询均不扣量。
 
 import (
-	"crypto/sha1"
+	"github.com/google/uuid"
 	"context"
 	"errors"
 	"fmt"
@@ -210,54 +210,6 @@ func articleDeductionInput(tenantID, articleID int64) (billing.DeductInput, bool
 	}, true
 }
 
-// singleImageDeductionInput 组装"一份内容只交付一张图"的扣量请求：shot 1，
-// 幂等键 content:image:<contentID>:deliver。
-func singleImageDeductionInput(tenantID, contentID int64) (billing.DeductInput, bool) {
-	if contentID <= 0 {
-		return billing.DeductInput{}, false
-	}
-	return billing.DeductInput{
-		TenantID:       tenantID,
-		ProductCode:    contentBillingProductCode,
-		Items:          []billing.DeductItem{{Unit: contentBillingUnitShot, Amount: 1}},
-		IdempotencyKey: fmt.Sprintf("content:image:%d:deliver", contentID),
-		Reason:         contentBillingReasonImage,
-	}, true
-}
-
-// imageSlotDeductionInput 组装多图交付的扣量请求：shot 1，
-// 幂等键 content:image:<contentID>-<slot>:deliver（图位是图片在本内容里的稳定下标，
-// 同一图位重复生成/重试不会重复扣量）。
-// imageURLDeductionInput 生图扣量的幂等键：按"图片 URL"去重。
-// 历史实现按 contentID+slot 去重，导致同一位置重出多张只扣第一张（漏计费）。
-func imageURLDeductionInput(tenantID, contentID int64, url string) (billing.DeductInput, bool) {
-	url = strings.TrimSpace(url)
-	if contentID <= 0 || url == "" {
-		return billing.DeductInput{}, false
-	}
-	sum := sha1.Sum([]byte(url))
-	return billing.DeductInput{
-		TenantID:       tenantID,
-		ProductCode:    contentBillingProductCode,
-		Items:          []billing.DeductItem{{Unit: contentBillingUnitShot, Amount: 1}},
-		IdempotencyKey: fmt.Sprintf("content:image:%d:%x:deliver", contentID, sum[:8]),
-		Reason:         contentBillingReasonImage,
-	}, true
-}
-
-func imageSlotDeductionInput(tenantID, contentID int64, slot int) (billing.DeductInput, bool) {
-	if contentID <= 0 || slot < 0 {
-		return billing.DeductInput{}, false
-	}
-	return billing.DeductInput{
-		TenantID:       tenantID,
-		ProductCode:    contentBillingProductCode,
-		Items:          []billing.DeductItem{{Unit: contentBillingUnitShot, Amount: 1}},
-		IdempotencyKey: fmt.Sprintf("content:image:%d-%d:deliver", contentID, slot),
-		Reason:         contentBillingReasonImage,
-	}, true
-}
-
 // chargeInsight 在需求洞察成功落库后扣 hour。worker 异步交付不设预检闸门；
 // 时长未知时跳过扣量，扣量失败只告警。
 func (s *Service) chargeInsight(ctx context.Context, tenantID, recordingID int64) {
@@ -309,60 +261,35 @@ func normalizeCardImageCount(n int) int {
 	return n
 }
 
-// cardImageDeductionInput 组装同步生图接口的扣量请求：按实际交付张数扣 shot。
-// key 由调用方生成（优先 Idempotency-Key 请求头），用于系统重试去重。
-func cardImageDeductionInput(tenantID int64, count int, key string) (billing.DeductInput, bool) {
-	key = strings.TrimSpace(key)
-	if count <= 0 || key == "" {
-		return billing.DeductInput{}, false
+// chargeGeneratedImages 在生图唯一出口（GenerateCardImageWithMeta）成功产出图片后扣 shot。
+// 语义：只要生成了图（上游模型已经产生了成本），就向客户计费，与内容状态/图位/URL 无关。
+// 幂等键：调用方传入的请求头键（同步接口的 Idempotency-Key，用于系统重试去重），
+// 未传或非法时退化为每次调用一个唯一键（宁可每次生成都计费，不能漏扣）。
+func (s *Service) chargeGeneratedImages(ctx context.Context, tenantID int64, key string, urls []string) {
+	if s == nil || s.billing == nil || len(urls) == 0 {
+		return
 	}
-	return billing.DeductInput{
+	input := billing.DeductInput{
 		TenantID:       tenantID,
 		ProductCode:    contentBillingProductCode,
-		Items:          []billing.DeductItem{{Unit: contentBillingUnitShot, Amount: float64(count)}},
-		IdempotencyKey: key,
+		Items:          []billing.DeductItem{{Unit: contentBillingUnitShot, Amount: float64(len(urls))}},
+		IdempotencyKey: imageGenerationIdempotencyKey(key),
 		Reason:         contentBillingReasonImage,
-	}, true
-}
-
-// chargeCardImages 在同步生图接口成功返回图片后按实际张数扣 shot。
-// 只对真正返回的图片计费（空交付不扣）；扣量失败只告警，不影响已生成的图片。
-func (s *Service) chargeCardImages(ctx context.Context, tenantID int64, count int, key string) {
-	if s == nil || s.billing == nil {
-		return
-	}
-	input, ok := cardImageDeductionInput(tenantID, count, key)
-	if !ok {
-		return
 	}
 	deductOrWarn(ctx, s.billing, input)
 }
 
-// chargeSingleImage 在单图生成并写入内容成功后扣 shot 1。
-// 幂等键按"生成出来的图片 URL"算：同一张图只扣一次，但同一位置重新生成（新 URL）必须再扣。
-func (s *Service) chargeSingleImage(ctx context.Context, tenantID, contentID int64, url string) {
-	if s == nil || s.billing == nil {
-		return
+// imageGenerationIdempotencyKey 把请求头规范化成 <module>:<object>:<action> 格式；
+// 缺失/非法/超长时退回唯一键。与同步接口历史上 cardImageIdempotencyKey 语义一致。
+func imageGenerationIdempotencyKey(header string) string {
+	header = strings.TrimSpace(header)
+	if header != "" {
+		candidate := "content:card-image:" + header
+		if len(candidate) <= 128 && !strings.ContainsAny(candidate, " \t\r\n") && !strings.Contains(candidate, "::") && !strings.HasSuffix(candidate, ":") {
+			return candidate
+		}
 	}
-	input, ok := imageURLDeductionInput(tenantID, contentID, url)
-	if !ok {
-		return
-	}
-	deductOrWarn(ctx, s.billing, input)
-}
-
-// chargeImageSlot 在多图/分镜的某个图位生成并写入内容成功后扣 shot 1。
-// 同样按图片 URL 去重：重出同一图位会产生新 URL，因此会再扣 1 张。
-func (s *Service) chargeImageSlot(ctx context.Context, tenantID, contentID int64, slot int, url string) {
-	if s == nil || s.billing == nil {
-		return
-	}
-	input, ok := imageURLDeductionInput(tenantID, contentID, url)
-	if !ok {
-		slog.Warn("content image deduction skipped: empty url", "content_id", contentID, "slot", slot)
-		return
-	}
-	deductOrWarn(ctx, s.billing, input)
+	return "content:image:" + uuid.NewString()
 }
 
 // deductOrWarn 调用计费扣量：ErrAlreadyDeducted 视为幂等成功，其余错误只告警。

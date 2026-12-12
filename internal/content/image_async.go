@@ -66,16 +66,7 @@ func (s *Service) generateImageAsync(ctx context.Context, tenantID, contentID in
 		slog.Error("async image: save", "error", err, "content_id", contentID)
 		return
 	}
-	// 图片生成并写入内容成功：扣 shot 1 张；扣量失败只告警，不回滚图片。
-	newURL := ""
-	if slot >= 0 && slot < len(imgs) {
-		newURL = imgs[slot]
-	} else if len(imgs) > 0 {
-		newURL = imgs[0]
-	}
-	if newURL != "" {
-		s.chargeSingleImage(ctx, tenantID, contentID, newURL)
-	}
+	// 计费已在生图唯一出口（GenerateCardImageWithMeta）完成：每张新图成功即扣 shot 1。
 }
 
 // imageGenerateTimeout 单张生图的硬超时。provider 正常 40–120 秒，慢的时候 150 秒以上，
@@ -190,9 +181,6 @@ func (s *Service) generateImagesAsyncWithSizes(ctx context.Context, tenantID, co
 		newImgs, _ := json.Marshal(imgs)
 		if err := s.store.updateContentItemV2(ctx, tenantID, contentID, "", rec.Title, rec.Body, rec.PublishPackage, newImgs); err != nil {
 			slog.Error("async images: save", "error", err, "index", i)
-		} else if len(urls) > 0 {
-			// 该图位生成并写入内容成功：每出一张扣 shot 1（按图片 URL 去重，重出会再扣）。
-			s.chargeImageSlot(ctx, tenantID, contentID, i, urls[0])
 		}
 		time.Sleep(3 * time.Second)
 	}
