@@ -232,9 +232,17 @@ func (s *Service) RecoverStaleGeneration(ctx context.Context) (int64, error) {
 		return 0, nil
 	}
 	// 回传被清理的内容 id，启动日志里能看到"重启打断了哪些生成"，便于事后补图
+	// 同时给草稿打一个"上次生成被中断"的标记：前端加载时能明确告诉用户
+	// "这张没生成出来，请重试"，而不是静默停在旧图上。
 	rows, err := s.store.pool.Query(ctx, `
 		UPDATE content_items
-		SET generation_status = '', generation_shot_index = -1, updated_at = now()
+		SET generation_status = '',
+		    generation_shot_index = -1,
+		    body = CASE
+		             WHEN COALESCE(body, '') = '' THEN body
+		             ELSE (body::jsonb || jsonb_build_object('generation_interrupted', true))::text
+		           END,
+		    updated_at = now()
 		WHERE COALESCE(generation_status, '') <> ''
 		RETURNING id`)
 	if err != nil {
