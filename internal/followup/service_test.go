@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -244,5 +245,70 @@ func TestAcceptGenerationRunUsesAnalysisRunID(t *testing.T) {
 	var count int
 	if err := s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM followup_generation_runs WHERE analysis_run_id IS NOT NULL`).Scan(&count); err != nil || count != 2 {
 		t.Fatalf("analysis run count=%d, err=%v", count, err)
+	}
+}
+
+// TestSanitizeChannelContent 验证面向患者的电话/微信内容清洗：
+// Markdown 符号、行首内部标签、装饰性 emoji 会被移除，句中药品括号保留。
+// 署名：Codex；时间：2026-12-11
+func TestSanitizeChannelContent(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"bold", "下次复诊定在**6月份**", "下次复诊定在6月份"},
+		{"underscore bold", "请__务必__按时服药", "请务必按时服药"},
+		{"inline code", "使用`胶囊器`分装药粉", "使用胶囊器分装药粉"},
+		{"link", "参考[操作指南](http://example.com)", "参考操作指南"},
+		{"heading", "# 注意事项", "注意事项"},
+		{"quote", "> 医生交代：注意休息", "医生交代：注意休息"},
+		{"ordered list", "1. 术后注意事项：佩戴墨镜", "1. 术后注意事项：佩戴墨镜"},
+		{"unordered list", "- 忌口羊肉", "• 忌口羊肉"},
+		{"inline label", "【关怀】您好，我是周明医生的助理。", "您好，我是周明医生的助理。"},
+		{"own line label", "【关怀】\n洪先生您好，我是医生的助理。", "洪先生您好，我是医生的助理。"},
+		{"drug bracket kept", "将方剂中的【粉葛】去掉，加入【毛桃】20克", "将方剂中的【粉葛】去掉，加入【毛桃】20克"},
+		{"emoji and bold", "✨ **术后小贴士**：\n1. **严格点药**", "术后小贴士：\n1. 严格点药"},
+		{"plain text kept", "您好，最近身体怎么样？", "您好，最近身体怎么样？"},
+		{"single word label", "【问题】请问目前恢复得怎么样？", "请问目前恢复得怎么样？"},
+		{"help label", "【帮助】如果需要协助随时说。", "如果需要协助随时说。"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := sanitizeChannelContent(tc.in); got != tc.want {
+				t.Fatalf("sanitizeChannelContent(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestRenderUserPromptInjectsGenderAge 验证性别/年龄注入用户提示词。
+// 署名：Codex；时间：2026-12-11
+func TestRenderUserPromptInjectsGenderAge(t *testing.T) {
+	tmpl := "姓名：{{customer_name}}\n性别：{{customer_gender}}\n年龄：{{customer_age}}\n医生：{{doctor_name}}"
+	req := GenerateRequest{CustomerName: "郑梓涵", DoctorName: "任涛"}
+	out := renderUserPrompt(tmpl, req, "女", "42")
+	for _, want := range []string{"姓名：郑梓涵", "性别：女", "年龄：42", "医生：任涛"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("renderUserPrompt output missing %q: %s", want, out)
+		}
+	}
+	if strings.Contains(out, "{{") {
+		t.Fatalf("renderUserPrompt left unresolved placeholder: %s", out)
+	}
+}
+
+func TestGreetingCustomerName(t *testing.T) {
+	cases := map[string]string{
+		"侯玉涵":                   "侯玉涵",
+		"":                      "",
+		"[12-11 20:56 周明接待的客户]": "",
+		"13912345678":           "",
+		"匿名患者":                  "",
+	}
+	for input, want := range cases {
+		if got := greetingCustomerName(input); got != want {
+			t.Fatalf("greetingCustomerName(%q) = %q, want %q", input, got, want)
+		}
 	}
 }

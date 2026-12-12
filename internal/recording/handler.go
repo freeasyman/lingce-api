@@ -129,6 +129,7 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux, jwtSecret string) {
 		{Method: "GET", Path: "/api/v1/recordings/stats/by-scene", Handler: h.GetStatsByScene, Auth: true},
 		{Method: "GET", Path: "/api/v1/recordings/stats/by-source", Handler: h.GetStatsBySource, Auth: true},
 		{Method: "GET", Path: "/api/v1/recording-tasks", Handler: h.ListRecordingTasks, Auth: true},
+		{Method: "GET", Path: "/api/v1/recording-tasks/filter-options", Handler: h.ListFollowupTaskFilterOptions, Auth: true},
 		{Method: "GET", Path: "/api/v1/recording-tasks/{id}", Handler: h.GetTask, Auth: true},
 		{Method: "POST", Path: "/api/v1/recording-tasks/{id}/actions/complete", Handler: h.CompleteTask, Auth: true},
 		{Method: "POST", Path: "/api/v1/recording-tasks/{id}/actions/cancel", Handler: h.CancelTask, Auth: true},
@@ -1095,6 +1096,32 @@ func (h *Handler) ListRecordingTasks(w http.ResponseWriter, r *http.Request) {
 	}
 
 	httputil.WritePaginated(w, tasks, int64(total), req.Page, req.PageSize)
+}
+
+// ListFollowupTaskFilterOptions 返回随访任务列表的科室与医生筛选项。
+func (h *Handler) ListFollowupTaskFilterOptions(w http.ResponseWriter, r *http.Request) {
+	claims := middleware.GetUserClaims(r.Context())
+	if claims == nil {
+		httputil.WriteUnauthorized(w, "Invalid token")
+		return
+	}
+	tenantID, tenantErr := getTaskTenantIDFromClaimsOrQuery(claims, r)
+	if tenantErr != nil {
+		httputil.WriteForbidden(w, tenantErr.Error())
+		return
+	}
+	if claims.UserType != auth.UserTypeAdmin {
+		if err := h.requireFollowupAbility(r.Context(), claims, tenantID, followuppermission.AbilityTaskRead); err != nil {
+			httputil.WriteForbidden(w, err.Error())
+			return
+		}
+	}
+	options, err := h.service.ListFollowupTaskFilterOptions(r.Context(), tenantID)
+	if err != nil {
+		httputil.WriteInternalError(w, err.Error())
+		return
+	}
+	httputil.WriteSuccess(w, options)
 }
 
 // GetTask handles getting a recording task by ID
