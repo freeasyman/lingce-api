@@ -1129,6 +1129,8 @@ type TaskListRequest struct {
 	Status           *TaskStatus `json:"status,omitempty"`
 	TaskType         *TaskType   `json:"task_type,omitempty"`
 	Keyword          *string     `json:"keyword,omitempty"`
+	DepartmentID     *int64      `json:"department_id,omitempty"`
+	DoctorName       *string     `json:"doctor_name,omitempty"`
 	Priority         *string     `json:"priority,omitempty"`
 	DueBucket        *string     `json:"due_bucket,omitempty"`
 	Sort             *string     `json:"sort,omitempty"`
@@ -1168,6 +1170,12 @@ type TaskResponse struct {
 	EscalationResolution  *string `json:"escalation_resolution,omitempty"`
 	NextContactAt         *string `json:"next_contact_at,omitempty"`
 	TimeBasis             *string `json:"time_basis,omitempty"`
+	DepartmentName        *string `json:"department_name,omitempty"`
+	QuestionFocus         *string `json:"question_focus,omitempty"`
+	EscalationHint        *string `json:"escalation_hint,omitempty"`
+	RiskLevel             *string `json:"risk_level,omitempty"`
+	RiskNotes             *string `json:"risk_notes,omitempty"`
+	ComplianceNotes       *string `json:"compliance_notes,omitempty"`
 	PatientReplied        *bool   `json:"patient_replied,omitempty"`
 	RevisitAttended       *bool   `json:"revisit_attended,omitempty"`
 	IssueResolved         *bool   `json:"issue_resolved,omitempty"`
