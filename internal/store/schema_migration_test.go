@@ -61,3 +61,20 @@ func TestMigrationUpSQLExcludesDownSections(t *testing.T) {
 		t.Fatalf("migration without goose markers changed: %q", got)
 	}
 }
+
+func TestFilterSchemaMigrationsAfterBaseline(t *testing.T) {
+	t.Parallel()
+	migrations := []schemaMigration{
+		{Version: "20260820_004"},
+		{Version: "20261113_016"},
+		{Version: "20261211_005"},
+		{Version: "20261213_008"},
+	}
+	got := filterSchemaMigrationsAfter(migrations, "20261113_016")
+	if len(got) != 2 || got[0].Version != "20261211_005" || got[1].Version != "20261213_008" {
+		t.Fatalf("unexpected tail after baseline: %#v", got)
+	}
+	if all := filterSchemaMigrationsAfter(migrations, ""); len(all) != len(migrations) {
+		t.Fatalf("empty baseline should keep all migrations, got %d", len(all))
+	}
+}

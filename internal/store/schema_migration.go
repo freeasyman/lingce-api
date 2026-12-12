@@ -38,12 +38,30 @@ type schemaMigration struct {
 
 // ApplySchemaMigrations applies embedded versioned schema migrations exactly once.
 func ApplySchemaMigrations(ctx context.Context, pool *pgxpool.Pool, maxVersion string) error {
-	migrations, err := loadEmbeddedSchemaMigrations(maxVersion)
+	return applySchemaMigrations(ctx, pool, "", maxVersion)
+}
+
+// ApplySchemaMigrationsAfter applies only migrations newer than afterVersion.
+// Production uses schema.mode=baseline: historical migrations before the
+// baseline were applied through the audited convergence file and are not all
+// present in api_schema_migrations. Replaying them would mutate or fail against
+// the newer baseline schema, so baseline mode must only apply the new tail.
+func ApplySchemaMigrationsAfter(ctx context.Context, pool *pgxpool.Pool, afterVersion, maxVersion string) error {
+	return applySchemaMigrations(ctx, pool, afterVersion, maxVersion)
+}
+
+func applySchemaMigrations(ctx context.Context, pool *pgxpool.Pool, afterVersion, maxVersion string) error {
+	allMigrations, err := loadEmbeddedSchemaMigrations(maxVersion)
 	if err != nil {
 		return err
 	}
-	if len(migrations) == 0 {
+	if len(allMigrations) == 0 {
 		return fmt.Errorf("no embedded schema migrations found")
+	}
+	migrations := filterSchemaMigrationsAfter(allMigrations, afterVersion)
+	if len(migrations) == 0 {
+		slog.Info("no schema migrations to apply after baseline", "after_version", afterVersion)
+		return nil
 	}
 
 	conn, err := pool.Acquire(ctx)
@@ -69,7 +87,7 @@ func ApplySchemaMigrations(ctx context.Context, pool *pgxpool.Pool, maxVersion s
 	if err != nil {
 		return err
 	}
-	if err := validateNoUnknownAppliedMigrations(applied, migrations); err != nil {
+	if err := validateNoUnknownAppliedMigrations(applied, allMigrations); err != nil {
 		return err
 	}
 
@@ -203,6 +221,20 @@ func loadEmbeddedSchemaMigrations(maxVersion string) ([]schemaMigration, error) 
 		return migrations[i].Version < migrations[j].Version
 	})
 	return filterSchemaMigrationsByMaxVersion(migrations, maxVersion), nil
+}
+
+func filterSchemaMigrationsAfter(migrations []schemaMigration, afterVersion string) []schemaMigration {
+	afterVersion = strings.TrimSpace(afterVersion)
+	if afterVersion == "" {
+		return migrations
+	}
+	filtered := make([]schemaMigration, 0, len(migrations))
+	for _, migration := range migrations {
+		if migration.Version > afterVersion {
+			filtered = append(filtered, migration)
+		}
+	}
+	return filtered
 }
 
 func filterSchemaMigrationsByMaxVersion(migrations []schemaMigration, maxVersion string) []schemaMigration {

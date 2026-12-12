@@ -169,7 +169,12 @@ func main() {
 
 	if *migrateOnly {
 		slog.Info("applying schema migrations")
-		if err := store.ApplySchemaMigrations(ctx, pool, cfg.Schema.MaxMigrationVersion); err != nil {
+		if strings.EqualFold(cfg.Schema.Mode, "baseline") {
+			if err := store.ApplySchemaMigrationsAfter(ctx, pool, cfg.Schema.BaselineVersion, cfg.Schema.MaxMigrationVersion); err != nil {
+				slog.Error("failed to apply schema migrations after baseline", "error", err)
+				os.Exit(1)
+			}
+		} else if err := store.ApplySchemaMigrations(ctx, pool, cfg.Schema.MaxMigrationVersion); err != nil {
 			slog.Error("failed to apply schema migrations", "error", err)
 			os.Exit(1)
 		}
