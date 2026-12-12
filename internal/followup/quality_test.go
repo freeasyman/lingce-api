@@ -7,7 +7,7 @@ import (
 )
 
 func TestGeneratedTaskQuality(t *testing.T) {
-	valid := `{"tasks":[{"title":"了解用药困难","category":"understanding","time_basis":"doctor_explicit","contact_time":"2026-10-09T10:00:00+08:00","purpose":"了解困难","evidence":"患者说不知道怎么使用","phone_script":"您好，请问使用时还有什么困难？","wechat_content":"您好，想了解您使用时是否还有困难。"}]}`
+	valid := `{"tasks":[{"title":"了解用药困难","category":"understanding","time_basis":"doctor_explicit","contact_time":"2026-10-09T10:00:00+08:00","purpose":"了解困难","evidence":"患者说不知道怎么使用","phone_script":"您好，请问使用时还有什么困难？","wechat_content":"您好，想了解您使用时是否还有困难。","question_focus":"患者用药是否顺利","escalation_hint":"若患者诉明显不适请勾选需要医生关注","risk_level":"attention","risk_notes":"用药调整期需确认执行情况","compliance_notes":"不得建议调整剂量或停药"}]}`
 	cases := []struct {
 		name, input string
 		invalid     bool
@@ -19,12 +19,18 @@ func TestGeneratedTaskQuality(t *testing.T) {
 		{"missing_purpose", strings.Replace(valid, `"purpose":"了解困难"`, `"purpose":""`, 1), true},
 		{"missing_time_basis", strings.Replace(valid, `"time_basis":"doctor_explicit",`, "", 1), true},
 		{"invalid_time_basis", strings.Replace(valid, "doctor_explicit", "invented", 1), true},
-		{"long_phone", strings.Replace(valid, "您好，请问使用时还有什么困难？", strings.Repeat("字", 121), 1), true},
+		{"long_phone", strings.Replace(valid, "您好，请问使用时还有什么困难？", strings.Repeat("字", 161), 1), true},
+		{"missing_question_focus", strings.Replace(valid, `"question_focus":"患者用药是否顺利",`, "", 1), true},
+		{"missing_escalation_hint", strings.Replace(valid, `,"escalation_hint":"若患者诉明显不适请勾选需要医生关注"`, "", 1), true},
+		{"missing_risk_level", strings.Replace(valid, `,"risk_level":"attention"`, "", 1), true},
+		{"invalid_risk_level", strings.Replace(valid, "attention", "urgent", 1), true},
+		{"missing_risk_notes", strings.Replace(valid, `,"risk_notes":"用药调整期需确认执行情况"`, "", 1), true},
+		{"missing_compliance_notes", strings.Replace(valid, `,"compliance_notes":"不得建议调整剂量或停药"`, "", 1), true},
 		{"invalid_date", strings.Replace(valid, "2026-10-09T10:00:00+08:00", "尽快", 1), true},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			p, err := parseGeneratedTasks(c.input)
+			p, err := parseGeneratedTasks(c.input, "")
 			if (err != nil) != c.invalid {
 				t.Fatalf("unexpected error: %v", err)
 			}
