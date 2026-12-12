@@ -123,22 +123,9 @@ func TestContentDeductionInputs(t *testing.T) {
 		}
 	})
 
-	t.Run("single image", func(t *testing.T) {
-		input, ok := singleImageDeductionInput(7, 13)
-		if !ok {
-			t.Fatal("expected single image deduction input")
-		}
-		assertDeduction(t, input, contentBillingProductCode, contentBillingUnitShot, 1, "content:image:13:deliver")
-	})
-
-	t.Run("image slot", func(t *testing.T) {
-		input, ok := imageSlotDeductionInput(7, 13, 2)
-		if !ok {
-			t.Fatal("expected image slot deduction input")
-		}
-		assertDeduction(t, input, contentBillingProductCode, contentBillingUnitShot, 1, "content:image:13-2:deliver")
-		if _, ok := imageSlotDeductionInput(7, 13, -1); ok {
-			t.Fatal("invalid image slot should skip deduction")
+	t.Run("generated images with header key", func(t *testing.T) {
+		if got := imageGenerationIdempotencyKey("req-9"); got != "content:card-image:req-9" {
+			t.Fatalf("key = %q", got)
 		}
 	})
 }
@@ -249,37 +236,35 @@ func TestChargeInsightSkipsUnknownDuration(t *testing.T) {
 	}
 }
 
-// imageKeyFor 返回生图扣量按 URL 生成的幂等键（与实现同源）。
-func imageKeyFor(tenantID, contentID int64, url string) string {
-	input, ok := imageURLDeductionInput(tenantID, contentID, url)
-	if !ok {
-		return ""
-	}
-	return input.IdempotencyKey
+// imageChargeKeyFor 返回生图唯一出口扣量的幂等键（与实现同源）。
+func imageChargeKeyFor(header string) string {
+	return imageGenerationIdempotencyKey(header)
 }
 
-func TestChargeContentDeliveriesAreIdempotent(t *testing.T) {
+func TestChargeGeneratedImagesPerCall(t *testing.T) {
 	fake := newFakeContentBilling()
 	svc := newContentTestService(fake, 0, nil)
 
-	deliveries := []struct {
-		name string
-		key  string
-		run  func()
-	}{
-		{name: "ai visibility", key: "content:ai-visibility:9:round", run: func() { svc.chargeAIVisibility(context.Background(), 7, 9) }},
-		{name: "article", key: "content:article:11:deliver", run: func() { svc.chargeArticle(context.Background(), 7, 11) }},
-		{name: "single image", key: imageKeyFor(7, 13, "https://cdn.example.com/a.png"), run: func() { svc.chargeSingleImage(context.Background(), 7, 13, "https://cdn.example.com/a.png") }},
-		{name: "image slot", key: imageKeyFor(7, 13, "https://cdn.example.com/b.png"), run: func() { svc.chargeImageSlot(context.Background(), 7, 13, 2, "https://cdn.example.com/b.png") }},
+	// 每次生成成功（新调用）都扣 1 张：不带键时每次生成唯一键。
+	svc.chargeGeneratedImages(context.Background(), 7, "", []string{"https://cdn.example.com/1.png"})
+	svc.chargeGeneratedImages(context.Background(), 7, "", []string{"https://cdn.example.com/2.png"})
+	if fake.deductCount() != 2 {
+		t.Fatalf("deduct attempts = %d, want 2", fake.deductCount())
 	}
-	for _, delivery := range deliveries {
-		t.Run(delivery.name, func(t *testing.T) {
-			delivery.run()
-			delivery.run()
-			if got := fake.chargedCount(delivery.key); got != 1 {
-				t.Fatalf("successful deductions for %s = %d, want 1", delivery.key, got)
-			}
-		})
+
+	// 同一请求头键重放（系统重试）不重复扣。
+	key := imageGenerationIdempotencyKey("req-123")
+	svc.chargeGeneratedImages(context.Background(), 7, "req-123", []string{"https://cdn.example.com/a.png"})
+	svc.chargeGeneratedImages(context.Background(), 7, "req-123", []string{"https://cdn.example.com/a.png"})
+	if got := fake.chargedCount(key); got != 1 {
+		t.Fatalf("header-key deduction = %d, want 1", got)
+	}
+
+	// 空交付不扣。
+	before := fake.deductCount()
+	svc.chargeGeneratedImages(context.Background(), 7, "", nil)
+	if fake.deductCount() != before {
+		t.Fatalf("empty delivery must not deduct")
 	}
 }
 
@@ -292,11 +277,10 @@ func TestChargeContentFailureDoesNotPanic(t *testing.T) {
 	svc.chargeInsight(context.Background(), 7, 42)
 	svc.chargeAIVisibility(context.Background(), 7, 9)
 	svc.chargeArticle(context.Background(), 7, 11)
-	svc.chargeSingleImage(context.Background(), 7, 13, "https://cdn.example.com/a.png")
-	svc.chargeImageSlot(context.Background(), 7, 13, 2, "https://cdn.example.com/b.png")
+	svc.chargeGeneratedImages(context.Background(), 7, "", []string{"https://cdn.example.com/a.png"})
 
-	if fake.deductCount() != 5 {
-		t.Fatalf("deduct attempts = %d, want 5", fake.deductCount())
+	if fake.deductCount() != 4 {
+		t.Fatalf("deduct attempts = %d, want 4", fake.deductCount())
 	}
 }
 

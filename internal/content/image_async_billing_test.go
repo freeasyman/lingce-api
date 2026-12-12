@@ -1,7 +1,6 @@
 package content
 
 import (
-	"fmt"
 	"context"
 	"encoding/json"
 	"errors"
@@ -90,48 +89,33 @@ func TestEnsureAsyncImageQuotaRejectsWhenBalanceBelowImageCount(t *testing.T) {
 	}
 }
 
-// 异步多图的扣量按"成功写入内容的图位"逐张进行：N 张成功 = N 次 shot 1，
-// 失败/空交付的图位不扣；幂等键按图片 URL，同一张图不重复扣，
-// 但同一图位重出（新图片 URL）必须再扣一次。
-func TestAsyncMultiImageDeductionChargesDeliveredSlots(t *testing.T) {
+// 生图唯一出口扣量：每次生成成功（新调用）都扣 1 张 shot，
+// 与图位/内容状态无关；请求头键用于系统重试去重，未传时每次唯一键。
+func TestGenerateCardImageWithMetaChargesPerGeneration(t *testing.T) {
 	fake := newFakeContentBilling()
 	service := newContentTestService(fake, 0, nil)
 
-	// 一次生成 5 张，只有图位 0/1/3 成功落库。
-	delivered := []int{0, 1, 3}
-	for _, slot := range delivered {
-		service.chargeImageSlot(context.Background(), 7, 13, slot, fmt.Sprintf("https://cdn.example.com/slot-%d-v1.png", slot))
+	// 直接测唯一出口的扣量（生成本身走桩）
+	for i := 0; i < 3; i++ {
+		service.chargeGeneratedImages(context.Background(), 7, "", []string{"https://cdn.example.com/x.png"})
 	}
-	if got := fake.deductCount(); got != len(delivered) {
-		t.Fatalf("deduct attempts = %d, want %d", got, len(delivered))
-	}
-
-	total := 0.0
-	for _, input := range fake.deducts {
-		if input.ProductCode != contentBillingProductCode || len(input.Items) != 1 ||
-			input.Items[0].Unit != contentBillingUnitShot {
-			t.Fatalf("unexpected deduction: %#v", input)
-		}
-		total += input.Items[0].Amount
-	}
-	if total != float64(len(delivered)) {
-		t.Fatalf("total deducted shots = %v, want %d", total, len(delivered))
+	if got := fake.deductCount(); got != 3 {
+		t.Fatalf("deduct attempts = %d, want 3", got)
 	}
 
-	// 同一 URL 重放：幂等键相同 → 计费侧判定已扣，不重复计。
-	replayKey := imageKeyFor(7, 13, "https://cdn.example.com/slot-3-v1.png")
-	if got := fake.chargedCount(replayKey); got != 1 {
-		t.Fatalf("replayed url charged %d times, want 1", got)
+	// 同一请求头键重放（系统重试）不重复扣。
+	key := imageGenerationIdempotencyKey("retry-1")
+	service.chargeGeneratedImages(context.Background(), 7, "retry-1", []string{"https://cdn.example.com/y.png"})
+	service.chargeGeneratedImages(context.Background(), 7, "retry-1", []string{"https://cdn.example.com/y.png"})
+	if got := fake.chargedCount(key); got != 1 {
+		t.Fatalf("header-key deduction = %d, want 1", got)
 	}
 
-	// 同一图位重出（新 URL）：幂等键不同 → 必须再扣 1 张。
-	regenKey := imageKeyFor(7, 13, "https://cdn.example.com/slot-3-v2.png")
-	if regenKey == replayKey {
-		t.Fatalf("regenerated image must use a different idempotency key")
-	}
-	service.chargeImageSlot(context.Background(), 7, 13, 3, "https://cdn.example.com/slot-3-v2.png")
-	if got := fake.chargedCount(regenKey); got != 1 {
-		t.Fatalf("regenerated image charged %d times, want 1", got)
+	// 空交付不扣。
+	before := fake.deductCount()
+	service.chargeGeneratedImages(context.Background(), 7, "", nil)
+	if fake.deductCount() != before {
+		t.Fatalf("empty delivery must not deduct")
 	}
 }
 

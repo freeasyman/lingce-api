@@ -162,7 +162,12 @@ func (s *Service) generateStoryboardImagesAsync(ctx context.Context, tenantID, c
 		if !ok {
 			continue
 		}
-		urls, err := s.GenerateCardImage(ctx, tenantID, storyboardShotPromptGo(job.ShotNo, job.SceneNo, job.Shot), "", "", "", 1, "")
+		shotPrompt := storyboardShotPromptGo(job.ShotNo, job.SceneNo, job.Shot)
+		meta := &ImageAssetMeta{
+			ContentID: contentID, Form: formOfContent(rec.Form), Kind: imageKindForForm(rec.Form),
+			Prompt: shotPrompt, BatchID: batchIDFor(contentID, "storyboard"), SlotStart: slot,
+		}
+		urls, err := s.GenerateCardImageWithMeta(ctx, tenantID, meta, shotPrompt, "", "", "", 1, "")
 		if err != nil {
 			slog.Error("async storyboard images: generate", "error", err, "shot_no", job.ShotNo)
 			continue // 失败不中断整体，继续下一张
@@ -177,9 +182,6 @@ func (s *Service) generateStoryboardImagesAsync(ctx context.Context, tenantID, c
 		newImgs, _ := json.Marshal(imgs)
 		if err := s.store.updateContentItemV2(ctx, tenantID, contentID, "", rec.Title, rec.Body, rec.PublishPackage, newImgs); err != nil {
 			slog.Error("async storyboard images: save", "error", err, "shot_no", job.ShotNo)
-		} else if len(urls) > 0 {
-			// 该镜图片生成并写入内容成功：每出一张扣 shot 1（按图片 URL 去重，重出会再扣）。
-			s.chargeImageSlot(ctx, tenantID, contentID, slot, urls[0])
 		}
 		time.Sleep(3 * time.Second)
 	}
