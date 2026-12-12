@@ -78,3 +78,22 @@ func TestFilterSchemaMigrationsAfterBaseline(t *testing.T) {
 		t.Fatalf("empty baseline should keep all migrations, got %d", len(all))
 	}
 }
+
+func TestFilterSchemaMigrationsForVersions(t *testing.T) {
+	t.Parallel()
+	migrations := []schemaMigration{
+		{Version: "20261123_004"},
+		{Version: "20261211_005"},
+		{Version: "20261213_008"},
+	}
+	got, err := filterSchemaMigrationsForVersions(migrations, "20261213_008, 20261211_005")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0].Version != "20261211_005" || got[1].Version != "20261213_008" {
+		t.Fatalf("unexpected allowlist result: %#v", got)
+	}
+	if _, err := filterSchemaMigrationsForVersions(migrations, "20990101_001"); err == nil {
+		t.Fatal("unknown version was accepted")
+	}
+}

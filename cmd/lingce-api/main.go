@@ -78,6 +78,7 @@ func main() {
 
 	configPath := flag.String("config", "./configs/dev.toml", "path to TOML config file")
 	migrateOnly := flag.Bool("migrate-only", false, "apply historical database migrations and exit")
+	migrationVersions := flag.String("migration-versions", "", "comma-separated exact migration versions to apply (release allowlist)")
 	convergeOnly := flag.Bool("converge-only", false, "apply the audited target-state convergence script and exit")
 	verifyConvergence := flag.Bool("verify-convergence", false, "verify the audited target-state convergence and exit")
 	flag.Parse()
@@ -169,7 +170,12 @@ func main() {
 
 	if *migrateOnly {
 		slog.Info("applying schema migrations")
-		if strings.EqualFold(cfg.Schema.Mode, "baseline") {
+		if strings.TrimSpace(*migrationVersions) != "" {
+			if err := store.ApplySchemaMigrationsForVersions(ctx, pool, *migrationVersions, cfg.Schema.MaxMigrationVersion); err != nil {
+				slog.Error("failed to apply schema migration allowlist", "error", err)
+				os.Exit(1)
+			}
+		} else if strings.EqualFold(cfg.Schema.Mode, "baseline") {
 			if err := store.ApplySchemaMigrationsAfter(ctx, pool, cfg.Schema.BaselineVersion, cfg.Schema.MaxMigrationVersion); err != nil {
 				slog.Error("failed to apply schema migrations after baseline", "error", err)
 				os.Exit(1)
