@@ -26,6 +26,8 @@ type GenerateAllRequest struct {
 	DoctorPosition string `json:"doctor_position,omitempty"`
 	LogoURL        string `json:"logo_url,omitempty"`
 	QRURL          string `json:"qr_url,omitempty"`
+	// SkipImages：只写文案不出图（文章默认如此：配图由用户手动规划后再点出图）
+	SkipImages bool `json:"skip_images,omitempty"`
 }
 
 // GenerateAll 一步完成：内容层 → 样式层 → 出图层，全异步。
@@ -43,8 +45,10 @@ func (s *Service) GenerateAll(ctx context.Context, tenantID int64, req GenerateA
 	if imgCount <= 0 {
 		imgCount = 4
 	}
-	if err := s.ensureAsyncImageQuota(ctx, tenantID, imgCount); err != nil {
-		return 0, err
+	if !req.SkipImages {
+		if err := s.ensureAsyncImageQuota(ctx, tenantID, imgCount); err != nil {
+			return 0, err
+		}
 	}
 	// 先落内容行拿 id，前端从这一刻就能轮询状态。
 	contentID, _, err := s.store.getOrCreateContentItemByTopic(ctx, tenantID, req.TopicID, "", form)
@@ -93,6 +97,26 @@ func (s *Service) runGenerateAll(ctx context.Context, tenantID, contentID int64,
 			plan = rec.Candidates[0]
 		}
 	}
+	// 只写文案：跳过样式提示词构建与出图，直接把文案 + 样式信息落库
+	if req.SkipImages {
+		if plan.StyleCode != "" {
+			draft["style_plan"] = map[string]any{
+				"style_code": plan.StyleCode, "style_name": plan.StyleName,
+				"color_code": plan.ColorCode, "color_name": plan.ColorName,
+				"layout_code": plan.LayoutCode, "layout_name": plan.LayoutName,
+			}
+		}
+		copyRaw, _ = json.Marshal(draft)
+		pp, _ := json.Marshal(draft["publish_package"])
+		if err := s.store.updateContentItemV2(ctx, tenantID, contentID, form, draftTitle(draft), string(copyRaw), pp, []byte("[]")); err != nil {
+			fail("persist", err)
+			return
+		}
+		slog.Info("generate-all text-only finished (images skipped)", "tenant_id", tenantID, "content_id", contentID)
+		_ = s.store.setContentGenerationStatus(ctx, tenantID, contentID, "", -1)
+		return
+	}
+
 	if plan.StyleCode != "" {
 		promptCount := req.Count
 		if form == "article" {
