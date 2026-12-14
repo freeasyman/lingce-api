@@ -7,9 +7,7 @@ import (
 	"net/http"
 	"strings"
 
-	"fmt"
 	"github.com/freeasyman/lingce-api/pkg/httputil"
-	"time"
 )
 
 // GenerateAllRequest 一键生成：内容层 → 样式层 → 出图层。
@@ -30,6 +28,9 @@ type GenerateAllRequest struct {
 	QRURL          string `json:"qr_url,omitempty"`
 	// SkipImages：只写文案不出图（文章默认如此：配图由用户手动规划后再点出图）
 	SkipImages bool `json:"skip_images,omitempty"`
+	// RequestID：本次点击的幂等键（前端每次点击生成一个）。
+	// 同一 RequestID 的重试不会重复扣费；新一次点击会得到新 ID → 正常再扣。
+	RequestID string `json:"request_id,omitempty"`
 }
 
 // GenerateAll 一步完成：内容层 → 样式层 → 出图层，全异步。
@@ -73,6 +74,11 @@ func (s *Service) GenerateAll(ctx context.Context, tenantID int64, req GenerateA
 
 // runGenerateAll 后台执行：写文案 → 定样式 → 落库 → 出图。
 func (s *Service) runGenerateAll(ctx context.Context, tenantID, contentID int64, req GenerateAllRequest, form string) {
+	// 整篇任务（写文案最长 2×180s + 逐张出图）期间每分钟刷新一次 updated_at，
+	// 避免被"残留状态清理"的时间窗误伤。
+	stopHeartbeat := s.startGenerationHeartbeat(ctx, tenantID, contentID, "writing", -1)
+	defer stopHeartbeat()
+
 	fail := func(stage string, err error) {
 		slog.Error("generate-all failed", "stage", stage, "error", err, "content_id", contentID)
 		_ = s.store.setContentGenerationStatus(ctx, tenantID, contentID, "", -1)
@@ -118,7 +124,7 @@ func (s *Service) runGenerateAll(ctx context.Context, tenantID, contentID int64,
 				_ = json.Unmarshal(rec.Images, &keepImages)
 			}
 		}
-		if err := s.persistGeneratedDraft(ctx, tenantID, contentID, form, draft, keepImages, fmt.Sprintf("%d", time.Now().UnixNano())); err != nil {
+		if err := s.persistGeneratedDraft(ctx, tenantID, contentID, form, draft, keepImages, generationKeyOrDefault(req.RequestID)); err != nil {
 			fail("persist", err)
 			return
 		}
@@ -167,7 +173,7 @@ func (s *Service) runGenerateAll(ctx context.Context, tenantID, contentID int64,
 	// 落库成功后按 form 扣文稿费（article→record 1、script/storyboard→video_script 1；
 	// 图类 form 不扣，唯一扣点是生图成功按张扣 shot）。幂等键 content:article:<id>:deliver
 	// 与 SaveContentV2 共用，重复生成同一 content 不会重复扣。
-	if err := s.persistGeneratedDraft(ctx, tenantID, contentID, form, draft, imgs, fmt.Sprintf("%d", time.Now().UnixNano())); err != nil {
+	if err := s.persistGeneratedDraft(ctx, tenantID, contentID, form, draft, imgs, generationKeyOrDefault(req.RequestID)); err != nil {
 		fail("persist", err)
 		return
 	}

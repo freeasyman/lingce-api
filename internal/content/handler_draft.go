@@ -145,16 +145,19 @@ func (h *Handler) GenerateContentV2(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		TopicID  int64  `json:"topic_id"`
-		Form     string `json:"form"`
-		Count    int    `json:"count"`
-		WhoPosts string `json:"who_posts"`
+		TopicID   int64  `json:"topic_id"`
+		Form      string `json:"form"`
+		Count     int    `json:"count"`
+		WhoPosts  string `json:"who_posts"`
+		RequestID string `json:"request_id"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		httputil.WriteBadRequest(w, "Invalid request body")
 		return
 	}
-	content, err := h.service.GenerateContentV2(r.Context(), tenantID, req.TopicID, req.Form, req.Count, req.WhoPosts)
+	// 请求级幂等键：同一 request_id 的重试不重复扣费
+	ctx := withGenerationKey(r.Context(), req.RequestID)
+	content, err := h.service.GenerateContentV2(ctx, tenantID, req.TopicID, req.Form, req.Count, req.WhoPosts)
 	if err != nil {
 		slog.Error("generate content v2 failed", "tenant_id", tenantID, "topic_id", req.TopicID, "form", req.Form, "error", err)
 		writeContentError(w, err)

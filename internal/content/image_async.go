@@ -22,7 +22,11 @@ func (s *Service) generateImageAsync(ctx context.Context, tenantID, contentID in
 		stage, shot = "redoing", slot
 	}
 	_ = s.store.setContentGenerationStatus(ctx, tenantID, contentID, stage, shot)
-	defer func() { _ = s.store.setContentGenerationStatus(ctx, tenantID, contentID, "", -1) }()
+	stopHeartbeat := s.startGenerationHeartbeat(ctx, tenantID, contentID, stage, shot)
+	defer func() {
+		stopHeartbeat()
+		_ = s.store.setContentGenerationStatus(ctx, tenantID, contentID, "", -1)
+	}()
 
 	meta := &ImageAssetMeta{
 		ContentID: contentID, Kind: "image", Prompt: prompt,
@@ -140,7 +144,11 @@ func (s *Service) generateImagesAsyncWithSizes(ctx context.Context, tenantID, co
 		stage = "running"
 	}
 	_ = s.store.setContentGenerationStatus(ctx, tenantID, contentID, stage, -1)
-	defer func() { _ = s.store.setContentGenerationStatus(ctx, tenantID, contentID, "", -1) }()
+	stopHeartbeat := s.startGenerationHeartbeat(ctx, tenantID, contentID, stage, -1)
+	defer func() {
+		stopHeartbeat()
+		_ = s.store.setContentGenerationStatus(ctx, tenantID, contentID, "", -1)
+	}()
 
 	rec, err := s.store.getContentItemV2(ctx, tenantID, contentID)
 	if err != nil {

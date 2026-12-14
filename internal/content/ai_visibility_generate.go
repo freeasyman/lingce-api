@@ -10,7 +10,6 @@ import (
 	"strings"
 
 	"github.com/freeasyman/lingce-api/pkg/llmgateway"
-	"time"
 )
 
 const aiVisibilityGeneratePrompt = `你是医疗内容运营专家。下面是患者问题和 AI 可见性诊断的缺口分析。
@@ -103,7 +102,7 @@ func (s *Service) GenerateFromAIVisibility(ctx context.Context, tenantID, runID 
 				return nil, uerr
 			}
 			// 文稿已保存：按文章 ID 扣 record 1 份（同一篇重复覆盖不会重复扣）。
-			s.chargeArticle(ctx, tenantID, existingID, "article", fmt.Sprintf("%d", time.Now().UnixNano()))
+			s.chargeArticle(ctx, tenantID, existingID, "article", generationKeyOrDefault(generationKeyFrom(ctx)))
 			return map[string]any{
 				"content_id": existingID, "title": title, "channel": channel,
 				"topic_id": run.TopicID, "insight_id": run.InsightID, "overwritten": true,
@@ -120,7 +119,7 @@ func (s *Service) GenerateFromAIVisibility(ctx context.Context, tenantID, runID 
 		return nil, err
 	}
 	// 文稿已保存：按文章 ID 扣 1 篇；扣量失败只告警，不影响交付结果。
-	s.chargeArticle(ctx, tenantID, id, "article", fmt.Sprintf("%d", time.Now().UnixNano()))
+	s.chargeArticle(ctx, tenantID, id, "article", generationKeyOrDefault(generationKeyFrom(ctx)))
 	return map[string]any{
 		"content_id": id, "title": title, "channel": channel,
 		"topic_id": run.TopicID, "insight_id": run.InsightID,
