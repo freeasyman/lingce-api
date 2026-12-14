@@ -101,14 +101,16 @@ func TestExportLedgerCSVWritesBOMHeaderAndEscapesReason(t *testing.T) {
 	if len(records) != 3 {
 		t.Fatalf("expected header + 2 rows, got %d rows: %v", len(records), records)
 	}
-	wantHeader := []string{"tenant_id", "product_code", "product_name", "unit", "type", "amount",
-		"source", "reason", "linked_order_id", "operator", "created_at"}
+	wantHeader := []string{"tenant_id", "product_code", "product_name", "unit",
+		"unit_label", "unit_generation", "type", "amount", "source", "reason",
+		"linked_order_id", "operator", "created_at"}
 	if strings.Join(records[0], ",") != strings.Join(wantHeader, ",") {
 		t.Fatalf("header = %v, want %v", records[0], wantHeader)
 	}
 
 	first := records[1]
-	wantFirst := []string{"9", "yingke", "赢客专家", "hour", "usage", "-12.50", "purchase",
+	// yingke 的 2027 单位只有 person，所以 hour 是 legacy 代际，文案走历史兜底。
+	wantFirst := []string{"9", "yingke", "赢客专家", "hour", "小时", "legacy", "usage", "-12.50", "purchase",
 		trickyReason, "1234", "张三", "2026-11-10 08:30:00"}
 	if strings.Join(first, "\x00") != strings.Join(wantFirst, "\x00") {
 		t.Fatalf("first row = %q, want %q", first, wantFirst)
@@ -118,11 +120,15 @@ func TestExportLedgerCSVWritesBOMHeaderAndEscapesReason(t *testing.T) {
 		t.Fatalf("reason must be quoted and escaped in raw csv: %q", response.Body.String())
 	}
 	// linked_order_id 为空时输出空列，而不是 <nil>。
-	if second := records[2]; second[8] != "" {
-		t.Fatalf("linked_order_id for nil order = %q, want empty", second[8])
+	if second := records[2]; second[10] != "" {
+		t.Fatalf("linked_order_id for nil order = %q, want empty", second[10])
 	}
-	if records[2][10] != "2026-11-09 00:00:00" {
-		t.Fatalf("created_at = %q, want UTC formatted timestamp", records[2][10])
+	// kehu 的 shot 仍在售，代际是 current，文案用产品专属的「张截图」。
+	if records[2][4] != "张截图" || records[2][5] != "current" {
+		t.Fatalf("kehu shot label/generation = %q/%q, want 张截图/current", records[2][4], records[2][5])
+	}
+	if records[2][12] != "2026-11-09 00:00:00" {
+		t.Fatalf("created_at = %q, want UTC formatted timestamp", records[2][12])
 	}
 
 	// 导出走的是与分页查询同一套过滤参数解析，limit 固定为上限 +1（用于判断超限）。
@@ -221,5 +227,35 @@ func TestExportLedgerRequiresAdminAndValidParams(t *testing.T) {
 	// 校验失败的请求不应打到存储层。
 	if repo.exportCalls != 0 {
 		t.Fatalf("invalid requests must not reach the store, got %d calls", repo.exportCalls)
+	}
+}
+
+// TestLedgerUnitGenerationAndLabel 覆盖 C13 的单位代际判定：
+// hour/round/prompt 与旧口径的 record 是 legacy；2027 新单位是 current；
+// 客户总监的 hour 仍在售，标 current。
+func TestLedgerUnitGenerationAndLabel(t *testing.T) {
+	cases := []struct {
+		product    string
+		unit       string
+		generation string
+		label      string
+	}{
+		{product: "yingke", unit: "hour", generation: "legacy", label: "小时"},
+		{product: "yingke", unit: "person", generation: "current", label: "人次成交分析"},
+		{product: "tingxie", unit: "record", generation: "legacy", label: "份/篇（旧口径）"},
+		{product: "tingxie", unit: "person", generation: "current", label: "人次接诊"},
+		{product: "huoke", unit: "record", generation: "current", label: "篇文章"},
+		{product: "huoke", unit: "video_script", generation: "current", label: "条视频脚本"},
+		{product: "huoke", unit: "person", generation: "legacy", label: "人次"},
+		{product: "kehu", unit: "hour", generation: "current", label: "小时接诊录音"},
+		{product: "kehu", unit: "person", generation: "current", label: "人次"},
+	}
+	for _, tc := range cases {
+		if got := unitGenerationOf(tc.product, tc.unit); got != tc.generation {
+			t.Fatalf("unitGenerationOf(%s,%s) = %s, want %s", tc.product, tc.unit, got, tc.generation)
+		}
+		if got := ledgerUnitLabel(tc.product, tc.unit); got != tc.label {
+			t.Fatalf("ledgerUnitLabel(%s,%s) = %s, want %s", tc.product, tc.unit, got, tc.label)
+		}
 	}
 }

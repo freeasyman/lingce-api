@@ -39,28 +39,25 @@ func (s *InstitutionService) CreateCatalogVersionWithApproval(
 	}
 	current := versions[0]
 
-	quotas, err := parseQuotaMap(current.Quotas)
-	if err != nil {
-		return nil, fmt.Errorf("catalog %s quotas: %w", current.ProductCode, err)
-	}
-	increments, err := parseQuotaMap(current.Increments)
-	if err != nil {
-		return nil, fmt.Errorf("catalog %s increments: %w", current.ProductCode, err)
-	}
-	quotaInputs := make(QuantityInputs, len(quotas))
-	for _, pair := range quotas {
-		quotaInputs[pair.Unit] = pair.Amount
-	}
-	incrementInputs := make(QuantityInputs, len(increments)+1)
-	for _, pair := range increments {
-		incrementInputs[pair.Unit] = pair.Amount
-	}
-	incrementInputs[normalized.Unit] = normalized.IncrementSize
-	quotaJSON, err := normalizeQuantities("quotas", quotaInputs)
+	// 按单位价格是 2027 起的唯一事实来源：改价时复制当前版本的单位行，只覆盖被改的那个单位，
+	// 再把 JSONB（quotas / increments / increment_price）重新生成为镜像，供旧读法兜底。
+	currentUnitRows, err := s.store.ListCatalogUnits(ctx, CatalogUnitFilter{
+		ProductCode:  current.ProductCode,
+		Edition:      EditionStandard,
+		PriceVersion: current.PriceVersion,
+	})
 	if err != nil {
 		return nil, err
 	}
-	incrementJSON, err := normalizeQuantities("increments", incrementInputs)
+	currentUnits := indexedCatalogUnits(currentUnitRows)[catalogUnitKey(current.ProductCode, EditionStandard, current.PriceVersion)]
+	unitRows, err := buildVersionUnits(current, currentUnits, normalized)
+	if err != nil {
+		return nil, err
+	}
+	if err := ValidateCatalogUnitPricing(current.ProductCode, normalized.AnnualPrice, unitRows); err != nil {
+		return nil, err
+	}
+	quotas, increments, mirrorPrice, err := catalogMirrorsFromUnits(unitRows)
 	if err != nil {
 		return nil, err
 	}
@@ -76,19 +73,27 @@ func (s *InstitutionService) CreateCatalogVersionWithApproval(
 		if attempt > 0 {
 			priceVersion = fmt.Sprintf("%s-%d", baseVersion, attempt+1)
 		}
-		item, err := s.service.repo.InsertCatalogVersion(ctx, CatalogVersionInput{
+		for index := range unitRows {
+			unitRows[index].ProductCode = normalized.ProductCode
+			unitRows[index].Edition = EditionStandard
+			unitRows[index].PriceVersion = priceVersion
+			unitRows[index].PriceModel = CatalogPricingPerUnit
+		}
+		item, err := s.store.InsertCatalogVersionWithUnits(ctx, CatalogVersionInput{
 			ProductCode:    normalized.ProductCode,
 			ProductName:    productName,
 			Edition:        EditionStandard,
 			PriceVersion:   priceVersion,
 			AnnualPrice:    normalized.AnnualPrice,
-			Quotas:         quotaJSON,
-			IncrementPrice: normalized.IncrementPrice,
-			Increments:     incrementJSON,
+			Quotas:         quotas,
+			IncrementPrice: mirrorPrice,
+			Increments:     increments,
+			GateMode:       gateModeOrDefault(current.GateMode),
+			PricingModel:   CatalogPricingPerUnit,
 			EffectiveFrom:  &effective,
 			Approver:       normalized.Approver,
 			Reason:         normalized.Reason,
-		})
+		}, unitRows)
 		if err == ErrCatalogVersionExists {
 			continue
 		}
@@ -160,4 +165,161 @@ func (h *Handler) CreateBillingCatalogVersion(w http.ResponseWriter, r *http.Req
 		return
 	}
 	httputil.WriteJSON(w, http.StatusCreated, item)
+}
+
+// buildVersionUnits 以当前版本的单位行（或旧 JSONB）为基线，生成新价目版本的单位行。
+//
+// 规则：
+//   - 只覆盖被改单位（unit）的增量包规格/包价，其余单位原样复制；
+//   - 年价变化时：单单位产品按「年价 ÷ 基础量」反算 unit_price（4 位小数）；
+//     多单位产品拒绝，因为无法从总额反推每个单位该分多少钱（运营后台第 5 批按单位录入）。
+func buildVersionUnits(current CatalogItem, currentUnits CatalogUnitSet, normalized normalizedCatalogVersion) ([]CatalogUnit, error) {
+	units := make([]CatalogUnit, 0, len(currentUnits)+1)
+	if len(currentUnits) > 0 {
+		for _, unit := range orderedUnitKeys(currentUnits) {
+			row := currentUnits[unit]
+			row.ProductCode = current.ProductCode
+			row.Edition = EditionStandard
+			row.PriceVersion = current.PriceVersion
+			units = append(units, row)
+		}
+	} else {
+		// 兼容只写了 JSONB 的旧价目：从镜像反推一行/单位，包价统一用 increment_price。
+		quotas, err := parseQuotaMap(current.Quotas)
+		if err != nil {
+			return nil, fmt.Errorf("catalog %s quotas: %w", current.ProductCode, err)
+		}
+		increments, err := parseQuotaMap(current.Increments)
+		if err != nil {
+			return nil, fmt.Errorf("catalog %s increments: %w", current.ProductCode, err)
+		}
+		baseByUnit := make(map[string]Decimal, len(quotas))
+		for _, pair := range quotas {
+			baseByUnit[normalizeEnum(pair.Unit)] = pair.Amount
+		}
+		sizeByUnit := make(map[string]Decimal, len(increments))
+		for _, pair := range increments {
+			sizeByUnit[normalizeEnum(pair.Unit)] = pair.Amount
+		}
+		seen := make(map[string]struct{}, len(baseByUnit)+len(sizeByUnit))
+		for _, pair := range append(append([]quotaPair{}, quotas...), increments...) {
+			unit := normalizeEnum(pair.Unit)
+			if _, exists := seen[unit]; exists {
+				continue
+			}
+			seen[unit] = struct{}{}
+			units = append(units, CatalogUnit{
+				ProductCode: current.ProductCode, Edition: EditionStandard, PriceVersion: current.PriceVersion,
+				Unit: unit, PriceModel: CatalogPricingLegacy,
+				BaseQuota: baseByUnit[unit], UnitPrice: "0",
+				IncrementSize: sizeByUnit[unit], IncrementPrice: current.IncrementPrice,
+			})
+		}
+	}
+
+	overridden := false
+	for index := range units {
+		if normalizeEnum(units[index].Unit) != normalized.Unit {
+			continue
+		}
+		units[index].IncrementSize = normalized.IncrementSize
+		units[index].IncrementPrice = normalized.IncrementPrice
+		units[index].PriceModel = CatalogPricingPerUnit
+		overridden = true
+	}
+	if !overridden {
+		units = append(units, CatalogUnit{
+			ProductCode: current.ProductCode, Edition: EditionStandard, PriceVersion: current.PriceVersion,
+			Unit: normalized.Unit, PriceModel: CatalogPricingPerUnit,
+			BaseQuota: "0", UnitPrice: "0",
+			IncrementSize: normalized.IncrementSize, IncrementPrice: normalized.IncrementPrice,
+		})
+	}
+
+	annualCents, err := parseAmountCents(normalized.AnnualPrice)
+	if err != nil {
+		return nil, invalidf("年价 %s", err)
+	}
+	baseUnits := make([]int, 0, 1)
+	baseTotalCents := int64(0)
+	for index, row := range units {
+		baseCents, err := parseEntitlementCents("base_quota", row.BaseQuota)
+		if err != nil {
+			return nil, invalidf("基础量 %s", err)
+		}
+		if baseCents > 0 {
+			baseUnits = append(baseUnits, index)
+			baseTotalCents += baseCents
+		}
+	}
+	currentAnnualCents, err := parseAmountCents(current.AnnualPrice)
+	if err != nil {
+		return nil, fmt.Errorf("catalog %s annual_price: %w", current.ProductCode, err)
+	}
+	if annualCents != currentAnnualCents && baseTotalCents > 0 {
+		if len(baseUnits) != 1 {
+			return nil, invalidf("产品 %s 有多个计费单位，改订阅价请按单位录入单价（当前接口只支持单单位产品）",
+				current.ProductCode)
+		}
+		index := baseUnits[0]
+		baseCents := int64(0)
+		baseCents, err = parseEntitlementCents("base_quota", units[index].BaseQuota)
+		if err != nil {
+			return nil, err
+		}
+		// unit_price(4 位小数) = 年价 / 基础量，四舍五入到 1e-4。
+		scaled := (annualCents*10000 + baseCents/2) / baseCents
+		units[index].UnitPrice = Decimal(formatScaledUnitPrice(scaled))
+	}
+	return units, nil
+}
+
+// formatScaledUnitPrice 把 1e4 缩放的单价格式化成 4 位小数文本。
+func formatScaledUnitPrice(scaled int64) string {
+	return fmt.Sprintf("%d.%04d", scaled/10000, scaled%10000)
+}
+
+// catalogMirrorsFromUnits 把按单位价格重新生成 product_catalog 的 JSONB 镜像：
+// quotas={unit:base_quota}、increments={unit:increment_size}、increment_price=最小包价。
+func catalogMirrorsFromUnits(units []CatalogUnit) (Quantities, Quantities, Decimal, error) {
+	quotaInputs := make(QuantityInputs, len(units))
+	incrementInputs := make(QuantityInputs, len(units))
+	minPrice := int64(-1)
+	for _, row := range units {
+		unit := normalizeEnum(row.Unit)
+		if cents, err := parseEntitlementCents("base_quota", row.BaseQuota); err == nil && cents > 0 {
+			quotaInputs[unit] = row.BaseQuota
+		}
+		if cents, err := parseEntitlementCents("increment_size", row.IncrementSize); err == nil && cents > 0 {
+			incrementInputs[unit] = row.IncrementSize
+			priceCents, err := parseAmountCents(row.IncrementPrice)
+			if err != nil {
+				return nil, nil, "", invalidf("增量包价 %s", err)
+			}
+			if minPrice < 0 || priceCents < minPrice {
+				minPrice = priceCents
+			}
+		}
+	}
+	quotas, err := encodeQuotaInputs("quotas", quotaInputs)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	increments, err := encodeQuotaInputs("increments", incrementInputs)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	if minPrice < 0 {
+		minPrice = 0
+	}
+	return quotas, increments, centsToDecimal(minPrice), nil
+}
+
+// encodeQuotaInputs 把 单位→数量 编码成 JSONB（空 map 输出 {}，保持与旧价目一致）。
+func encodeQuotaInputs(field string, values QuantityInputs) (Quantities, error) {
+	normalized, err := normalizeQuantities(field, values)
+	if err != nil {
+		return nil, err
+	}
+	return normalized, nil
 }

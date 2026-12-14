@@ -9,24 +9,25 @@ import (
 	"github.com/freeasyman/lingce-api/internal/billing"
 )
 
-// 服务暂停/到期必须阻断随访生成，并把客户口径文案写进 run。
-func TestEnsureFollowupQuotaBlocksPausedAndExpired(t *testing.T) {
+// 服务暂停/到期/未开通必须阻断随访生成，并把客户口径文案写进 run。
+func TestEnsureFollowupQuotaBlocksPausedExpiredNotOpened(t *testing.T) {
 	cases := []struct {
 		name    string
-		err     error
+		reason  billing.GateRejectReason
 		want    error
 		message string
 	}{
-		{name: "paused", err: billing.ErrSubscriptionPaused, want: billing.ErrSubscriptionPaused, message: billing.MessageSubscriptionPaused},
-		{name: "expired", err: billing.ErrSubscriptionExpired, want: billing.ErrSubscriptionExpired, message: billing.MessageSubscriptionExpired},
+		{name: "paused", reason: billing.GateReasonPaused, want: billing.ErrSubscriptionPaused, message: billing.MessageSubscriptionPaused},
+		{name: "expired", reason: billing.GateReasonExpired, want: billing.ErrSubscriptionExpired, message: billing.MessageSubscriptionExpired},
+		{name: "not opened", reason: billing.GateReasonNotOpened, want: billing.ErrProductNotOpened, message: billing.MessageProductNotOpened},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			fake := newFakeFollowupBilling()
-			fake.quotaErr = tc.err
-			svc := newFollowupTestService(fake, 3600, nil)
+			fake.gateDecision = billing.GateDecision{State: billing.GateRejected, Reason: tc.reason}
+			svc := newFollowupTestService(fake)
 
-			err := svc.ensureFollowupQuota(context.Background(), 7, 42)
+			err := svc.ensureFollowupQuota(context.Background(), 7)
 			if !errors.Is(err, tc.want) {
 				t.Fatalf("ensureFollowupQuota = %v, want %v", err, tc.want)
 			}
@@ -50,5 +51,12 @@ func TestFollowupQuotaExhaustedMessageIsCustomerFacing(t *testing.T) {
 	}
 	if strings.Contains(ErrFollowupQuotaExhausted.Error(), "运营") {
 		t.Fatalf("客户口径出现内部称呼: %q", ErrFollowupQuotaExhausted.Error())
+	}
+}
+
+// 计费未接入时 gate 是空操作，不能 panic。
+func TestEnsureFollowupQuotaWithoutBilling(t *testing.T) {
+	if err := newFollowupTestService(nil).ensureFollowupQuota(context.Background(), 7); err != nil {
+		t.Fatalf("billing not wired must pass, got %v", err)
 	}
 }

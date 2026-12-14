@@ -39,17 +39,17 @@ func TestAsyncImagePromptCount(t *testing.T) {
 // N 张：预检必须要求 shot N。
 func TestEnsureAsyncImageQuotaRequiresImageCount(t *testing.T) {
 	fake := newFakeContentBilling()
-	service := newContentTestService(fake, 0, nil)
+	service := newContentTestService(fake)
 
 	if err := service.ensureAsyncImageQuota(context.Background(), 7, 5); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if len(fake.quotaChecks) != 1 {
-		t.Fatalf("quota checks = %d, want 1", len(fake.quotaChecks))
+	if len(fake.gates) != 1 {
+		t.Fatalf("quota checks = %d, want 1", len(fake.gates))
 	}
-	check := fake.quotaChecks[0]
-	if check.TenantID != 7 || check.ProductCode != contentBillingProductCode {
-		t.Fatalf("unexpected quota check target: %#v", check)
+	check := fake.gates[0]
+	if check.TenantID != 7 || check.ActionCode != "content.image.generate" {
+		t.Fatalf("unexpected gate target: %#v", check)
 	}
 	if len(check.Items) != 1 || check.Items[0].Unit != contentBillingUnitShot || check.Items[0].Amount != 5 {
 		t.Fatalf("quota items = %#v, want shot:5", check.Items)
@@ -62,18 +62,22 @@ func TestEnsureAsyncImageQuotaRequiresImageCount(t *testing.T) {
 	if err := service.ensureAsyncImageQuota(context.Background(), 7, 0); err != nil {
 		t.Fatalf("zero images must not precheck: %v", err)
 	}
-	if len(fake.quotaChecks) != 1 {
-		t.Fatalf("zero images added a quota check: %#v", fake.quotaChecks)
+	if len(fake.gates) != 1 {
+		t.Fatalf("zero images added a quota check: %#v", fake.gates)
 	}
 }
 
 // 余额 N-1 张时整单拒绝：返回 402 INSUFFICIENT_ENTITLEMENT，不开始生成、不扣量。
 func TestEnsureAsyncImageQuotaRejectsWhenBalanceBelowImageCount(t *testing.T) {
 	fake := newFakeContentBilling()
-	fake.quotaErr = &billing.InsufficientEntitlementError{
-		Unit: contentBillingUnitShot, Current: 4, Required: 5, Shortfall: 1,
+	fake.gateDecision = billing.GateDecision{
+		State:  billing.GateRejected,
+		Reason: billing.GateReasonInsufficient,
+		Insufficient: &billing.GateInsufficient{
+			Unit: contentBillingUnitShot, Current: 4, Required: 5, Shortfall: 1,
+		},
 	}
-	service := newContentTestService(fake, 0, nil)
+	service := newContentTestService(fake)
 
 	err := service.ensureAsyncImageQuota(context.Background(), 7, 5)
 	if !errors.Is(err, ErrContentQuotaExhausted) {
@@ -93,7 +97,7 @@ func TestEnsureAsyncImageQuotaRejectsWhenBalanceBelowImageCount(t *testing.T) {
 // 与图位/内容状态无关；请求头键用于系统重试去重，未传时每次唯一键。
 func TestGenerateCardImageWithMetaChargesPerGeneration(t *testing.T) {
 	fake := newFakeContentBilling()
-	service := newContentTestService(fake, 0, nil)
+	service := newContentTestService(fake)
 
 	// 直接测唯一出口的扣量（生成本身走桩）
 	for i := 0; i < 3; i++ {
@@ -180,16 +184,20 @@ func TestStoryboardAsyncQuotaUsesMissingSlotCount(t *testing.T) {
 	}
 
 	fake := newFakeContentBilling()
-	fake.quotaErr = &billing.InsufficientEntitlementError{
-		Unit: contentBillingUnitShot, Current: 1, Required: 2, Shortfall: 1,
+	fake.gateDecision = billing.GateDecision{
+		State:  billing.GateRejected,
+		Reason: billing.GateReasonInsufficient,
+		Insufficient: &billing.GateInsufficient{
+			Unit: contentBillingUnitShot, Current: 1, Required: 2, Shortfall: 1,
+		},
 	}
-	service := newContentTestService(fake, 0, nil)
+	service := newContentTestService(fake)
 	err = service.ensureAsyncImageQuota(context.Background(), 7, len(slots))
 	if !errors.Is(err, ErrContentQuotaExhausted) {
 		t.Fatalf("expected ErrContentQuotaExhausted, got %v", err)
 	}
-	if len(fake.quotaChecks) != 1 || fake.quotaChecks[0].Items[0].Amount != 2 {
-		t.Fatalf("quota checks = %#v, want shot:2", fake.quotaChecks)
+	if len(fake.gates) != 1 || fake.gates[0].Items[0].Amount != 2 {
+		t.Fatalf("quota checks = %#v, want shot:2", fake.gates)
 	}
 }
 
@@ -197,10 +205,14 @@ func TestStoryboardAsyncQuotaUsesMissingSlotCount(t *testing.T) {
 // 响应为统一客户口径，且不会启动后台生成。
 func TestGenerateImagesAsyncReturns402WhenBalanceShort(t *testing.T) {
 	fake := newFakeContentBilling()
-	fake.quotaErr = &billing.InsufficientEntitlementError{
-		Unit: contentBillingUnitShot, Current: 4, Required: 5, Shortfall: 1,
+	fake.gateDecision = billing.GateDecision{
+		State:  billing.GateRejected,
+		Reason: billing.GateReasonInsufficient,
+		Insufficient: &billing.GateInsufficient{
+			Unit: contentBillingUnitShot, Current: 4, Required: 5, Shortfall: 1,
+		},
 	}
-	service := newContentTestService(fake, 0, nil)
+	service := newContentTestService(fake)
 	handler := NewHandler(service)
 	mux := http.NewServeMux()
 	handler.registerDraftRoutes(mux, router.RouteDeps{JWTSecret: "content-test-secret"})
@@ -229,8 +241,8 @@ func TestGenerateImagesAsyncReturns402WhenBalanceShort(t *testing.T) {
 	if payload.Code != billing.CodeInsufficientEntitlement {
 		t.Fatalf("code = %q, want %q", payload.Code, billing.CodeInsufficientEntitlement)
 	}
-	if len(fake.quotaChecks) != 1 || fake.quotaChecks[0].Items[0].Amount != 5 {
-		t.Fatalf("precheck must require 5 shots, got %#v", fake.quotaChecks)
+	if len(fake.gates) != 1 || fake.gates[0].Items[0].Amount != 5 {
+		t.Fatalf("precheck must require 5 shots, got %#v", fake.gates)
 	}
 	if fake.deductCount() != 0 {
 		t.Fatalf("rejected request must not deduct, got %d", fake.deductCount())

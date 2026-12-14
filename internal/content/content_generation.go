@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/freeasyman/lingce-api/pkg/llmgateway"
+	"log/slog"
 )
 
 // 创作层：选题（创作简报）→ 内容（正文 + 发布包）。
@@ -886,8 +887,8 @@ func (s *Service) GenerateContentV2(ctx context.Context, tenantID, topicID int64
 	if topicID <= 0 {
 		return nil, fmt.Errorf("topic_id is required")
 	}
-	// 文稿生成入口的交付前预检：record 1 份。额度不足拒绝开始生成。
-	if err := s.ensureContentQuota(ctx, tenantID, contentBillingUnitRecord, 1); err != nil {
+	// 文稿生成入口的交付前 gate：按 form 决定计费单位（record / video_script / shot）。
+	if err := s.ensureContentFormGate(ctx, tenantID, form, 1); err != nil {
 		return nil, err
 	}
 
@@ -922,12 +923,22 @@ func (s *Service) GenerateContentV2(ctx context.Context, tenantID, topicID int64
 	}
 	applyModelParamsToLLMRequest(&llmReq, selectedModel.ModelParams)
 
-	llmResp, err := s.llmClient.TextInference(ctx, llmReq)
-	if err != nil {
-		return nil, fmt.Errorf("generate content: %w", err)
+	// 模型偶尔会输出被截断的 JSON（尤其文章长、带 image_prompt 时）。
+	// 解析失败重试一次，再失败才报错——避免"偶发一次截断就让用户看到生成失败"。
+	var lastErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		llmResp, err := s.llmClient.TextInference(ctx, llmReq)
+		if err != nil {
+			return nil, fmt.Errorf("generate content: %w", err)
+		}
+		out, perr := parseContentResult(llmResp.Content)
+		if perr == nil {
+			return out, nil
+		}
+		lastErr = perr
+		slog.Warn("content output parse failed, retrying", "attempt", attempt+1, "error", perr)
 	}
-
-	return parseContentResult(llmResp.Content)
+	return nil, lastErr
 }
 
 // parseContentResult 解析内容 JSON（对象根）。
@@ -962,8 +973,8 @@ func articleLengthBlock(form, code string) string {
 		return ""
 	}
 	type spec struct {
-		label  string
-		words  string
+		label    string
+		words    string
 		sections string
 	}
 	specs := map[string]spec{

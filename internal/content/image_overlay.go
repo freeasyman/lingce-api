@@ -2,16 +2,16 @@ package content
 
 import (
 	"bytes"
-	"encoding/json"
-	"math"
-	"strings"
 	"context"
+	"encoding/json"
 	"fmt"
 	"image"
 	"image/draw"
 	_ "image/jpeg"
 	"image/png"
+	"math"
 	"net/http"
+	"strings"
 	"time"
 
 	xdraw "golang.org/x/image/draw"

@@ -22,7 +22,11 @@ func (s *Service) generateImageAsync(ctx context.Context, tenantID, contentID in
 		stage, shot = "redoing", slot
 	}
 	_ = s.store.setContentGenerationStatus(ctx, tenantID, contentID, stage, shot)
-	defer func() { _ = s.store.setContentGenerationStatus(ctx, tenantID, contentID, "", -1) }()
+	stopHeartbeat := s.startGenerationHeartbeat(ctx, tenantID, contentID, stage, shot)
+	defer func() {
+		stopHeartbeat()
+		_ = s.store.setContentGenerationStatus(ctx, tenantID, contentID, "", -1)
+	}()
 
 	meta := &ImageAssetMeta{
 		ContentID: contentID, Kind: "image", Prompt: prompt,
@@ -72,7 +76,8 @@ func (s *Service) generateImageAsync(ctx context.Context, tenantID, contentID in
 		slog.Error("async image: save", "error", err, "content_id", contentID)
 		return
 	}
-	// 计费已在生图唯一出口（GenerateCardImageWithMeta）完成：每张新图成功即扣 shot 1。
+	// 计费在生图唯一出口（GenerateCardImageWithMeta）完成：每张新图成功即扣 shot 1
+	// （图文笔记的卡片图同样按张扣）。
 }
 
 // imageGenerateTimeout 单张生图的硬超时。provider 正常 40–120 秒，慢的时候 150 秒以上，
@@ -139,7 +144,11 @@ func (s *Service) generateImagesAsyncWithSizes(ctx context.Context, tenantID, co
 		stage = "running"
 	}
 	_ = s.store.setContentGenerationStatus(ctx, tenantID, contentID, stage, -1)
-	defer func() { _ = s.store.setContentGenerationStatus(ctx, tenantID, contentID, "", -1) }()
+	stopHeartbeat := s.startGenerationHeartbeat(ctx, tenantID, contentID, stage, -1)
+	defer func() {
+		stopHeartbeat()
+		_ = s.store.setContentGenerationStatus(ctx, tenantID, contentID, "", -1)
+	}()
 
 	rec, err := s.store.getContentItemV2(ctx, tenantID, contentID)
 	if err != nil {

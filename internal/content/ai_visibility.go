@@ -330,8 +330,8 @@ func (s *Service) StartAIVisibility(ctx context.Context, tenantID int64, questio
 	if question == "" {
 		return 0, fmt.Errorf("question is required")
 	}
-	// AI 诊断入口的交付前预检：prompt 1 题次。额度不足拒绝开始诊断。
-	if err := s.ensureContentQuota(ctx, tenantID, contentBillingUnitPrompt, 1); err != nil {
+	// AI 回答诊断是白送动作（D11）：只查开通 + 有效期，不查也不扣额度。
+	if err := s.ensureFreeContentAction(ctx, tenantID, contentGateActionAIVisibility); err != nil {
 		return 0, err
 	}
 	region = strings.TrimSpace(region)
@@ -512,14 +512,13 @@ func (s *Service) loadAIVisibilityRun(ctx context.Context, tenantID, runID int64
 		return
 	}
 	// 交付判定：至少一家 AI 返回了回答/分析才构成一次有效诊断。
-	// 全部引擎失败（超时/配置错误）属于空交付，不扣 prompt。
+	// 全部引擎失败（超时/配置错误）属于空交付，不构成有效诊断（诊断已白送）。
 	if !aiVisibilityDeliveryComplete(resultsAny) {
 		slog.Warn("ai visibility run produced no usable engine result; empty delivery is not charged",
 			"tenant_id", tenantID, "run_id", runID, "engines", len(engines))
 		return
 	}
-	// 诊断完成并落库后扣 prompt 1 题次；扣量失败只告警，不回滚诊断结果。
-	s.chargeAIVisibility(ctx, tenantID, runID)
+	// 诊断白送、不扣额度；模型成本由网关照常记账（billing metadata 不动）。
 }
 
 // aiVisibilityDeliveryComplete 判断一次 AI 可见性诊断是否构成有效交付：

@@ -12,21 +12,22 @@ import (
 	"github.com/freeasyman/lingce-api/internal/billing"
 )
 
-// 服务暂停/到期不是「计费故障」：预检必须阻断，不能 fail-open 让客户继续白嫖模型。
-func TestDraftQuotaGateBlocksPausedAndExpired(t *testing.T) {
+// 服务暂停/到期/未开通不是「计费故障」：预检必须阻断，不能 fail-open 让客户继续白嫖模型。
+func TestDraftQuotaGateBlocksPausedExpiredNotOpened(t *testing.T) {
 	cases := []struct {
-		name string
-		err  error
-		want error
+		name   string
+		reason billing.GateRejectReason
+		want   error
 	}{
-		{name: "paused", err: billing.ErrSubscriptionPaused, want: billing.ErrSubscriptionPaused},
-		{name: "expired", err: billing.ErrSubscriptionExpired, want: billing.ErrSubscriptionExpired},
+		{name: "paused", reason: billing.GateReasonPaused, want: billing.ErrSubscriptionPaused},
+		{name: "expired", reason: billing.GateReasonExpired, want: billing.ErrSubscriptionExpired},
+		{name: "not opened", reason: billing.GateReasonNotOpened, want: billing.ErrProductNotOpened},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			fake := &fakeBilling{quotaErr: tc.err}
-			handler := newDraftTestHandler(fake, 1800, nil)
-			err := handler.ensureDraftQuota(context.Background(), 7, 42)
+			fake := &fakeBilling{gateResp: billing.GateDecision{State: billing.GateRejected, Reason: tc.reason}}
+			handler := newDraftTestHandler(fake)
+			err := handler.ensureDraftQuota(context.Background(), 7)
 			if !errors.Is(err, tc.want) {
 				t.Fatalf("ensureDraftQuota = %v, want %v", err, tc.want)
 			}
@@ -34,7 +35,7 @@ func TestDraftQuotaGateBlocksPausedAndExpired(t *testing.T) {
 	}
 }
 
-// 暂停/到期时 HTTP 响应必须是统一的客户口径，且不能出现「运营」。
+// 暂停/到期/未开通时 HTTP 响应必须是统一的客户口径，且不能出现「运营」。
 func TestDraftQuotaRejectionUsesUnifiedCustomerMessage(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -45,10 +46,11 @@ func TestDraftQuotaRejectionUsesUnifiedCustomerMessage(t *testing.T) {
 	}{
 		{name: "paused", err: billing.ErrSubscriptionPaused, status: http.StatusConflict, code: billing.CodeSubscriptionPaused, message: billing.MessageSubscriptionPaused},
 		{name: "expired", err: billing.ErrSubscriptionExpired, status: http.StatusConflict, code: billing.CodeSubscriptionExpired, message: billing.MessageSubscriptionExpired},
+		{name: "not opened", err: billing.ErrProductNotOpened, status: http.StatusForbidden, code: billing.CodeProductNotOpened, message: billing.MessageProductNotOpened},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			handler := newDraftTestHandler(&fakeBilling{}, 0, nil)
+			handler := newDraftTestHandler(&fakeBilling{})
 			recorder := httptest.NewRecorder()
 			handler.writeQuotaExhausted(recorder, EmrWorkerRequest{TenantID: 7, RecordingID: 42}, tc.err)
 
@@ -82,7 +84,7 @@ func TestIncrementalDraftUsesSameDraftIdempotencyKey(t *testing.T) {
 		t.Fatalf("recordingIDFromRecord = %d, want 42", got)
 	}
 	fake := &fakeBilling{}
-	handler := newDraftTestHandler(fake, 2700, nil)
+	handler := newDraftTestHandler(fake)
 	handler.chargeGeneratedDraft(context.Background(), EmrWorkerRequest{TenantID: 7, RecordingID: recordingIDFromRecord(record)}, record)
 
 	if len(fake.deductions) != 1 {
@@ -93,8 +95,8 @@ func TestIncrementalDraftUsesSameDraftIdempotencyKey(t *testing.T) {
 		t.Fatalf("idempotency key = %q, want the same key as full draft", got.IdempotencyKey)
 	}
 	items := itemsByUnit(got.Items)
-	if items["record"] != 1 || items["hour"] != 0.75 {
-		t.Fatalf("items = %#v, want record:1 + hour:0.75", got.Items)
+	if len(items) != 1 || items["person"] != 1 {
+		t.Fatalf("items = %#v, want person:1", got.Items)
 	}
 
 	if got := recordingIDFromRecord(&Record{SourceReferences: map[string]any{"recording_id": "42"}}); got != 42 {
@@ -105,25 +107,21 @@ func TestIncrementalDraftUsesSameDraftIdempotencyKey(t *testing.T) {
 	}
 }
 
-// 提交时质检额度不足/暂停/到期：不再阻断保存，而是返回降级状态并跳过质检。
-// 计费自身故障仍然 fail-open（照常质检），不能因为计费不可用阻断医生提交。
-func TestQualityRoundQuotaDegradesInsteadOfBlocking(t *testing.T) {
+// 质控是白送动作：只查开通 + 有效期，拒绝时降级跳过质检（不阻断保存），
+// 账上不产生任何扣量。
+func TestQualityFreeGateDegradesInsteadOfBlocking(t *testing.T) {
 	cases := []struct {
 		name   string
-		err    error
+		reason billing.GateRejectReason
 		status string
 	}{
-		{name: "paused", err: billing.ErrSubscriptionPaused, status: QualityStatusSkippedPaused},
-		{name: "expired", err: billing.ErrSubscriptionExpired, status: QualityStatusSkippedExpired},
-		{
-			name:   "insufficient",
-			err:    &billing.InsufficientEntitlementError{Unit: "round", Current: 0, Required: 1, Shortfall: 1},
-			status: QualityStatusSkippedNoQuota,
-		},
+		{name: "not opened", reason: billing.GateReasonNotOpened, status: QualityStatusSkippedNotOpened},
+		{name: "paused", reason: billing.GateReasonPaused, status: QualityStatusSkippedPaused},
+		{name: "expired", reason: billing.GateReasonExpired, status: QualityStatusSkippedExpired},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			fake := &fakeBilling{quotaErr: tc.err}
+			fake := &fakeBilling{gateResp: billing.GateDecision{State: billing.GateRejected, Reason: tc.reason}}
 			svc := &Service{billing: fake}
 			degraded := svc.qualityRoundSkip(context.Background(), 7)
 			if degraded == nil || degraded.Status != tc.status {
@@ -132,23 +130,20 @@ func TestQualityRoundQuotaDegradesInsteadOfBlocking(t *testing.T) {
 			if degraded.Message == "" || degraded.At.IsZero() {
 				t.Fatalf("degradation must carry message and time: %#v", degraded)
 			}
-			if tc.status == QualityStatusSkippedNoQuota && degraded.Message != QualitySkipNoQuotaMessage {
-				t.Fatalf("message = %q, want %q", degraded.Message, QualitySkipNoQuotaMessage)
-			}
-			if len(fake.quotaItems) != 1 || fake.quotaItems[0].Unit != "round" || fake.quotaItems[0].Amount != 1 {
-				t.Fatalf("quota items = %#v, want round:1", fake.quotaItems)
+			if fake.gateReq.ActionCode != "emr.quality" || len(fake.gateReq.Items) != 0 {
+				t.Fatalf("quality gate must be free and use emr.quality: %+v", fake.gateReq)
 			}
 			if len(fake.deductions) != 0 {
-				t.Fatalf("precheck must not deduct")
+				t.Fatalf("quality must never deduct")
 			}
 		})
 	}
 
-	// 计费自身故障不是额度不足：照常质检（返回 nil），不能扩大阻断范围。
-	fake := &fakeBilling{quotaErr: errors.New("billing db down")}
+	// gate 入参错误是调用方 bug：不能让医生保存失败，照常质检。
+	fake := &fakeBilling{gateErr: errors.New("未登记的动作")}
 	svc := &Service{billing: fake}
 	if degraded := svc.qualityRoundSkip(context.Background(), 7); degraded != nil {
-		t.Fatalf("billing failure must fail open, got %#v", degraded)
+		t.Fatalf("invalid gate request must run quality anyway, got %#v", degraded)
 	}
 
 	// 未接入计费（旧部署/单测）：不预检、不降级。

@@ -452,15 +452,24 @@ INSERT INTO entitlement_ledger
 VALUES ($1, $2, $3, 'grant', $4::numeric, $5, $6, $7, $8)
 ON CONFLICT DO NOTHING`
 
+// upsertLegacyEntitlementSQL 发放额度并挂到租户当前 active 合同行。
+//
+// period_id 是 contract.ProductActive 的 JOIN 键：不写会得到 active + NULL period 行，
+// 产品被判「未开通」→ 门户 403。这里用同事务内的子查询取当前 active 合同行；
+// 租户没有合同行时保持 NULL（老租户口径），发布门禁（unit-switch verify ⑨）会拦住。
 const upsertLegacyEntitlementSQL = `
 INSERT INTO product_entitlements
-    (tenant_id, product_code, unit, edition, quota_type, granted, used, rollover_bal, balance, period_end, status)
-VALUES ($1, $2, $3, 'standard', 'official', $4::numeric, 0, 0, $4::numeric, $5::date, 'active')
+    (tenant_id, product_code, unit, edition, quota_type, granted, used, rollover_bal, balance, period_end, status, period_id)
+VALUES ($1, $2, $3, 'standard', 'official', $4::numeric, 0, 0, $4::numeric, $5::date, 'active',
+        (SELECT p.id FROM subscription_periods p
+          WHERE p.tenant_id = $1 AND p.status = 'active'
+          ORDER BY p.id DESC LIMIT 1))
 ON CONFLICT (tenant_id, product_code, unit, edition, quota_type)
 DO UPDATE SET granted = product_entitlements.granted + EXCLUDED.granted,
               balance = product_entitlements.balance + EXCLUDED.balance,
               period_end = GREATEST(product_entitlements.period_end, EXCLUDED.period_end),
               status = 'active',
+              period_id = COALESCE(product_entitlements.period_id, EXCLUDED.period_id),
               updated_at = NOW()`
 
 // applyPlans 逐租户一个事务：先插幂等流水，插入成功才加额度。

@@ -165,16 +165,16 @@ RETURNING id`, name, phone, orgID).Scan(&id); err != nil {
 func (e *billingTestEnv) createInstitution(name, industry string, departments []string, channel, sales string) *billing.Institution {
 	e.t.Helper()
 	item, err := e.svc.CreateInstitution(e.ctx, billing.CreateInstitutionRequest{
-		Name:        name,
-		Legal:       name + "有限公司",
-		Industry:    industry,
-		Region:      billing.InstitutionRegion{Province: "310000", City: "310100", District: "310104"},
-		Contact:     "联系人",
-		Title:       "信息科",
-		Phone:       e.nextPhone("13"),
-		Email:       "test@example.com",
-		Channel:     channel,
-		Sales:       sales,
+		Name:     name,
+		Legal:    name + "有限公司",
+		Industry: industry,
+		Region:   billing.InstitutionRegion{Province: "310000", City: "310100", District: "310104"},
+		Contact:  "联系人",
+		Title:    "信息科",
+		Phone:    e.nextPhone("13"),
+		Email:    "test@example.com",
+		Channel:  channel,
+		Sales:    sales,
 	}, e.adminID)
 	if err != nil {
 		e.t.Fatalf("建档失败: %v", err)
@@ -198,6 +198,9 @@ func (e *billingTestEnv) cleanup() {
 	for _, tenantID := range e.tenantIDs {
 		exec(`DELETE FROM billing_payment_allocations WHERE order_id IN (SELECT id FROM billing_orders WHERE tenant_id = $1)`, tenantID)
 		exec(`DELETE FROM entitlement_ledger WHERE tenant_id = $1`, tenantID)
+		// 第 2 批新增的两张表都没有外键，必须按 tenant_id 显式清（否则测试库会留孤儿行）。
+		exec(`DELETE FROM product_entitlements_archive WHERE tenant_id = $1`, tenantID)
+		exec(`DELETE FROM billing_gift_requests WHERE tenant_id = $1`, tenantID)
 		exec(`DELETE FROM product_entitlements WHERE tenant_id = $1`, tenantID)
 		exec(`DELETE FROM tenant_documents WHERE tenant_id = $1`, tenantID)
 		exec(`DELETE FROM billing_invoices WHERE tenant_id = $1`, tenantID)
@@ -313,9 +316,10 @@ FROM tenant_ownerships WHERE tenant_id = $1 AND effective_to IS NULL`, instituti
 	todayDate, _ := time.Parse("2006-01-02", today)
 	endDate := todayDate.AddDate(0, 0, 365).Format("2006-01-02")
 	activated, err := env.svc.ActivateFormal(ctx, institution.ID, billing.FormalActivationRequest{
-		ProductCodes: []string{"yingke", "kehu"},
-		EndDate:      endDate,
-		Payment:      billing.ActivationPayment{Mode: "paid", Amount: "5000", Date: today, Method: "对公转账"},
+		ProductCodes:      []string{"yingke", "kehu"},
+		EndDate:           endDate,
+		AllowNoConsultant: true,
+		Payment:           billing.ActivationPayment{Mode: "paid", Amount: "5000", Date: today, Method: "对公转账"},
 	}, env.adminID)
 	if err != nil {
 		t.Fatalf("正式开通失败: %v", err)
@@ -326,17 +330,17 @@ FROM tenant_ownerships WHERE tenant_id = $1 AND effective_to IS NULL`, instituti
 	if activated.Start != today || activated.End != endDate {
 		t.Fatalf("服务期不对: start=%s end=%s（期望 %s ~ %s）", activated.Start, activated.End, today, endDate)
 	}
-	if _, ok := activated.Products["yingke"]["hour"]; !ok {
-		t.Fatalf("开通后应有 yingke.hour 额度: %+v", activated.Products)
+	if _, ok := activated.Products["yingke"]["person"]; !ok {
+		t.Fatalf("开通后应有 yingke.person 额度（2027 口径）: %+v", activated.Products)
 	}
-	if got := string(activated.Products["yingke"]["hour"].Granted); got != "400.00" {
-		t.Fatalf("yingke.hour 应发 400，实际 %s", got)
+	if got := string(activated.Products["yingke"]["person"].Granted); got != "2000.00" {
+		t.Fatalf("yingke.person 应发 2,000，实际 %s", got)
 	}
 	if len(activated.Receivables) != 1 {
 		t.Fatalf("应有 1 张应收，实际 %+v", activated.Receivables)
 	}
-	if money(string(activated.Receivables[0].Amount)) != "23400.00" {
-		t.Fatalf("应收应为 23400（12600+10800），实际 %s", activated.Receivables[0].Amount)
+	if money(string(activated.Receivables[0].Amount)) != "16800.00" {
+		t.Fatalf("应收应为 16800（赢客 6000 + 客户总监 10800），实际 %s", activated.Receivables[0].Amount)
 	}
 	if money(string(activated.Receivables[0].Paid)) != "5000.00" {
 		t.Fatalf("已收应为 5000，实际 %s", activated.Receivables[0].Paid)
@@ -376,40 +380,44 @@ SELECT count(*) FROM tenant_subscriptions WHERE tenant_id = $1`, institution.ID)
 	_ = subscriptionEnd
 	_ = validTo
 
-	// 4. 加量：yingke × 2 包（+160 小时），生成应收 3000
+	// 4. 加量：yingke × 2 包（+2,000 人次），生成应收 6,400（3,200×2）
 	afterIncrement, err := env.svc.AddIncrement(ctx, institution.ID, billing.IncrementRequest{Code: "yingke", Packs: 2}, env.adminID)
 	if err != nil {
 		t.Fatalf("加量失败: %v", err)
 	}
-	if got := string(afterIncrement.Products["yingke"]["hour"].Granted); got != "560.00" {
-		t.Fatalf("加量后 yingke.hour 应为 560，实际 %s", got)
+	if got := string(afterIncrement.Products["yingke"]["person"].Granted); got != "4000.00" {
+		t.Fatalf("加量后 yingke.person 应为 4,000，实际 %s", got)
 	}
 	if len(afterIncrement.Receivables) != 2 {
 		t.Fatalf("加量后应有 2 张应收，实际 %d", len(afterIncrement.Receivables))
 	}
-	if money(string(afterIncrement.Receivables[1].Amount)) != "3000.00" {
-		t.Fatalf("加量应收应为 3000（1500×2），实际 %s", afterIncrement.Receivables[1].Amount)
+	if money(string(afterIncrement.Receivables[1].Amount)) != "6400.00" {
+		t.Fatalf("加量应收应为 6400（3200×2），实际 %s", afterIncrement.Receivables[1].Amount)
 	}
 
-	// 5. 赠送：yingke × 1 包（+80 小时），金额 0、不进应收
-	afterGift, err := env.svc.GiftIncrement(ctx, institution.ID, billing.GiftIncrementRequest{
-		Code: "yingke", Packs: 1, Reason: "客户补偿",
+	// 5. 赠送：走赠量审批流（提交 → 审批 → 发放），yingke × 1 包（+1,000 人次），金额 0、不进应收。
+	approverID := env.seedSecondAdmin("审批人-流程")
+	giftRequest, err := env.svc.CreateGiftRequest(ctx, billing.GiftRequestCreate{
+		TenantID: institution.ID, ProductCode: "yingke", Unit: "person", Packs: 1, Reason: "客户补偿",
 	}, env.adminID)
 	if err != nil {
-		t.Fatalf("赠送失败: %v", err)
+		t.Fatalf("提交赠量单据失败: %v", err)
 	}
-	if got := string(afterGift.Products["yingke"]["hour"].Granted); got != "640.00" {
-		t.Fatalf("赠送后 yingke.hour 应为 640，实际 %s", got)
+	if _, err := env.svc.ApproveGiftRequest(ctx, giftRequest.ID, billing.GiftRequestDecision{}, approverID); err != nil {
+		t.Fatalf("审批赠量单据失败: %v", err)
+	}
+	afterGift, grantedRequest, err := env.svc.GrantGiftRequest(ctx, giftRequest.ID, approverID)
+	if err != nil {
+		t.Fatalf("发放赠量失败: %v", err)
+	}
+	if grantedRequest.Status != billing.GiftRequestGranted || grantedRequest.GrantOrderID == nil {
+		t.Fatalf("发放后单据状态不对: %+v", grantedRequest)
+	}
+	if got := string(afterGift.Products["yingke"]["person"].Granted); got != "5000.00" {
+		t.Fatalf("赠送后 yingke.person 应为 5,000，实际 %s", got)
 	}
 	if len(afterGift.Receivables) != 2 {
 		t.Fatalf("赠送不应生成应收，实际 %d 张", len(afterGift.Receivables))
-	}
-
-	// 赠送 >1 包没审批人 -> 400
-	if _, err := env.svc.GiftIncrement(ctx, institution.ID, billing.GiftIncrementRequest{
-		Code: "yingke", Packs: 2, Reason: "补偿",
-	}, env.adminID); err == nil {
-		t.Fatalf("赠送超过 1 包且无审批人应被拒绝")
 	}
 
 	// 6. 加产品：suifang 按剩余天数折算（yingke/kehu 已开通，不能重复加）
@@ -439,8 +447,8 @@ SELECT count(*) FROM tenant_subscriptions WHERE tenant_id = $1`, institution.ID)
 	if !newEnd.After(oldEnd) {
 		t.Fatalf("续期后到期日应往后：%s -> %s", beforeRenew.End, afterRenew.End)
 	}
-	if got := string(afterRenew.Products["yingke"]["hour"].Granted); got != "1040.00" {
-		t.Fatalf("续期后 yingke.hour 应为 1040（400 标准 + 640 结转），实际 %s", got)
+	if got := string(afterRenew.Products["yingke"]["person"].Granted); got != "7000.00" {
+		t.Fatalf("续期后 yingke.person 应为 7,000（2,000 标准 + 5,000 结转），实际 %s", got)
 	}
 	if len(afterRenew.Receivables) != 4 {
 		t.Fatalf("续期后应有 4 张应收，实际 %d", len(afterRenew.Receivables))
@@ -625,9 +633,9 @@ INSERT INTO ops_organizations (name, type, status) VALUES ($1, 'agency', 'active
 	if trial.End != expectedEnd {
 		t.Fatalf("试用到期日应为 %s，实际 %s", expectedEnd, trial.End)
 	}
-	// tingxie record 标准 2500 × 14 / 365 = 95.89 → 发放时取整为 96（最少 1）
-	if got := string(trial.Products["tingxie"]["record"].Granted); got != "96.00" {
-		t.Fatalf("试用额度应为 96，实际 %s", got)
+	// 2027 口径 tingxie 标准订阅 = 6,000 人次接诊；14 天试用 = 6000 × 14 / 365 = 230.1 → 230
+	if got := string(trial.Products["tingxie"]["person"].Granted); got != "230.00" {
+		t.Fatalf("试用额度应为 230 人次接诊，实际 %s", got)
 	}
 	var orderCount int
 	if err := env.pool.QueryRow(ctx, `SELECT count(*) FROM billing_orders WHERE tenant_id = $1`, institution.ID).Scan(&orderCount); err != nil {
@@ -647,9 +655,9 @@ INSERT INTO ops_organizations (name, type, status) VALUES ($1, 'agency', 'active
 	if extended.End != expectedExtendedEnd {
 		t.Fatalf("延长后到期日应为 %s，实际 %s", expectedExtendedEnd, extended.End)
 	}
-	// 延长后按总天数重算：2500 × 21 / 365 = 143.8 → 144，不是 96 + round(2500×7/365)=48 的简单叠加
-	if got := string(extended.Products["tingxie"]["record"].Granted); got != "144.00" {
-		t.Fatalf("延长试用后额度应为 144，实际 %s", got)
+	// 延长后按总天数重算：6000 × 21 / 365 = 345.2 → 345，不是 230 + round(6000×7/365)=115 的简单叠加
+	if got := string(extended.Products["tingxie"]["person"].Granted); got != "345.00" {
+		t.Fatalf("延长试用后额度应为 345，实际 %s", got)
 	}
 
 	// 试用机构不能加量
@@ -658,14 +666,14 @@ INSERT INTO ops_organizations (name, type, status) VALUES ($1, 'agency', 'active
 	}
 }
 
-// TestInstitutionBundleActivationAndPricing 验证套餐价：按套餐开通时应收是套餐价，
-// 不是单品相加；同时验证 /pricing 返回四个套餐与 singlePrice。
-func TestInstitutionBundleActivationAndPricing(t *testing.T) {
+// TestInstitutionBundlesRetired 验证 D10「套餐全部取消」：
+// 价目接口不再返回套餐，带 bundleKey 的开通请求被拒绝（入口下线由第 5 批前端同步）。
+func TestInstitutionBundlesRetired(t *testing.T) {
 	env := newBillingTestEnv(t)
 	ctx := env.ctx
 
-	channelName, salesName := env.seedChannelWithSales("套餐")
-	institution := env.createInstitution("套餐测试门诊", "口腔", []string{"口腔科"}, channelName, salesName)
+	channelName, salesName := env.seedChannelWithSales("套餐下线")
+	institution := env.createInstitution("套餐下线门诊", "口腔", []string{"口腔科"}, channelName, salesName)
 
 	pricing, err := env.svc.GetPricing(ctx)
 	if err != nil {
@@ -674,56 +682,19 @@ func TestInstitutionBundleActivationAndPricing(t *testing.T) {
 	if len(pricing.Products) < 6 {
 		t.Fatalf("价目应有 6 个产品，实际 %d", len(pricing.Products))
 	}
-	if len(pricing.Bundles) < 4 {
-		t.Fatalf("价目应有 4 个套餐，实际 %d", len(pricing.Bundles))
-	}
-	var deal *billing.BundleDefinition
-	for index := range pricing.Bundles {
-		if pricing.Bundles[index].Key == "deal" {
-			deal = &pricing.Bundles[index]
-		}
-	}
-	if deal == nil {
-		t.Fatalf("缺少到院成交套餐")
-	}
-	if money(string(deal.Price)) != "17800.00" || money(string(deal.SinglePrice)) != "23400.00" {
-		t.Fatalf("套餐价/单价合计不对: price=%s single=%s", deal.Price, deal.SinglePrice)
+	if len(pricing.Bundles) != 0 {
+		t.Fatalf("套餐已全部下线，价目不应再返回套餐，实际 %d 个: %+v", len(pricing.Bundles), pricing.Bundles)
 	}
 
-	endDate := time.Now().AddDate(1, 0, -1).Format("2006-01-02")
-	activated, err := env.svc.ActivateFormal(ctx, institution.ID, billing.FormalActivationRequest{
-		ProductCodes: []string{"yingke", "kehu"},
-		BundleKey:    "deal",
-		EndDate:      endDate,
-		Payment:      billing.ActivationPayment{Mode: "unpaid"},
-	}, env.adminID)
-	if err != nil {
-		t.Fatalf("按套餐开通失败: %v", err)
-	}
-	if len(activated.Receivables) != 1 {
-		t.Fatalf("套餐开通应有 1 张应收，实际 %d", len(activated.Receivables))
-	}
-	if money(string(activated.Receivables[0].Amount)) != "17800.00" {
-		t.Fatalf("套餐开通应收应为 17800，实际 %s", activated.Receivables[0].Amount)
-	}
-	var orderType, total string
-	if err := env.pool.QueryRow(ctx, `
-SELECT order_type, total_amount::text FROM billing_orders WHERE tenant_id = $1 ORDER BY id LIMIT 1`, institution.ID).
-		Scan(&orderType, &total); err != nil {
-		t.Fatalf("读取套餐订单失败: %v", err)
-	}
-	if orderType != billing.OrderTypeBundle || money(total) != "17800.00" {
-		t.Fatalf("套餐订单不对: type=%s total=%s", orderType, total)
-	}
-
-	// 套餐与勾选产品不一致 -> 400
-	other, err := env.svc.ActivateFormal(ctx, institution.ID, billing.FormalActivationRequest{
-		ProductCodes: []string{"yingke", "kehu", "suifang"},
-		BundleKey:    "deal",
-		EndDate:      endDate,
-	}, env.adminID)
-	if err == nil {
-		t.Fatalf("套餐与产品不一致应被拒绝: %+v", other)
+	endDate := time.Now().AddDate(0, 0, 365).Format("2006-01-02")
+	if _, err := env.svc.ActivateFormal(ctx, institution.ID, billing.FormalActivationRequest{
+		ProductCodes:      []string{"yingke", "kehu"},
+		BundleKey:         "deal",
+		EndDate:           endDate,
+		AllowNoConsultant: true,
+		Payment:           billing.ActivationPayment{Mode: "unpaid"},
+	}, env.adminID); err == nil {
+		t.Fatalf("套餐已下线，带 bundleKey 的开通应被拒绝")
 	}
 }
 
@@ -735,27 +706,27 @@ func TestInstitutionRenewRolloverOnce(t *testing.T) {
 
 	channelName, salesName := env.seedChannelWithSales("续期")
 	institution := env.createInstitution("续期测试门诊", "口腔", []string{"口腔科"}, channelName, salesName)
-	env.activateFormalUnpaid(institution.ID, "yingke") // 400
+	env.activateFormalUnpaid(institution.ID, "yingke") // 2,000 人次
 	if _, err := env.svc.AddIncrement(ctx, institution.ID, billing.IncrementRequest{Code: "yingke", Packs: 1}, env.adminID); err != nil {
 		t.Fatalf("加量失败: %v", err)
-	} // 400 + 80 = 480
+	} // 2,000 + 1,000 = 3,000
 
 	first, err := env.svc.RenewInstitution(ctx, institution.ID, billing.RenewRequest{Mode: "year"}, env.adminID)
 	if err != nil {
 		t.Fatalf("第一次续期失败: %v", err)
 	}
-	if got := string(first.Products["yingke"]["hour"].Granted); got != "880.00" {
-		t.Fatalf("第一次续期后应为 880（400 标准 + 480 结转），实际 %s", got)
+	if got := string(first.Products["yingke"]["person"].Granted); got != "5000.00" {
+		t.Fatalf("第一次续期后应为 5,000（2,000 标准 + 3,000 结转），实际 %s", got)
 	}
 
 	second, err := env.svc.RenewInstitution(ctx, institution.ID, billing.RenewRequest{Mode: "custom", EndDate: time.Now().AddDate(3, 0, -1).Format("2006-01-02")}, env.adminID)
 	if err != nil {
 		t.Fatalf("第二次续期失败: %v", err)
 	}
-	// 第二次续期时 balance=880、rollover=480 -> 只结转 400（本期自己没用完的），
-	// 新授予 = 400 标准 + 400 = 800；历史结转的 480 不再滚。
-	if got := string(second.Products["yingke"]["hour"].Granted); got != "800.00" {
-		t.Fatalf("第二次续期后应为 800（400 + 400，只结转一次），实际 %s", got)
+	// 第二次续期时 balance=5,000、rollover=3,000 -> 只结转 2,000（本期自己没用完的），
+	// 新授予 = 2,000 标准 + 2,000 = 4,000；历史结转的 3,000 不再滚。
+	if got := string(second.Products["yingke"]["person"].Granted); got != "4000.00" {
+		t.Fatalf("第二次续期后应为 4,000（2,000 + 2,000，只结转一次），实际 %s", got)
 	}
 	if len(second.Receivables) != 4 {
 		t.Fatalf("两次续期后应有 4 张应收（开通 + 加量 + 两次续期），实际 %d", len(second.Receivables))

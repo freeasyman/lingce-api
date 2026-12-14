@@ -54,8 +54,8 @@ func (s *Service) GenerateFromAIVisibility(ctx context.Context, tenantID, runID 
 	if channel == "" {
 		return nil, fmt.Errorf("目标渠道不合法：%s", target)
 	}
-	// 文稿生成入口的交付前预检：record 1 份。额度不足拒绝开始生成。
-	if err := s.ensureContentQuota(ctx, tenantID, contentBillingUnitRecord, 1); err != nil {
+	// 文稿生成入口的交付前 gate：按 form 计费（AI 诊断生成的是 article → 篇文章）。
+	if err := s.ensureContentFormGate(ctx, tenantID, "article", 1); err != nil {
 		return nil, err
 	}
 	targetLabel := channel
@@ -102,7 +102,7 @@ func (s *Service) GenerateFromAIVisibility(ctx context.Context, tenantID, runID 
 				return nil, uerr
 			}
 			// 文稿已保存：按文章 ID 扣 record 1 份（同一篇重复覆盖不会重复扣）。
-			s.chargeArticle(ctx, tenantID, existingID)
+			s.chargeArticle(ctx, tenantID, existingID, "article", generationKeyOrDefault(generationKeyFrom(ctx)))
 			return map[string]any{
 				"content_id": existingID, "title": title, "channel": channel,
 				"topic_id": run.TopicID, "insight_id": run.InsightID, "overwritten": true,
@@ -118,8 +118,8 @@ func (s *Service) GenerateFromAIVisibility(ctx context.Context, tenantID, runID 
 	if err := s.store.updateContentItemChannel(ctx, tenantID, id, channel); err != nil {
 		return nil, err
 	}
-	// 文稿已保存：按文章 ID 扣 record 1 份；扣量失败只告警，不影响交付结果。
-	s.chargeArticle(ctx, tenantID, id)
+	// 文稿已保存：按文章 ID 扣 1 篇；扣量失败只告警，不影响交付结果。
+	s.chargeArticle(ctx, tenantID, id, "article", generationKeyOrDefault(generationKeyFrom(ctx)))
 	return map[string]any{
 		"content_id": id, "title": title, "channel": channel,
 		"topic_id": run.TopicID, "insight_id": run.InsightID,

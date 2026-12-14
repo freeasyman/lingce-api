@@ -12,28 +12,24 @@ import (
 	"github.com/freeasyman/lingce-api/internal/billing"
 )
 
-// 服务暂停/到期必须阻断赢客专家分析，不能 fail-open。
-func TestEnsureAnalysisQuotaBlocksPausedAndExpired(t *testing.T) {
+// 服务暂停/到期/未开通必须阻断赢客专家分析，不能 fail-open。
+func TestEnsureAnalysisQuotaBlocksPausedExpiredNotOpened(t *testing.T) {
 	cases := []struct {
-		name string
-		err  error
-		want error
+		name   string
+		reason billing.GateRejectReason
+		want   error
 	}{
-		{name: "paused", err: billing.ErrSubscriptionPaused, want: billing.ErrSubscriptionPaused},
-		{name: "expired", err: billing.ErrSubscriptionExpired, want: billing.ErrSubscriptionExpired},
+		{name: "paused", reason: billing.GateReasonPaused, want: billing.ErrSubscriptionPaused},
+		{name: "expired", reason: billing.GateReasonExpired, want: billing.ErrSubscriptionExpired},
+		{name: "not opened", reason: billing.GateReasonNotOpened, want: billing.ErrProductNotOpened},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			fake := newFakeDealExpertBilling()
-			fake.quotaErr = tc.err
-			gen := &ConsultationAnalysisGenerator{
-				billing: fake,
-				lookupRecordingDuration: func(context.Context, int64, int64) (int64, error) {
-					return 3600, nil
-				},
-			}
+			fake.gateDecision = billing.GateDecision{State: billing.GateRejected, Reason: tc.reason}
+			gen := newDealExpertTestGenerator(fake)
 
-			err := gen.ensureAnalysisQuota(context.Background(), 7, 42)
+			err := gen.ensureAnalysisQuota(context.Background(), 7)
 			if !errors.Is(err, tc.want) {
 				t.Fatalf("ensureAnalysisQuota = %v, want %v", err, tc.want)
 			}
@@ -55,9 +51,10 @@ func TestWriteDealGateErrorUsesCustomerGate(t *testing.T) {
 	}{
 		{name: "expired", err: billing.ErrSubscriptionExpired, status: http.StatusConflict, code: billing.CodeSubscriptionExpired, message: billing.MessageSubscriptionExpired},
 		{name: "paused", err: billing.ErrSubscriptionPaused, status: http.StatusConflict, code: billing.CodeSubscriptionPaused, message: billing.MessageSubscriptionPaused},
+		{name: "not opened", err: billing.ErrProductNotOpened, status: http.StatusForbidden, code: billing.CodeProductNotOpened, message: billing.MessageProductNotOpened},
 		{
 			name:    "insufficient",
-			err:     &dealExpertQuotaExhaustedError{insufficient: &billing.InsufficientEntitlementError{Unit: "hour", Current: 0, Required: 1, Shortfall: 1}},
+			err:     &dealExpertQuotaExhaustedError{insufficient: &billing.InsufficientEntitlementError{Unit: billing.UnitPerson, Current: 0, Required: 1, Shortfall: 1}},
 			status:  http.StatusPaymentRequired,
 			code:    billing.CodeInsufficientEntitlement,
 			message: billing.MessageInsufficientEntitlement,

@@ -17,8 +17,10 @@ const (
 	OrderTypeBundle    = "bundle"
 	OrderTypeIncrement = "increment"
 	OrderTypeHardware  = "hardware"
-	OrderTypeGift      = "gift"
-	OrderTypeTrial     = "trial"
+	// OrderTypeGift 只用于读取历史赠送订单（弃用）：新赠量走赠量审批流
+	// （billing_gift_requests → 发放），录单接口不再接受 order_type=gift。
+	OrderTypeGift  = "gift"
+	OrderTypeTrial = "trial"
 
 	OrderSourceDirect  = "direct"
 	OrderSourceChannel = "channel"
@@ -44,7 +46,6 @@ var OrderTypes = []string{
 	OrderTypeBundle,
 	OrderTypeIncrement,
 	OrderTypeHardware,
-	OrderTypeGift,
 	OrderTypeTrial,
 }
 
@@ -109,27 +110,33 @@ type OrderItem struct {
 
 // Order 是 billing_orders 的一行。items 以 JSONB 存储，读写都经由 OrderItem。
 type Order struct {
-	ID               int64       `json:"id"`
-	OrderNo          string      `json:"order_no"`
-	TenantID         int64       `json:"tenant_id"`
-	OrderType        string      `json:"order_type"`
-	Items            []OrderItem `json:"items"`
-	TotalAmount      Decimal     `json:"total_amount"`
-	PayableAmount    Decimal     `json:"payable_amount"`
-	Source           string      `json:"source"`
-	SalesmanID       *int64      `json:"salesman_id"`
-	ChannelID        *int64      `json:"channel_id"`
-	PriceListVersion string      `json:"price_list_version"`
-	PaidAmount       Decimal     `json:"paid_amount"`
-	PaidAt           *time.Time  `json:"paid_at"`
-	ConfirmedBy      *int64      `json:"confirmed_by"`
-	Status           string      `json:"status"`
-	Reason           string      `json:"reason"`
-	ApprovedBy       *int64      `json:"approved_by"`
-	ActivatedAt      *time.Time  `json:"activated_at"`
-	ActivatedBy      *int64      `json:"activated_by"`
-	CreatedAt        time.Time   `json:"created_at"`
-	UpdatedAt        time.Time   `json:"updated_at"`
+	ID            int64       `json:"id"`
+	OrderNo       string      `json:"order_no"`
+	TenantID      int64       `json:"tenant_id"`
+	OrderType     string      `json:"order_type"`
+	Items         []OrderItem `json:"items"`
+	TotalAmount   Decimal     `json:"total_amount"`
+	PayableAmount Decimal     `json:"payable_amount"`
+	// 门市价 / 折扣 / 赠量等价（2027 定价切换：实收与门市价分离，促销与坏账可区分）。
+	ListAmount       Decimal    `json:"list_amount"`
+	DiscountAmount   Decimal    `json:"discount_amount"`
+	GiftAmount       Decimal    `json:"gift_amount"`
+	PolicyNo         string     `json:"policy_no,omitempty"`
+	PolicyReason     string     `json:"policy_reason,omitempty"`
+	Source           string     `json:"source"`
+	SalesmanID       *int64     `json:"salesman_id"`
+	ChannelID        *int64     `json:"channel_id"`
+	PriceListVersion string     `json:"price_list_version"`
+	PaidAmount       Decimal    `json:"paid_amount"`
+	PaidAt           *time.Time `json:"paid_at"`
+	ConfirmedBy      *int64     `json:"confirmed_by"`
+	Status           string     `json:"status"`
+	Reason           string     `json:"reason"`
+	ApprovedBy       *int64     `json:"approved_by"`
+	ActivatedAt      *time.Time `json:"activated_at"`
+	ActivatedBy      *int64     `json:"activated_by"`
+	CreatedAt        time.Time  `json:"created_at"`
+	UpdatedAt        time.Time  `json:"updated_at"`
 }
 
 // CreateOrderItem 是录单请求里的一行；price 为空表示由价目表自动带出。
@@ -156,12 +163,19 @@ type CreateOrderRequest struct {
 
 // CreateOrderInput 是 service 校验、算价后的落库入参（store 只负责写库）。
 type CreateOrderInput struct {
-	OrderNo          string
-	TenantID         int64
-	OrderType        string
-	Items            []OrderItem
-	TotalAmount      Decimal
-	PayableAmount    Decimal
+	OrderNo       string
+	TenantID      int64
+	OrderType     string
+	Items         []OrderItem
+	TotalAmount   Decimal
+	PayableAmount Decimal
+	// ListAmount 门市价合计；DiscountAmount 折扣额；GiftAmount 赠量等价金额。
+	// 赠送单 list/payable 为 0，等价金额记 GiftAmount，避免被当成应收。
+	ListAmount       Decimal
+	DiscountAmount   Decimal
+	GiftAmount       Decimal
+	PolicyNo         string
+	PolicyReason     string
 	Source           string
 	SalesmanID       *int64
 	ChannelID        *int64
@@ -189,6 +203,10 @@ func (r CreateOrderRequest) normalize() (orderDraft, error) {
 		return orderDraft{}, invalidf("tenant_id is required")
 	}
 	orderType := normalizeEnum(r.OrderType)
+	// 赠量不走录单：必须先在赠量审批流里提交并通过审批，再由「发放」建赠送订单。
+	if orderType == OrderTypeGift {
+		return orderDraft{}, invalidf("赠量必须走赠量审批流：POST /ops/billing/gift-requests 提交 → 审批 → 发放")
+	}
 	if !containsString(OrderTypes, orderType) {
 		return orderDraft{}, invalidf("order_type must be one of %s", strings.Join(OrderTypes, "/"))
 	}
@@ -204,9 +222,6 @@ func (r CreateOrderRequest) normalize() (orderDraft, error) {
 		return orderDraft{}, invalidf("price_list_version must be at most 32 characters")
 	}
 	reason := strings.TrimSpace(r.Reason)
-	if orderType == OrderTypeGift && reason == "" {
-		return orderDraft{}, invalidf("reason is required for gift orders")
-	}
 	if err := validateOptionalID("salesman_id", r.SalesmanID); err != nil {
 		return orderDraft{}, err
 	}

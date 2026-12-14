@@ -31,10 +31,8 @@ type Service struct {
 	generatedTasksPath string
 	llm                *llmgateway.Client
 	pool               *pgxpool.Pool
-	// billing 是计费能力（nil 表示未接入）：调模型前做额度软闸门，任务落库后扣 hour。
+	// billing 是计费能力（nil 表示未接入）：调模型前过统一 gate，任务落库后扣 1 人次。
 	billing billingService
-	// lookupRecordingDuration 是录音时长查询的单测注入点；nil 时走 pool。
-	lookupRecordingDuration func(ctx context.Context, tenantID, recordingID int64) (int64, error)
 }
 
 const (
@@ -472,6 +470,11 @@ func (s *Service) processRun(parent context.Context, runID int64) {
 				failureCancel()
 				return
 			}
+			if errors.Is(err, billing.ErrProductNotOpened) {
+				_ = s.markRunFailure(failureCtx, run, prompt.Version, cfg.ModelCode, nil, nil, followupProductNotOpenedCode, err, false)
+				failureCancel()
+				return
+			}
 			_ = s.markRunFailure(failureCtx, run, prompt.Version, cfg.ModelCode, nil, nil, classifyFollowupErrorCode(err), err, isRetryableFollowupError(err))
 			failureCancel()
 			_ = s.writeLLMLog(req, prompt.SystemPrompt, userPrompt, cfg, nil, err)
@@ -496,7 +499,7 @@ func (s *Service) processRun(parent context.Context, runID int64) {
 		_ = s.writeLLMLog(req, prompt.SystemPrompt, userPrompt, cfg, resp, err)
 		return
 	}
-	// 交付判定统一收敛到 settleGeneratedTasks：至少 1 条任务才扣 hour，
+	// 交付判定统一收敛到 settleGeneratedTasks：至少 1 条任务才扣 1 人次，
 	// 空结果按失败处理且不扣量。
 	s.settleGeneratedTasks(ctx, run, prompt.Version, cfg.ModelCode, resp, generatedPayload, taskCount)
 	completed = true
@@ -533,7 +536,7 @@ func (s *Service) settleGeneratedTasks(ctx context.Context, run *followupGenerat
 			"error", errFollowupEmptyDelivery)
 		return
 	}
-	// 随访任务已经成功持久化，按录音时长扣 hour；扣量失败只告警，不回滚任务。
+	// 随访任务已经成功持久化，扣 person 1 人次；扣量失败只告警，不回滚任务。
 	s.chargeFollowupAnalysis(ctx, run.Request.TenantID, run.Request.RecordingID)
 	s.markRunSucceeded(ctx, run.ID, promptVersion, modelCode, response, generatedPayload, taskCount)
 }

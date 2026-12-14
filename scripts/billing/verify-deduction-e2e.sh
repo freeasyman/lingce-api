@@ -397,11 +397,19 @@ sql_to_file() {
 ledger_has() {
   local key="$1"
   [[ -n "$key" ]] || return 1
+  if [[ "$key" == *%* ]]; then
+    [[ "$(sql_v k "$key" "select exists(select 1 from entitlement_ledger where tenant_id=$TENANT_ID and idempotency_key like :'k')")" == "t" ]]
+    return
+  fi
   [[ "$(sql_v k "$key" "select exists(select 1 from entitlement_ledger where tenant_id=$TENANT_ID and idempotency_key=:'k')")" == "t" ]]
 }
 
 ledger_amount() {
   local key="$1"
+  if [[ "$key" == *%* ]]; then
+    sql_v k "$key" "select coalesce(sum(amount),0)::text from entitlement_ledger where tenant_id=$TENANT_ID and idempotency_key like :'k'"
+    return
+  fi
   sql_v k "$key" "select coalesce(sum(amount),0)::text from entitlement_ledger where tenant_id=$TENANT_ID and idempotency_key=:'k'"
 }
 
@@ -1582,7 +1590,7 @@ run_huoke() {
   key=""
 
   if [[ -n "$article" && "$article" != "null" ]]; then
-    key="content:article:${article}:deliver"
+    key="content:article:${article}:%:deliver"
     if ledger_has "$key"; then
       before="$(ent_used huoke record)"
       add_row "$name" "record" "$before" "$before" "0" "PASS" "幂等命中（$key），跳过调用；文稿#$article"
@@ -1646,7 +1654,7 @@ run_huoke() {
     return 0
   fi
   article="$(jq -r '.id // empty' "$TMP_DIR/huoke.resp")"
-  key="content:article:${article}:deliver"
+  key="content:article:${article}:%:deliver"
   wait_for_key "$key" 10 || true
   after="$(ent_used huoke record)"
   state_put huoke "$(jq -nc --argjson t "$topic" --argjson a "$article" --argjson tc "$topic_created" --arg key "$key" \

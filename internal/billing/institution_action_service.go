@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/freeasyman/lingce-api/internal/contract"
@@ -22,41 +23,189 @@ import (
 
 // catalogProduct 是价目表里一个产品的标准档快照（开通/加量/续期算价与发放用）。
 type catalogProduct struct {
-	Code       string
-	Name       string
-	Annual     Decimal
-	IncPrice   Decimal
-	Quotas     []quotaPair
-	Increments []quotaPair
+	Code         string
+	Name         string
+	Annual       Decimal
+	IncPrice     Decimal
+	GateMode     string
+	PricingModel string
+	PriceVersion string
+	Quotas       []quotaPair
+	Increments   []quotaPair
+	// Units 是按单位的价目（product_catalog_units）；旧价目没有按单位行时为空。
+	Units CatalogUnitSet
 }
 
-// loadCatalogProducts 取每个产品最新价目版本的标准档。
+// incrementPacks 返回该产品的可售增量包（按单位，per-unit 价目优先）。
+func (p catalogProduct) incrementPacks() ([]incrementPack, error) {
+	return incrementPacksFromPrices(p.Units, p.Increments, p.IncPrice)
+}
+
+// selectIncrementPack 按请求单位选出唯一增量包。
+//
+// 多单位产品必须显式选单位（获客三件套），否则无法判断「加图还是加篇」；
+// 单单位产品不传单位时自动选中唯一包（保持旧调用方可用）。
+func (p catalogProduct) selectIncrementPack(requestedUnit string) (incrementPack, error) {
+	packs, err := p.incrementPacks()
+	if err != nil {
+		return incrementPack{}, err
+	}
+	if len(packs) == 0 {
+		return incrementPack{}, invalidf("该产品没有可售增量包")
+	}
+	unit := normalizeEnum(requestedUnit)
+	if unit == "" {
+		if len(packs) > 1 {
+			units := make([]string, 0, len(packs))
+			for _, pack := range packs {
+				units = append(units, pack.Unit)
+			}
+			return incrementPack{}, invalidf("产品 %s 有多个增量单位（%s），请选择要加量的单位",
+				p.Code, strings.Join(units, "/"))
+		}
+		return packs[0], nil
+	}
+	for _, pack := range packs {
+		if pack.Unit == unit {
+			return pack, nil
+		}
+	}
+	return incrementPack{}, invalidf("产品 %s 没有单位 %s 的增量包", p.Code, unit)
+}
+
+// subscriptionQuotas 返回标准订阅包含的基础量（开通与试用共用同一口径，P08）。
+func (p catalogProduct) subscriptionQuotas() []quotaPair {
+	quotas := make([]quotaPair, len(p.Quotas))
+	copy(quotas, p.Quotas)
+	return quotas
+}
+
+// hasUnit 判断产品「当前价目」里是否有该单位（基础量或增量包）。
+//
+// 人工调额度、按单位加量/赠量都只认价目里有的单位：价目是唯一事实来源，
+// 不在价目里的单位既不能调、也不能发（客户总监 kehu 的价目里仍有 hour，照常可调）。
+func (p catalogProduct) hasUnit(unit string) bool {
+	unit = normalizeEnum(unit)
+	for _, pair := range p.Quotas {
+		if normalizeEnum(pair.Unit) == unit {
+			return true
+		}
+	}
+	for _, pair := range p.Increments {
+		if normalizeEnum(pair.Unit) == unit {
+			return true
+		}
+	}
+	return false
+}
+
+// unitKeys 返回产品当前价目包含的单位（错误提示用）。
+func (p catalogProduct) unitKeys() []string {
+	seen := make(map[string]struct{}, len(p.Quotas)+len(p.Increments))
+	units := make([]string, 0, len(p.Quotas)+len(p.Increments))
+	for _, pair := range append(append([]quotaPair{}, p.Quotas...), p.Increments...) {
+		unit := normalizeEnum(pair.Unit)
+		if _, exists := seen[unit]; exists {
+			continue
+		}
+		seen[unit] = struct{}{}
+		units = append(units, unit)
+	}
+	sortStringsByUnitOrder(units)
+	return units
+}
+
+// giftPackValueCents 返回「每单位赠 1 个增量包」的门市价等价金额（赠量计入订单 gift_amount）。
+func (p catalogProduct) giftPackValueCents() (int64, error) {
+	packs, err := p.incrementPacks()
+	if err != nil {
+		return 0, err
+	}
+	total := int64(0)
+	for _, pack := range packs {
+		cents, err := parseAmountCents(pack.Price)
+		if err != nil {
+			return 0, err
+		}
+		if total > maxOrderAmountCents-cents {
+			return 0, invalidf("赠量等价金额超出上限")
+		}
+		total += cents
+	}
+	return total, nil
+}
+
+// loadCatalogProducts 取每个产品最新已生效价目版本的标准档（含按单位价目）。
 func (s *InstitutionService) loadCatalogProducts(ctx context.Context) (map[string]catalogProduct, string, error) {
 	items, err := s.service.repo.ListCatalog(ctx, CatalogFilter{})
 	if err != nil {
 		return nil, "", fmt.Errorf("load product catalog: %w", err)
 	}
+	unitRows, err := s.store.ListCatalogUnits(ctx, CatalogUnitFilter{})
+	if err != nil {
+		return nil, "", err
+	}
+	unitSets := indexedCatalogUnits(unitRows)
 	products := make(map[string]catalogProduct, 8)
 	priceVersion := ""
 	for _, item := range effectiveCatalogVersions(items, s.today()) {
 		if normalizeEnum(item.Edition) != EditionStandard {
 			continue
 		}
-		quotas, err := parseQuotaMap(item.Quotas)
-		if err != nil {
-			return nil, "", fmt.Errorf("catalog %s quotas: %w", item.ProductCode, err)
+		units := unitSets[catalogUnitKey(item.ProductCode, EditionStandard, item.PriceVersion)]
+		var quotas, increments []quotaPair
+		if pricingModelOrDefault(item.PricingModel) == CatalogPricingPerUnit && len(units) > 0 {
+			// 2027 起以按单位价目为准：基础量与包规格都从 product_catalog_units 取，
+			// product_catalog 的 quotas/increments JSONB 只是镜像。
+			quotas = subscriptionQuotasFromUnits(units)
+			increments = incrementQuotasFromUnits(units)
+		} else {
+			quotas, err = parseQuotaMap(item.Quotas)
+			if err != nil {
+				return nil, "", fmt.Errorf("catalog %s quotas: %w", item.ProductCode, err)
+			}
+			increments, err = parseQuotaMap(item.Increments)
+			if err != nil {
+				return nil, "", fmt.Errorf("catalog %s increments: %w", item.ProductCode, err)
+			}
 		}
-		increments, err := parseQuotaMap(item.Increments)
-		if err != nil {
-			return nil, "", fmt.Errorf("catalog %s increments: %w", item.ProductCode, err)
+		// D18：标准订阅价 = Σ(基础量 × 单价)，派生计算。
+		// per_unit 价目一律以派生值为准，并与库里的 annual_price 镜像对账：
+		// 两者不一致说明价目被绕过接口改脏了，宁可报错也不能按错价收钱。
+		annual := item.AnnualPrice
+		if pricingModelOrDefault(item.PricingModel) == CatalogPricingPerUnit && len(units) > 0 {
+			derived, ok, err := DeriveSubscriptionPrice(units)
+			if err != nil {
+				return nil, "", fmt.Errorf("catalog %s 订阅价派生: %w", item.ProductCode, err)
+			}
+			if ok {
+				storedCents, err := parseAmountCents(item.AnnualPrice)
+				if err != nil {
+					return nil, "", fmt.Errorf("catalog %s annual_price: %w", item.ProductCode, err)
+				}
+				derivedCents, err := parseAmountCents(derived)
+				if err != nil {
+					return nil, "", fmt.Errorf("catalog %s 订阅价派生: %w", item.ProductCode, err)
+				}
+				if storedCents != derivedCents {
+					return nil, "", fmt.Errorf(
+						"价目不一致：%s %s 的 annual_price=%s，但 Σ 基础量 × 单价 = %s（D18 要求订阅价派生自单位价目）",
+						item.ProductCode, item.PriceVersion, item.AnnualPrice, derived)
+				}
+				annual = derived
+			}
 		}
 		products[normalizeEnum(item.ProductCode)] = catalogProduct{
-			Code:       normalizeEnum(item.ProductCode),
-			Name:       item.ProductName,
-			Annual:     item.AnnualPrice,
-			IncPrice:   item.IncrementPrice,
-			Quotas:     quotas,
-			Increments: increments,
+			Code:         normalizeEnum(item.ProductCode),
+			Name:         item.ProductName,
+			Annual:       annual,
+			IncPrice:     item.IncrementPrice,
+			GateMode:     gateModeOrDefault(item.GateMode),
+			PricingModel: pricingModelOrDefault(item.PricingModel),
+			PriceVersion: item.PriceVersion,
+			Quotas:       quotas,
+			Increments:   increments,
+			Units:        units,
 		}
 		if comparePriceVersion(item.PriceVersion, priceVersion) > 0 {
 			priceVersion = item.PriceVersion
@@ -221,7 +370,20 @@ func statusAfterPayment(paid, payable Decimal) string {
 // 正式开通
 // ---------------------------------------------------------------------------
 
+const (
+	// formalActivationMinDays 是正式开通允许的最短服务期（结束日期 ≥ 今天 + 7 天）。
+	formalActivationMinDays = 7
+	// formalActivationMaxMonths 是正式开通允许的最长服务期（结束日期 ≤ 今天 + 36 个月）。
+	formalActivationMaxMonths = 36
+	// formalQuotaBaseDays 是额度折算基准：一年按 365 天发整份标准量。
+	formalQuotaBaseDays = 365
+)
+
 // ActivateFormal 正式开通：写服务期 → 按产品发额度 → 记应收（订单）→ 可选记收款并核销。
+//
+// 额度按结束日期折算：每单位额度 = round(标准基础量 × 剩余天数 / 365)，最少 1。
+// 剩余天数 = 结束日期 - 今天（今天算第 1 天、结束日当天不计），所以
+// endDate = 今天 + 365 天时恰好原样发整年标准量，不会出现「一年差一」。
 func (s *InstitutionService) ActivateFormal(ctx context.Context, tenantID int64, req FormalActivationRequest, adminID int64) (*Institution, error) {
 	if err := s.requireTenantAccess(ctx, tenantID, adminID); err != nil {
 		return nil, err
@@ -248,6 +410,14 @@ func (s *InstitutionService) ActivateFormal(ctx context.Context, tenantID int64,
 	if !endDate.After(today) {
 		return nil, invalidf("到期日需晚于今天")
 	}
+	// 剩余天数（今天算第 1 天、结束日不计）：365 天 = 整年标准量。
+	days := daysUntil(endDate, today)
+	if days < formalActivationMinDays {
+		return nil, invalidf("结束日期至少为今天起 %d 天", formalActivationMinDays)
+	}
+	if endDate.After(today.AddDate(0, formalActivationMaxMonths, 0)) {
+		return nil, invalidf("结束日期最长为今天起 %d 个月", formalActivationMaxMonths)
+	}
 
 	index, priceVersion, err := s.loadCatalogProducts(ctx)
 	if err != nil {
@@ -255,6 +425,13 @@ func (s *InstitutionService) ActivateFormal(ctx context.Context, tenantID int64,
 	}
 	products, err := resolveCatalogProducts(index, req.ProductCodes)
 	if err != nil {
+		return nil, err
+	}
+	if err := validateSubscriptions(req.subscriptions, products); err != nil {
+		return nil, err
+	}
+	// P12 / D8：赢客只服务咨询师，无咨询师岗位的机构默认不允许开通赢客。
+	if err := s.requireConsultantForYingke(ctx, tenantID, products, req.AllowNoConsultant); err != nil {
 		return nil, err
 	}
 
@@ -286,6 +463,22 @@ func (s *InstitutionService) ActivateFormal(ctx context.Context, tenantID int64,
 		totalCents = bundleCents
 		orderType = OrderTypeBundle
 	}
+	// 门市价（totalCents）不因折扣变化；折扣走销售政策，应收 = 门市价 - 折扣。
+	discountCents, policyReason, err := s.resolveActivationDiscount(ctx, totalCents, req, today)
+	if err != nil {
+		return nil, err
+	}
+	payableCents := totalCents - discountCents
+	giftCents := int64(0)
+	if req.FromTrial && req.GiftNewcomer {
+		for _, product := range products {
+			value, err := product.giftPackValueCents()
+			if err != nil {
+				return nil, fmt.Errorf("赠量等价金额 %s: %w", product.Code, err)
+			}
+			giftCents += value
+		}
+	}
 
 	paidCents := int64(0)
 	if req.Payment.Mode == "paid" {
@@ -293,7 +486,7 @@ func (s *InstitutionService) ActivateFormal(ctx context.Context, tenantID int64,
 		if err != nil {
 			return nil, invalidf("实收金额 %s", err)
 		}
-		if paidCents > totalCents {
+		if paidCents > payableCents {
 			return nil, invalidf("实收金额不能大于应收金额")
 		}
 	}
@@ -331,7 +524,12 @@ func (s *InstitutionService) ActivateFormal(ctx context.Context, tenantID int64,
 		OrderType:        orderType,
 		Items:            items,
 		TotalAmount:      total,
-		PayableAmount:    total,
+		PayableAmount:    centsToDecimal(payableCents),
+		ListAmount:       total,
+		DiscountAmount:   centsToDecimal(discountCents),
+		GiftAmount:       centsToDecimal(giftCents),
+		PolicyNo:         req.PolicyNo,
+		PolicyReason:     policyReason,
 		Source:           source,
 		SalesmanID:       salesmanID,
 		ChannelID:        channelID,
@@ -358,7 +556,10 @@ func (s *InstitutionService) ActivateFormal(ctx context.Context, tenantID int64,
 
 	reason := s.activationReason(req) + "（订单 " + order.OrderNo + "）"
 	for _, product := range products {
-		grants := s.activationGrants(product, req.FromTrial && req.GiftNewcomer)
+		grants, err := s.activationGrants(product, req.FromTrial && req.GiftNewcomer, days)
+		if err != nil {
+			return nil, err
+		}
 		for _, grant := range grants {
 			if err := s.store.WriteEntitlementTx(ctx, tx, entitlementWriteSet, tenantID,
 				product.Code, grant.Unit, EditionStandard, QuotaTypeOfficial, grant.Amount, formatDateOnly(endDate)); err != nil {
@@ -408,9 +609,10 @@ func (s *InstitutionService) ActivateFormal(ctx context.Context, tenantID int64,
 }
 
 // activationGrants 返回正式开通要发放的逐单位额度：
-// 标准档 +（试用转正式且勾选新客包时）每产品 1 个增量包。
+// 标准档按结束日期折算（round(标准量 × 天数 / 365)，最少 1；天数=365 时原样发放整年量），
+// 试用转正式且勾选新客包时，每产品 1 个增量包按原样赠送（赠量不按天折算）。
 // 同一单位在标准档与增量包里都出现时先相加再写库，避免 set 语义把前面的额度覆盖掉。
-func (s *InstitutionService) activationGrants(product catalogProduct, giftNewcomer bool) []quotaPair {
+func (s *InstitutionService) activationGrants(product catalogProduct, giftNewcomer bool, days int) ([]quotaPair, error) {
 	amounts := make(map[string]Decimal, len(product.Quotas)+len(product.Increments))
 	order := make([]string, 0, len(product.Quotas)+len(product.Increments))
 	appendAmount := func(unit string, amount Decimal) {
@@ -426,7 +628,16 @@ func (s *InstitutionService) activationGrants(product catalogProduct, giftNewcom
 		amounts[unit] = sumDecimal(amounts[unit], amount)
 	}
 	for _, quota := range product.Quotas {
-		appendAmount(quota.Unit, quota.Amount)
+		amount := quota.Amount
+		// 天数恰好 365 时直接发标准量，避免浮点折算让「开一年」差一。
+		if days != formalQuotaBaseDays {
+			scaled, err := scaleQuotaWhole(quota.Amount, int64(days), formalQuotaBaseDays)
+			if err != nil {
+				return nil, fmt.Errorf("formal quota %s/%s: %w", product.Code, quota.Unit, err)
+			}
+			amount = scaled
+		}
+		appendAmount(quota.Unit, amount)
 	}
 	if giftNewcomer {
 		for _, inc := range product.Increments {
@@ -437,7 +648,100 @@ func (s *InstitutionService) activationGrants(product catalogProduct, giftNewcom
 	for _, unit := range order {
 		pairs = append(pairs, quotaPair{Unit: unit, Amount: amounts[unit]})
 	}
-	return pairs
+	return pairs, nil
+}
+
+// validateSubscriptions 校验「选产品 + 选订阅」：每个产品都必须选中一个存在的订阅。
+//
+// 当前每个产品只有一个 standard 订阅（D4 无能力费名目、无档位），
+// 这里仍显式校验，避免前端传了不存在的订阅码却静默按标准档开通。
+func validateSubscriptions(subscriptions map[string]string, products []catalogProduct) error {
+	for _, product := range products {
+		subscription := strings.TrimSpace(subscriptions[product.Code])
+		if subscription == "" {
+			subscription = StandardSubscriptionCode
+		}
+		if subscription != StandardSubscriptionCode {
+			return invalidf("产品 %s 没有订阅 %s（当前只有 standard 订阅）", product.Code, subscription)
+		}
+	}
+	return nil
+}
+
+// requireConsultantForYingke 校验「医生不做销售分析」：开通/试用赢客要求机构存在咨询师岗位。
+//
+// allow=true 是超管显式放行（记录在订单原因/审计里），用于存量机构或特殊商务场景。
+func (s *InstitutionService) requireConsultantForYingke(
+	ctx context.Context, tenantID int64, products []catalogProduct, allow bool,
+) error {
+	selected := false
+	for _, product := range products {
+		if product.Code == "yingke" {
+			selected = true
+			break
+		}
+	}
+	if !selected || allow {
+		return nil
+	}
+	has, err := s.store.TenantHasRole(ctx, tenantID, "consultant")
+	if err != nil {
+		return err
+	}
+	if !has {
+		return invalidf("该机构还没有咨询师岗位。赢客专家只服务咨询师，请先在员工管理里添加咨询师；" +
+			"确需先开通请由主管显式放行")
+	}
+	return nil
+}
+
+// resolveActivationDiscount 解析并校验开通时的折扣（销售政策）。
+//
+// 返回折扣额（分）与订单上的政策说明；门市价不动，应收 = 门市价 - 折扣。
+func (s *InstitutionService) resolveActivationDiscount(
+	ctx context.Context, listCents int64, req FormalActivationRequest, today time.Time,
+) (int64, string, error) {
+	discountCents := int64(0)
+	if strings.TrimSpace(string(req.DiscountAmount)) != "" {
+		cents, err := parseAmountCents(req.DiscountAmount)
+		if err != nil {
+			return 0, "", invalidf("折扣金额 %s", err)
+		}
+		discountCents = cents
+	}
+	if discountCents > listCents {
+		return 0, "", invalidf("折扣金额不能大于门市价 %s 元", centsToDecimal(listCents))
+	}
+	if req.PolicyNo == "" {
+		if discountCents > 0 {
+			return 0, "", invalidf("有折扣时必须填销售政策号")
+		}
+		return 0, "", nil
+	}
+
+	policy, err := s.store.GetSalesPolicy(ctx, req.PolicyNo)
+	if errors.Is(err, ErrSalesPolicyNotFound) {
+		return 0, "", invalidf("销售政策号 %s 不存在，请先在销售政策里登记", req.PolicyNo)
+	}
+	if err != nil {
+		return 0, "", err
+	}
+	if err := policy.ValidateWindow(today); err != nil {
+		return 0, "", err
+	}
+	if discountCents > 0 {
+		if err := policy.ValidateDiscount(listCents, discountCents); err != nil {
+			return 0, "", err
+		}
+	}
+	if req.FromTrial && req.GiftNewcomer && !policy.CoversGift() {
+		return 0, "", invalidf("销售政策 %s 不适用于赠量（类型 %s）", policy.PolicyNo, policy.PolicyType)
+	}
+	reason := req.PolicyReason
+	if reason == "" {
+		reason = policy.Name
+	}
+	return discountCents, reason, nil
 }
 
 func (s *InstitutionService) activationReason(req FormalActivationRequest) string {
@@ -497,6 +801,9 @@ func (s *InstitutionService) ActivateTrial(ctx context.Context, tenantID int64, 
 	if err != nil {
 		return nil, err
 	}
+	if err := s.requireConsultantForYingke(ctx, tenantID, products, req.AllowNoConsultant); err != nil {
+		return nil, err
+	}
 
 	// 开通试用前先补齐机构基础权限（管理员默认菜单 + 标准角色默认菜单 + 管理员产品权限），
 	// 兜住手工建档/历史机构，避免试用开完但账号仍然 403。幂等。
@@ -511,8 +818,9 @@ func (s *InstitutionService) ActivateTrial(ctx context.Context, tenantID int64, 
 	endDate := addDaysDate(today, int(req.Days)-1)
 	quotasByProduct := make(map[string][]quotaPair, len(products))
 	for _, product := range products {
-		quotas := make([]quotaPair, 0, len(product.Quotas))
-		for _, quota := range product.Quotas {
+		baseQuotas := product.subscriptionQuotas()
+		quotas := make([]quotaPair, 0, len(baseQuotas))
+		for _, quota := range baseQuotas {
 			// 试用额度按天折算后取整（最少 1），保证存储/页面/PDF 三处一致。
 			amount, err := scaleQuotaWhole(quota.Amount, days, 365)
 			if err != nil {
@@ -731,8 +1039,9 @@ func (s *InstitutionService) MigrateTrial(ctx context.Context, tenantID int64, r
 	endDate := addDaysDate(today, int(days)-1)
 	quotasByProduct := make(map[string][]quotaPair, len(products))
 	for _, product := range products {
-		quotas := make([]quotaPair, 0, len(product.Quotas))
-		for _, quota := range product.Quotas {
+		baseQuotas := product.subscriptionQuotas()
+		quotas := make([]quotaPair, 0, len(baseQuotas))
+		for _, quota := range baseQuotas {
 			amount, err := scaleQuotaWhole(quota.Amount, days, 365)
 			if err != nil {
 				return nil, fmt.Errorf("migration trial quota %s/%s: %w", product.Code, quota.Unit, err)
@@ -814,104 +1123,42 @@ func (s *InstitutionService) AddIncrement(ctx context.Context, tenantID int64, r
 	if !ok {
 		return nil, invalidf("产品 %s 不在价目表中", req.Code)
 	}
-	if len(product.Increments) == 0 {
-		return nil, invalidf("该产品没有可售增量包")
-	}
-	unitPriceCents, err := parseAmountCents(product.IncPrice)
+	pack, err := product.selectIncrementPack(req.Unit)
 	if err != nil {
-		return nil, fmt.Errorf("product %s increment_price: %w", product.Code, err)
+		return nil, err
+	}
+	unitPriceCents, err := parseAmountCents(pack.Price)
+	if err != nil {
+		return nil, fmt.Errorf("product %s increment_price.%s: %w", product.Code, pack.Unit, err)
 	}
 	totalCents := unitPriceCents * int64(req.Packs)
-
-	grants := make([]quotaPair, 0, len(product.Increments))
-	for _, inc := range product.Increments {
-		amount, err := multiplyQuotaAmount(inc.Amount, int64(req.Packs))
-		if err != nil {
-			return nil, err
-		}
-		grants = append(grants, quotaPair{Unit: inc.Unit, Amount: amount})
+	amount, err := multiplyQuotaAmount(pack.Size, int64(req.Packs))
+	if err != nil {
+		return nil, err
 	}
+	grants := []quotaPair{{Unit: pack.Unit, Amount: amount}}
 
 	return s.applyIncrement(ctx, tenantID, incrementActionInput{
 		Product:      product,
 		Grants:       grants,
 		OrderType:    OrderTypeIncrement,
 		Total:        centsToDecimal(totalCents),
-		Reason:       fmt.Sprintf("加量：%s × %d 包", product.Name, req.Packs),
+		Reason:       fmt.Sprintf("加量：%s %s × %d 包", product.Name, UnitLabel(pack.Unit), req.Packs),
 		LedgerSource: LedgerSourcePurchase,
 		PriceVersion: priceVersion,
 		AdminID:      adminID,
 	})
 }
 
-// GiftIncrement 赠送：挂增量包、金额记 0、必须填原因；超过 1 包需要审批人。
-func (s *InstitutionService) GiftIncrement(ctx context.Context, tenantID int64, req GiftIncrementRequest, adminID int64) (*Institution, error) {
-	if err := s.requireTenantAccess(ctx, tenantID, adminID); err != nil {
-		return nil, err
-	}
-	base, err := s.store.GetInstitutionBase(ctx, tenantID)
-	if err != nil {
-		return nil, err
-	}
-	req, err = req.normalize()
-	if err != nil {
-		return nil, err
-	}
-	if err := requireOpenInstitution(base, s.today()); err != nil {
-		return nil, err
-	}
-	if err := requireFormalInstitution(base); err != nil {
-		return nil, err
-	}
-	index, priceVersion, err := s.loadCatalogProducts(ctx)
-	if err != nil {
-		return nil, err
-	}
-	product, ok := index[req.Code]
-	if !ok {
-		return nil, invalidf("产品 %s 不在价目表中", req.Code)
-	}
-	if len(product.Increments) == 0 {
-		return nil, invalidf("该产品没有增量包规格")
-	}
-
-	grants := make([]quotaPair, 0, len(product.Increments))
-	for _, inc := range product.Increments {
-		amount, err := multiplyQuotaAmount(inc.Amount, int64(req.Packs))
-		if err != nil {
-			return nil, err
-		}
-		grants = append(grants, quotaPair{Unit: inc.Unit, Amount: amount})
-	}
-
-	reason := req.Reason
-	approvedBy := (*int64)(nil)
-	if resolved, found, lookupErr := s.store.GetSalesByNameAndOrg(ctx, 0, req.Approver); lookupErr == nil && found {
-		approvedBy = &resolved.ID
-	}
-	if req.Approver != "" {
-		reason = reason + " · 审批人 " + req.Approver
-	}
-
-	return s.applyIncrement(ctx, tenantID, incrementActionInput{
-		Product:      product,
-		Grants:       grants,
-		OrderType:    OrderTypeGift,
-		Total:        "0",
-		Reason:       "赠送：" + reason,
-		LedgerSource: LedgerSourceGift,
-		PriceVersion: priceVersion,
-		AdminID:      adminID,
-		ApprovedBy:   approvedBy,
-	})
-}
-
 // incrementActionInput 是加量与赠送共用的落库入参。
 type incrementActionInput struct {
-	Product      catalogProduct
-	Grants       []quotaPair
-	OrderType    string
-	Total        Decimal
+	Product   catalogProduct
+	Grants    []quotaPair
+	OrderType string
+	// Total 是应收金额（加量=包价合计；赠送=0）。
+	Total Decimal
+	// Equivalent 是门市价等价金额：加量=Total；赠送=包价合计（记 gift_amount）。
+	Equivalent   Decimal
 	Reason       string
 	LedgerSource string
 	PriceVersion string
@@ -921,22 +1168,37 @@ type incrementActionInput struct {
 
 // applyIncrement 执行加量/赠送的共同事务：校验产品已开通 → 建订单 → 累加额度。
 func (s *InstitutionService) applyIncrement(ctx context.Context, tenantID int64, input incrementActionInput) (*Institution, error) {
-	today := s.today()
-	source, channelID, salesmanID := s.orderAttribution(ctx, tenantID)
-	operator := s.service.resolveOperator(ctx, input.AdminID)
-
 	tx, err := s.store.pool.Begin(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("begin increment transaction: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := s.applyIncrementTx(ctx, tx, tenantID, input); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("commit increment transaction: %w", err)
+	}
+	return s.GetInstitution(ctx, tenantID)
+}
+
+// applyIncrementTx 是加量/赠送的事务体（调用方负责提交/回滚）。
+//
+// 赠量审批流的「发放」也要复用这段逻辑：把订单与额度写在同一个事务里，
+// 单据状态回填也在同一个事务内完成（见 gift_request_service.go）。
+func (s *InstitutionService) applyIncrementTx(
+	ctx context.Context, tx pgx.Tx, tenantID int64, input incrementActionInput,
+) (Order, error) {
+	today := s.today()
+	source, channelID, salesmanID := s.orderAttribution(ctx, tenantID)
+	operator := s.service.resolveOperator(ctx, input.AdminID)
 
 	if err := lockTenantRow(ctx, tx, tenantID); err != nil {
-		return nil, err
+		return Order{}, err
 	}
 	rows, err := s.store.LoadEntitlementRowsForUpdateTx(ctx, tx, tenantID)
 	if err != nil {
-		return nil, err
+		return Order{}, err
 	}
 	productRows := make([]Entitlement, 0, 4)
 	for _, row := range rows {
@@ -945,7 +1207,7 @@ func (s *InstitutionService) applyIncrement(ctx context.Context, tenantID int64,
 		}
 	}
 	if len(productRows) == 0 {
-		return nil, ErrProductNotActive
+		return Order{}, ErrProductNotActive
 	}
 	periodEnd := productRows[0].PeriodEnd
 	if periodEnd == "" {
@@ -957,14 +1219,17 @@ func (s *InstitutionService) applyIncrement(ctx context.Context, tenantID int64,
 		Edition:     EditionStandard,
 		QuotaType:   QuotaTypeOfficial,
 		Quotas:      mustEncodeQuotas(input.Grants),
-		Price:       input.Total,
+		Price:       incrementItemPrice(input),
 	}}
 	order, err := s.insertOrderWithRetryTx(ctx, tx, institutionOrderInput{
 		TenantID:         tenantID,
 		OrderType:        input.OrderType,
 		Items:            items,
-		TotalAmount:      input.Total,
+		TotalAmount:      incrementListAmount(input),
 		PayableAmount:    input.Total,
+		ListAmount:       incrementListAmount(input),
+		GiftAmount:       incrementGiftAmount(input),
+		DiscountAmount:   "0",
 		Source:           source,
 		SalesmanID:       salesmanID,
 		ChannelID:        channelID,
@@ -976,24 +1241,68 @@ func (s *InstitutionService) applyIncrement(ctx context.Context, tenantID int64,
 		ActivatedBy:      &input.AdminID,
 	})
 	if err != nil {
-		return nil, err
+		return Order{}, err
 	}
 
 	reason := input.Reason + "（订单 " + order.OrderNo + "）"
 	for _, grant := range input.Grants {
 		if err := s.store.WriteEntitlementTx(ctx, tx, entitlementWriteAdd, tenantID,
 			input.Product.Code, grant.Unit, EditionStandard, QuotaTypeOfficial, grant.Amount, periodEnd); err != nil {
-			return nil, err
+			return Order{}, err
 		}
 		if err := s.store.InsertGrantLedgerTx(ctx, tx, tenantID, input.Product.Code, grant.Unit,
 			grant.Amount, input.LedgerSource, reason, &order.ID, operator); err != nil {
-			return nil, err
+			return Order{}, err
 		}
 	}
-	if err := tx.Commit(ctx); err != nil {
-		return nil, fmt.Errorf("commit increment transaction: %w", err)
+	// 加量/赠送针对已开通产品：已有额度行由 ON CONFLICT 保留原 period_id，
+	// 但如果本单新增了单位行，新行会是 active + NULL period（准入 JOIN 不上）。
+	// 同一事务内把仍为 NULL 的行挂到当前 active 合同行，提交后不允许 NULL 行漏出。
+	if err := attachTenantEntitlementsToActivePeriodTx(ctx, tx, tenantID); err != nil {
+		return Order{}, err
 	}
-	return s.GetInstitution(ctx, tenantID)
+	return order, nil
+}
+
+// giftSinglePackValueCents 计算赠送 n 个同单位增量包的门市价等价金额。
+func giftSinglePackValueCents(pack incrementPack, packs int) (int64, error) {
+	if packs <= 0 {
+		return 0, invalidf("包数至少 1")
+	}
+	cents, err := parseAmountCents(pack.Price)
+	if err != nil {
+		return 0, invalidf("增量包价 %s", err)
+	}
+	if cents > maxOrderAmountCents/int64(packs) {
+		return 0, invalidf("赠量等价金额超出上限")
+	}
+	return cents * int64(packs), nil
+}
+
+// incrementItemPrice 返回加量/赠送订单行的门市价金额：
+// 加量 = 包价合计；赠送 = 等价金额（订单应收仍为 0）。
+func incrementItemPrice(input incrementActionInput) Decimal {
+	if strings.TrimSpace(string(input.Equivalent)) != "" {
+		return input.Equivalent
+	}
+	return input.Total
+}
+
+// incrementListAmount 返回加量/赠送订单的门市价：赠送不产生应收，门市价为 0，
+// 等价金额记 gift_amount，避免被财务当成应收。
+func incrementListAmount(input incrementActionInput) Decimal {
+	if input.OrderType == OrderTypeGift {
+		return "0"
+	}
+	return input.Total
+}
+
+// incrementGiftAmount 返回赠量等价金额（只有赠送单有值）。
+func incrementGiftAmount(input incrementActionInput) Decimal {
+	if input.OrderType == OrderTypeGift {
+		return incrementItemPrice(input)
+	}
+	return "0"
 }
 
 // mustEncodeQuotas 编码额度对象；失败时退化为空对象（调用前的数据都来自库里，正常不会失败）。

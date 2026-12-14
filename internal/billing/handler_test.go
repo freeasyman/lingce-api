@@ -140,7 +140,6 @@ func TestLedgerQueryParsingAndPagination(t *testing.T) {
 func TestOpsCatalogRequiresAdminAndReturnsVersion(t *testing.T) {
 	repo := &fakeRepository{
 		catalogItems: []CatalogItem{{ProductCode: "yingke", ProductName: "赢客专家", Edition: EditionStandard, PriceVersion: "2027", AnnualPrice: Decimal("13200.00"), Quotas: Quantities(`{"hour":500}`), Increments: Quantities(`{"hour":90}`), IsActive: true}},
-		insertItem:   CatalogItem{ProductCode: "yingke", ProductName: "赢客专家", Edition: EditionStandard, PriceVersion: "2028"},
 	}
 	module := &Module{handler: NewHandler(NewService(repo))}
 	mux := http.NewServeMux()
@@ -153,8 +152,9 @@ func TestOpsCatalogRequiresAdminAndReturnsVersion(t *testing.T) {
 	if response := doRequest(t, mux, http.MethodGet, "/api/v1/ops/billing/catalog", employeeToken, ""); response.Code != http.StatusForbidden {
 		t.Fatalf("employee should be forbidden, got %d", response.Code)
 	}
-	if response := doRequest(t, mux, http.MethodPost, "/api/v1/ops/billing/catalog", employeeToken, `{}`); response.Code != http.StatusForbidden {
-		t.Fatalf("employee should not create catalog versions, got %d", response.Code)
+	// 老改价接口已整体删除：同一路径只剩 GET，POST 返回 405（改价走 /catalog/versions）。
+	if response := doRequest(t, mux, http.MethodPost, "/api/v1/ops/billing/catalog", adminToken, `{}`); response.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("已删除的老改价接口应 405，实际 %d body=%s", response.Code, response.Body.String())
 	}
 
 	response := doRequest(t, mux, http.MethodGet, "/api/v1/ops/billing/catalog?product_code=yingke&edition=standard", adminToken, "")
@@ -180,28 +180,6 @@ func TestOpsCatalogRequiresAdminAndReturnsVersion(t *testing.T) {
 		t.Fatalf("annual_price = %s, want unquoted 13200.00", got)
 	}
 
-	validBody := `{"product_code":"yingke","edition":"standard","price_version":"2028","annual_price":13800,"quotas":{"hour":520},"increment_price":1600,"increments":{"hour":90}}`
-	response = doRequest(t, mux, http.MethodPost, "/api/v1/ops/billing/catalog", adminToken, validBody)
-	if response.Code != http.StatusCreated {
-		t.Fatalf("create status = %d, body=%s", response.Code, response.Body.String())
-	}
-	if repo.insertInput.ProductCode != "yingke" || repo.insertInput.Edition != EditionStandard || repo.insertInput.PriceVersion != "2028" {
-		t.Fatalf("unexpected insert input: %+v", repo.insertInput)
-	}
-
-	repo.insertErr = ErrCatalogVersionExists
-	response = doRequest(t, mux, http.MethodPost, "/api/v1/ops/billing/catalog", adminToken, validBody)
-	if response.Code != http.StatusConflict {
-		t.Fatalf("duplicate version should be 409, got %d body=%s", response.Code, response.Body.String())
-	}
-	if !strings.Contains(response.Body.String(), "CATALOG_VERSION_EXISTS") {
-		t.Fatalf("unexpected conflict body: %s", response.Body.String())
-	}
-
-	response = doRequest(t, mux, http.MethodPost, "/api/v1/ops/billing/catalog", adminToken, `{"product_code":"yingke","edition":"enterprise","price_version":"2028"}`)
-	if response.Code != http.StatusBadRequest {
-		t.Fatalf("invalid edition should be 400, got %d body=%s", response.Code, response.Body.String())
-	}
 }
 
 func mustToken(t *testing.T, userID int64, userType auth.UserType, tenantID *int64) string {

@@ -69,7 +69,7 @@ func TestCreateOrderHandler(t *testing.T) {
 
 	body := `{"tenant_id":9,"order_type":"single",
 		"items":[{"product_code":"tingxie","edition":"standard","quota_type":"official",
-		          "quotas":{"record":2500,"round":5000,"hour":400},"price":21600}],
+		          "quotas":{"record":2500,"person":5000,"hour":400},"price":21600}],
 		"source":"direct","salesman_id":12,"price_list_version":"2026"}`
 	response := doRequest(t, mux, http.MethodPost, "/api/v1/ops/orders", adminToken, body)
 	if response.Code != http.StatusCreated {
@@ -234,7 +234,7 @@ func TestActivateOrderHandler(t *testing.T) {
 	activatedAt := time.Date(2026, 11, 10, 11, 0, 0, 0, time.UTC)
 	items := []OrderItem{{
 		ProductCode: "tingxie", Edition: EditionStandard, QuotaType: QuotaTypeOfficial,
-		Quotas: Quantities(`{"record":2500,"round":5000,"hour":400}`), Price: Decimal("21600.00"),
+		Quotas: Quantities(`{"record":2500,"person":5000,"hour":400}`), Price: Decimal("21600.00"),
 	}}
 	repo := &fakeRepository{
 		orders: map[int64]Order{

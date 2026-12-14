@@ -21,6 +21,8 @@ import (
 )
 
 const (
+	// CodeProductNotOpened 表示该产品未开通（不是「额度不足」，两者语义必须分开）。
+	CodeProductNotOpened = "PRODUCT_NOT_OPENED"
 	// CodeSubscriptionExpired 表示服务期已到期，新的交付不再执行。
 	CodeSubscriptionExpired = "SUBSCRIPTION_EXPIRED"
 	// CodeSubscriptionPaused 表示机构服务被暂停，新的交付不再执行。
@@ -28,6 +30,8 @@ const (
 	// CodeInsufficientEntitlement 表示额度不足以完成本次交付。
 	CodeInsufficientEntitlement = "INSUFFICIENT_ENTITLEMENT"
 
+	// MessageProductNotOpened 是客户侧未开通文案（与 middleware.ProductGate 同一句）。
+	MessageProductNotOpened = "该产品未开通，请联系顾问开通试用或正式"
 	// MessageSubscriptionExpired 是客户侧到期文案，不能出现「运营」等内部称呼。
 	MessageSubscriptionExpired = "服务已到期，请联系您的专属顾问"
 	// MessageSubscriptionPaused 是客户侧暂停文案。
@@ -45,15 +49,24 @@ type CustomerGate struct {
 	Insufficient *InsufficientEntitlementError
 }
 
+// ErrProductNotOpened 表示该产品没有为租户开通；gate 用它区分「未开通」与「没额度」。
+var ErrProductNotOpened = errors.New("billing: product is not opened for tenant")
+
 // GateRejection 把交付闸门错误翻译成客户侧口径。
 //
-// 只识别三种情况；计费自身故障（连不上库、参数错误等）返回 ok=false，调用方
-// 仍按各自既有策略 fail-open，不能因为计费故障拖垮业务。
+// 识别四种情况（未开通 / 到期 / 暂停 / 额度不足）；计费自身故障（连不上库、参数错误等）
+// 返回 ok=false，调用方仍按各自既有策略 fail-open，不能因为计费故障拖垮业务。
 func GateRejection(err error) (*CustomerGate, bool) {
 	if err == nil {
 		return nil, false
 	}
 	switch {
+	case errors.Is(err, ErrProductNotOpened):
+		return &CustomerGate{
+			Status:  http.StatusForbidden,
+			Code:    CodeProductNotOpened,
+			Message: MessageProductNotOpened,
+		}, true
 	case errors.Is(err, ErrSubscriptionExpired):
 		return &CustomerGate{
 			Status:  http.StatusConflict,

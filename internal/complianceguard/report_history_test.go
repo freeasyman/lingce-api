@@ -47,13 +47,13 @@ func TestComplianceReportHistory(t *testing.T) {
 	docxReal := append([]byte("PK\x03\x04"), bytes.Repeat([]byte("real-docx"), 600)...)
 	docxSample := append([]byte("PK\x03\x04"), bytes.Repeat([]byte("sample-docx"), 500)...)
 
-	realID, err := service.SaveComplianceReport(ctx, tenantA, 1, "2026-12", "real", "某某医院合规月度报告", "灵医合规〔2026〕12 号", "合规月度报告-2026-12.docx", docxReal)
+	realID, err := service.SaveComplianceReport(ctx, tenantA, 1, "2026-12", "real", "某某医院合规月度报告", "灵医合规〔2026〕12 号", "合规月度报告-2026-12.docx", docxReal, nil)
 	if err != nil {
 		t.Fatalf("save real report: %v", err)
 	}
 	// 确保两次生成时间不同，列表倒序断言稳定。
 	time.Sleep(2 * time.Millisecond)
-	sampleID, err := service.SaveComplianceReport(ctx, tenantA, 1, "2026-11", "sample", "某某医院合规月度报告（示例）", "灵医合规〔2026〕11 号", "合规月度报告-示例-2026-11.docx", docxSample)
+	sampleID, err := service.SaveComplianceReport(ctx, tenantA, 1, "2026-11", "sample", "某某医院合规月度报告（示例）", "灵医合规〔2026〕11 号", "合规月度报告-示例-2026-11.docx", docxSample, nil)
 	if err != nil {
 		t.Fatalf("save sample report: %v", err)
 	}
@@ -118,6 +118,18 @@ func TestComplianceReportHistory(t *testing.T) {
 		t.Fatalf("cross-tenant download error = %v, want errComplianceReportNotFound", err)
 	}
 
+	// 正文 JSON：本租户可读（旧记录无 report_json → 空 sections），跨租户 not found。
+	detail, err := service.GetComplianceReport(ctx, tenantA, realID)
+	if err != nil {
+		t.Fatalf("get report json tenant A: %v", err)
+	}
+	if detail.ID != realID || detail.Period != "2026-12" || detail.Mode != "real" || len(detail.Sections) != 0 {
+		t.Fatalf("report json detail = %+v, want legacy empty sections", detail)
+	}
+	if _, err := service.GetComplianceReport(ctx, tenantB, realID); !errors.Is(err, errComplianceReportNotFound) {
+		t.Fatalf("cross-tenant report json error = %v, want errComplianceReportNotFound", err)
+	}
+
 	// HTTP 层：正式路由未带 token 401；debug 别名跨租户下载 404。
 	handler := NewHandler(service)
 	handler.SetAppEnv("dev")
@@ -147,5 +159,17 @@ func TestComplianceReportHistory(t *testing.T) {
 	}
 	if payload.Total != 2 || len(payload.Items) != 2 {
 		t.Fatalf("debug list payload = %+v, want 2 items", payload)
+	}
+
+	// 正文 JSON 的 debug 别名：本租户 200，跨租户 404。
+	recorder = httptest.NewRecorder()
+	mux.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/api/v1/compliance/debug/reports/"+realID+"?tenant_id=990101", nil))
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("debug report json = %d, want 200; body=%s", recorder.Code, recorder.Body.String())
+	}
+	recorder = httptest.NewRecorder()
+	mux.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/api/v1/compliance/debug/reports/"+realID+"?tenant_id=990102", nil))
+	if recorder.Code != http.StatusNotFound {
+		t.Fatalf("cross-tenant debug report json = %d, want 404; body=%s", recorder.Code, recorder.Body.String())
 	}
 }
