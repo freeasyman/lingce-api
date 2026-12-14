@@ -74,10 +74,8 @@ type ConsultationAnalysisGenerator struct {
 	llm  *llmgateway.Client
 	log  *slog.Logger
 	push PushNotifier
-	// billing 是计费能力（nil 表示未接入）：调模型前做额度软闸门，分析落库后扣 hour。
+	// billing 是计费能力（nil 表示未接入）：调模型前过统一 gate，分析落库后扣 1 人次。
 	billing billingService
-	// lookupRecordingDuration 是录音时长查询的单测注入点；nil 时走 pool。
-	lookupRecordingDuration func(ctx context.Context, tenantID, recordingID int64) (int64, error)
 }
 
 func NewConsultationAnalysisGenerator(pool *pgxpool.Pool, llm *llmgateway.Client, log *slog.Logger) *ConsultationAnalysisGenerator {
@@ -181,7 +179,7 @@ func (g *ConsultationAnalysisGenerator) Generate(ctx context.Context, tenantID, 
 	if err := g.save(ctx, tenantID, recordingID, "analyzed", analysis, "", cfg.modelCode, prompt.Version); err != nil {
 		return nil, fmt.Errorf("save consultation analysis: %w", err)
 	}
-	// 成交分析已经成功落库，按录音时长扣 hour；扣量失败只告警，不回滚分析结果。
+	// 成交分析已经成功落库，扣 person 1 人次；扣量失败只告警，不回滚分析结果。
 	g.chargeAnalysis(ctx, tenantID, recordingID)
 	if err := g.rebuildSalesTasks(ctx, tenantID, recordingID, analysis); err != nil && g.log != nil {
 		g.log.Warn("rebuild sales tasks failed", "recording_id", recordingID, "error", err)
@@ -365,11 +363,11 @@ func (g *ConsultationAnalysisGenerator) loadModelConfig(ctx context.Context, ten
 
 // recordingMeta 是重建销售任务所需的录音基础信息。
 type recordingMeta struct {
-	encounterID   int64
-	customerID    int64
-	customerName  string
-	employeeID    int64
-	employeeName  string
+	encounterID  int64
+	customerID   int64
+	customerName string
+	employeeID   int64
+	employeeName string
 }
 
 func (g *ConsultationAnalysisGenerator) loadRecording(ctx context.Context, tenantID, recordingID int64) (transcript, customerName, consultantName, recordedAt, scope string) {

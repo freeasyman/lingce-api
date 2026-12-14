@@ -694,10 +694,6 @@ func (h *Handler) Regenerate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	recordingID := recordingIDFromRecord(record)
-	if err := h.internal.ensureDraftQuotaForRecord(r.Context(), tenantID, recordingID, record.ID); err != nil {
-		httputil.WriteBadRequest(w, err.Error())
-		return
-	}
 	payload := EmrWorkerRequest{
 		TenantID:          tenantID,
 		RecordingID:       recordingID,
@@ -710,6 +706,12 @@ func (h *Handler) Regenerate(w http.ResponseWriter, r *http.Request) {
 		RecordedAt:        record.StartedAt.Format(time.RFC3339),
 		CleanedTranscript: req.Transcript,
 		PatientSnapshot:   record.PatientSnapshot,
+	}
+	// gate 拒绝按统一客户口径返回（403 未开通 / 409 暂停或到期 / 402 额度不足），
+	// 不再一律 400。
+	if err := h.internal.ensureDraftQuotaForRecord(r.Context(), tenantID, recordingID, record.ID); err != nil {
+		h.internal.writeQuotaExhausted(w, payload, err)
+		return
 	}
 	result, err := h.internal.RunRegeneration(r.Context(), payload)
 	if err != nil {

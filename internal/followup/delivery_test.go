@@ -62,9 +62,6 @@ func TestSettleGeneratedTasksPersistsDeliveryStatus(t *testing.T) {
 
 	fake := newFakeFollowupBilling()
 	s.billing = fake
-	s.lookupRecordingDuration = func(context.Context, int64, int64) (int64, error) {
-		return 5400, nil
-	}
 	response := &llmgateway.TextInferenceResponse{RequestID: "delivery-test"}
 
 	t.Run("empty delivery is failed and not charged", func(t *testing.T) {

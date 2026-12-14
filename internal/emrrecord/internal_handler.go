@@ -43,11 +43,9 @@ type InternalHandler struct {
 	resultBinder interface {
 		BindWorkerResult(context.Context, int64, int64, int64, string) error
 	}
-	// billing 用于草稿生成的交付前预检与生成成功后的 record+hour 扣量；
+	// billing 用于草稿生成的交付前 gate 与生成成功后的 1 人次扣量；
 	// nil 表示未接入计费（旧部署）。
 	billing billingService
-	// lookupDuration 是录音时长读取的测试注入点；nil 时走 recordings 表。
-	lookupDuration func(context.Context, int64, int64) (int64, error)
 }
 
 // IncrementalDraftInput is used only by the isolated EMR consultation lab.
@@ -89,7 +87,7 @@ func (h *InternalHandler) GenerateIncrementalDraft(ctx context.Context, tenantID
 	}
 	// 增量草稿同样是一份病历草稿的生成入口。它与正式草稿共用
 	// emr:record:<id>:draft 幂等键：已扣过的病历本次不会再扣量，跳过预检直接生成；
-	// 未扣过的仍按录音时长做额度预检。
+	// 未扣过的仍过一次 gate（开通 + 有效期 + person 1 人次额度）。
 	recordingID := recordingIDFromRecord(record)
 	if err := h.ensureDraftQuotaForRecord(ctx, tenantID, recordingID, record.ID); err != nil {
 		return nil, err

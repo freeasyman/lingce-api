@@ -10,20 +10,18 @@ import (
 	"testing"
 
 	"github.com/freeasyman/lingce-api/internal/billing"
-	"github.com/freeasyman/lingce-api/internal/emrquality"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// fakeBilling 是 billingService 的内存实现：记录每次扣量与预检的入参，
+// fakeBilling 是 billingService 的内存实现：记录每次扣量与 gate 的入参，
 // 让扣量口径（unit/amount/idempotency key）可以直接断言，不依赖数据库。
 type fakeBilling struct {
-	deductions   []billing.DeductInput
-	quotaItems   []billing.DeductItem
-	quotaTenant  int64
-	quotaProduct string
-	quotaCalls   int
-	quotaErr     error
-	deductErr    error
+	deductions []billing.DeductInput
+	gateCalls  int
+	gateReq    billing.GateRequest
+	gateResp   billing.GateDecision
+	gateErr    error
+	deductErr  error
 
 	deductedKeys    map[string]struct{}
 	isDeductedErr   error
@@ -38,12 +36,16 @@ func (f *fakeBilling) Deduct(_ context.Context, input billing.DeductInput) (*bil
 	return &billing.DeductResult{}, nil
 }
 
-func (f *fakeBilling) CheckQuota(_ context.Context, tenantID int64, productCode string, items []billing.DeductItem) error {
-	f.quotaCalls++
-	f.quotaTenant = tenantID
-	f.quotaProduct = productCode
-	f.quotaItems = append([]billing.DeductItem(nil), items...)
-	return f.quotaErr
+func (f *fakeBilling) CheckGate(_ context.Context, req billing.GateRequest) (billing.GateDecision, error) {
+	f.gateCalls++
+	f.gateReq = req
+	if f.gateErr != nil {
+		return billing.GateDecision{}, f.gateErr
+	}
+	if f.gateResp.State == "" {
+		return billing.GateDecision{State: billing.GateOpened, Allow: true}, nil
+	}
+	return f.gateResp, nil
 }
 
 func (f *fakeBilling) IsDeducted(_ context.Context, _ int64, idempotencyKey string) (bool, error) {
@@ -55,13 +57,8 @@ func (f *fakeBilling) IsDeducted(_ context.Context, _ int64, idempotencyKey stri
 	return exists, nil
 }
 
-func newDraftTestHandler(fake *fakeBilling, seconds int64, durationErr error) *InternalHandler {
-	return &InternalHandler{
-		billing: fake,
-		lookupDuration: func(context.Context, int64, int64) (int64, error) {
-			return seconds, durationErr
-		},
-	}
+func newDraftTestHandler(fake *fakeBilling) *InternalHandler {
+	return &InternalHandler{billing: fake}
 }
 
 func itemsByUnit(items []billing.DeductItem) map[string]float64 {
@@ -72,10 +69,10 @@ func itemsByUnit(items []billing.DeductItem) map[string]float64 {
 	return result
 }
 
-// 草稿生成成功：record 1 份 + hour 按录音时长（秒/3600，2 位小数）+ 固定幂等键。
-func TestDraftGenerationDeductsRecordAndRecordingHours(t *testing.T) {
+// 草稿生成成功：person 1 人次接诊 + 固定幂等键（切单位不改键）。
+func TestDraftGenerationDeductsOnePerson(t *testing.T) {
 	fake := &fakeBilling{}
-	handler := newDraftTestHandler(fake, 2700, nil) // 45 分钟 = 0.75 小时
+	handler := newDraftTestHandler(fake)
 
 	handler.chargeGeneratedDraft(context.Background(), EmrWorkerRequest{TenantID: 7, RecordingID: 42}, &Record{ID: "rec-1"})
 
@@ -90,54 +87,21 @@ func TestDraftGenerationDeductsRecordAndRecordingHours(t *testing.T) {
 		t.Fatalf("idempotency key = %q", got.IdempotencyKey)
 	}
 	items := itemsByUnit(got.Items)
-	if len(items) != 2 || items["record"] != 1 || items["hour"] != 0.75 {
-		t.Fatalf("items = %#v, want record:1 + hour:0.75", got.Items)
-	}
-}
-
-func TestRecordingHoursRoundsToTwoDecimals(t *testing.T) {
-	cases := []struct {
-		seconds int64
-		want    float64
-	}{
-		{seconds: -5, want: 0},
-		{seconds: 0, want: 0},
-		{seconds: 8, want: 0},       // 0.002 小时，四舍五入到 0.00
-		{seconds: 600, want: 0.17},  // 10 分钟
-		{seconds: 2700, want: 0.75}, // 45 分钟
-		{seconds: 3600, want: 1},    // 1 小时
-		{seconds: 5430, want: 1.51}, // 90.5 分钟
-		{seconds: 7200, want: 2},    // 2 小时
-	}
-	for _, tc := range cases {
-		if got := recordingHours(tc.seconds); got != tc.want {
-			t.Fatalf("recordingHours(%d) = %v, want %v", tc.seconds, got, tc.want)
-		}
-	}
-}
-
-// 时长未知时只扣 record，不产生 0 金额的 hour 计量项（计费层会拒绝）。
-func TestDraftGenerationSkipsHourWhenDurationUnknown(t *testing.T) {
-	fake := &fakeBilling{}
-	handler := newDraftTestHandler(fake, 0, errors.New("recording missing"))
-
-	handler.chargeGeneratedDraft(context.Background(), EmrWorkerRequest{TenantID: 7, RecordingID: 42}, &Record{ID: "rec-1"})
-
-	if len(fake.deductions) != 1 {
-		t.Fatalf("deductions = %d, want 1", len(fake.deductions))
-	}
-	items := itemsByUnit(fake.deductions[0].Items)
-	if len(items) != 1 || items["record"] != 1 {
-		t.Fatalf("items = %#v, want only record:1", fake.deductions[0].Items)
+	if len(items) != 1 || items["person"] != 1 {
+		t.Fatalf("items = %#v, want person:1", got.Items)
 	}
 }
 
 // 预检闸门：额度不足时生成入口直接拒绝（402），不调用模型、也不产生扣量。
 func TestDraftGenerationEntryRejectsWhenQuotaInsufficient(t *testing.T) {
-	fake := &fakeBilling{quotaErr: &billing.InsufficientEntitlementError{
-		Unit: "record", Current: 0, Required: 1, Shortfall: 1,
+	fake := &fakeBilling{gateResp: billing.GateDecision{
+		State:  billing.GateRejected,
+		Reason: billing.GateReasonInsufficient,
+		Insufficient: &billing.GateInsufficient{
+			Unit: billing.UnitPerson, Current: 0, Required: 1, Shortfall: 1,
+		},
 	}}
-	handler := newDraftTestHandler(fake, 1800, nil)
+	handler := newDraftTestHandler(fake)
 	body := `{"tenant_id":7,"recording_id":42,"encounter_id":9,"employee_id":11,` +
 		`"business_scope":"doctor","role_code":"doctor","cleaned_transcript":"医生：你好"}`
 	request := httptest.NewRequest(http.MethodPost, "/api/v1/internal/emr/records/generate", strings.NewReader(body))
@@ -148,13 +112,12 @@ func TestDraftGenerationEntryRejectsWhenQuotaInsufficient(t *testing.T) {
 	if response.Code != http.StatusPaymentRequired {
 		t.Fatalf("status = %d, want 402; body=%s", response.Code, response.Body.String())
 	}
-	if fake.quotaCalls != 1 || fake.quotaTenant != 7 || fake.quotaProduct != "tingxie" {
-		t.Fatalf("quota gate not called as expected: %+v", fake)
+	if fake.gateCalls != 1 || fake.gateReq.TenantID != 7 || fake.gateReq.ActionCode != "emr.visit" {
+		t.Fatalf("gate not called as expected: %+v", fake.gateReq)
 	}
-	// 时长已知时，预检必须同时检查 record 与 hour。
-	items := itemsByUnit(fake.quotaItems)
-	if len(items) != 2 || items["record"] != 1 || items["hour"] != 0.5 {
-		t.Fatalf("quota items = %#v, want record:1 + hour:0.5", fake.quotaItems)
+	// 人次型不传 items：一次动作 = 1 人次，由动作映射表决定。
+	if len(fake.gateReq.Items) != 0 {
+		t.Fatalf("per-action gate must not pass items: %+v", fake.gateReq.Items)
 	}
 	if len(fake.deductions) != 0 {
 		t.Fatalf("rejected generation must not deduct: %+v", fake.deductions)
@@ -176,84 +139,90 @@ func TestDraftGenerationEntryRejectsWhenQuotaInsufficient(t *testing.T) {
 	if payload.Message != billing.MessageInsufficientEntitlement {
 		t.Fatalf("message = %q", payload.Message)
 	}
-	if payload.Details.Unit != "record" || payload.Details.Shortfall != 1 {
+	if payload.Details.Unit != "person" || payload.Details.Shortfall != 1 {
 		t.Fatalf("details = %+v", payload.Details)
 	}
 }
 
-// 计费自身故障时闸门放行（避免计费不可用拖垮病历生成），额度不足才拒绝。
-func TestDraftQuotaGateFailsOpenOnBillingFailure(t *testing.T) {
-	fake := &fakeBilling{quotaErr: errors.New("billing db down")}
-	handler := newDraftTestHandler(fake, 1800, nil)
-	if err := handler.ensureDraftQuota(context.Background(), 7, 42); err != nil {
-		t.Fatalf("billing failure must fail open, got %v", err)
+// gate 入参错误是调用方 bug：必须 fail-closed，不能把医生放到「不查额度」的路径上。
+func TestDraftQuotaGateFailsClosedOnInvalidRequest(t *testing.T) {
+	fake := &fakeBilling{gateErr: errors.New("未登记的动作")}
+	handler := newDraftTestHandler(fake)
+	if err := handler.ensureDraftQuota(context.Background(), 7); err == nil {
+		t.Fatal("invalid gate request must not fail open")
 	}
-	if fake.quotaCalls != 1 {
-		t.Fatalf("quota calls = %d", fake.quotaCalls)
+	if fake.gateCalls != 1 {
+		t.Fatalf("gate calls = %d", fake.gateCalls)
 	}
 }
 
-// 完整质控新跑一轮：round 1 轮，幂等键用 report.RunID。
-func TestQualityRoundDeductsOneRoundForNewRun(t *testing.T) {
+// 计费系统异常由 gate 折成 UNKNOWN（Allow=true），产品端照常放行。
+func TestDraftQuotaGateAllowsUnknown(t *testing.T) {
+	fake := &fakeBilling{gateResp: billing.GateDecision{State: billing.GateUnknown, Allow: true}}
+	handler := newDraftTestHandler(fake)
+	if err := handler.ensureDraftQuota(context.Background(), 7); err != nil {
+		t.Fatalf("UNKNOWN must fail open, got %v", err)
+	}
+}
+
+// 同一病历的草稿扣量已经落账：跳过 gate，避免余额为 0 时把重复生成误拦。
+func TestDraftAlreadyDeductedSkipsGate(t *testing.T) {
+	fake := &fakeBilling{deductedKeys: map[string]struct{}{"emr:record:rec-1:draft": {}}}
+	handler := newDraftTestHandler(fake)
+	if err := handler.ensureDraftQuotaForRecord(context.Background(), 7, 42, "rec-1"); err != nil {
+		t.Fatalf("already deducted should skip gate, got %v", err)
+	}
+	if fake.gateCalls != 0 {
+		t.Fatalf("gate calls = %d, want 0", fake.gateCalls)
+	}
+}
+
+// 质控是白送动作：gate 只查开通 + 有效期，质控本身不产生任何扣量（C03）。
+func TestQualityUsesFreeGateAndNeverDeducts(t *testing.T) {
 	fake := &fakeBilling{}
 	service := &Service{billing: fake}
 
-	service.chargeQualityRound(context.Background(), 7, "rec-1",
-		&emrquality.Report{RunID: "run-9"}, "rec-1:123", false)
-
-	if len(fake.deductions) != 1 {
-		t.Fatalf("deductions = %d, want 1", len(fake.deductions))
+	if degradation := service.qualityRoundSkip(context.Background(), 7); degradation != nil {
+		t.Fatalf("opened product must run quality, got %+v", degradation)
 	}
-	got := fake.deductions[0]
-	if got.TenantID != 7 || got.ProductCode != "tingxie" {
-		t.Fatalf("unexpected tenant/product: %+v", got)
+	if fake.gateCalls != 1 || fake.gateReq.ActionCode != "emr.quality" {
+		t.Fatalf("quality gate request = %+v", fake.gateReq)
 	}
-	if got.IdempotencyKey != "emr:record:rec-1:quality:run-9" {
-		t.Fatalf("idempotency key = %q", got.IdempotencyKey)
+	if len(fake.gateReq.Items) != 0 {
+		t.Fatalf("free action must not pass items: %+v", fake.gateReq.Items)
 	}
-	if len(got.Items) != 1 || got.Items[0].Unit != "round" || got.Items[0].Amount != 1 {
-		t.Fatalf("items = %#v, want round:1", got.Items)
-	}
-}
-
-// report 落库前没有 RunID 时，幂等键退化为 recordID:时间戳，且同一轮只用一个 token。
-func TestQualityRoundFallbackKeyUsesRecordAndTimestamp(t *testing.T) {
-	input := qualityRoundDeductionInput(7, "rec-1", &emrquality.Report{}, "rec-1:999")
-	if want := "emr:record:rec-1:quality:rec-1:999"; input.IdempotencyKey != want {
-		t.Fatalf("idempotency key = %q, want %q", input.IdempotencyKey, want)
-	}
-	withoutAnything := qualityRoundDeductionInput(7, "rec-1", nil, "")
-	if !strings.HasPrefix(withoutAnything.IdempotencyKey, "emr:record:rec-1:quality:rec-1:") {
-		t.Fatalf("fallback key = %q", withoutAnything.IdempotencyKey)
-	}
-	if withoutAnything.IdempotencyKey == input.IdempotencyKey {
-		t.Fatal("fallback key must be unique per round")
-	}
-}
-
-// 提交时复用已有质控报告（ReusableReport/QualityRunID）不扣 round。
-func TestQualityRoundReuseDoesNotDeduct(t *testing.T) {
-	fake := &fakeBilling{}
-	service := &Service{billing: fake}
-
-	service.chargeQualityRound(context.Background(), 7, "rec-1",
-		&emrquality.Report{RunID: "run-9"}, "rec-1:123", true)
-
 	if len(fake.deductions) != 0 {
-		t.Fatalf("reused quality report must not deduct: %+v", fake.deductions)
+		t.Fatalf("quality must never deduct: %+v", fake.deductions)
 	}
 }
 
-// 大模型质检未完成（report 带 FailureReason）不算交付一轮完整质控，不扣 round。
-func TestQualityRoundNotDeductedWhenQualityRunFailed(t *testing.T) {
-	fake := &fakeBilling{}
-	service := &Service{billing: fake}
+// 白送动作仍要查开通/有效期：拒绝时跳过质检，但保存继续。
+func TestQualitySkipsWhenGateRejects(t *testing.T) {
+	cases := []struct {
+		reason billing.GateRejectReason
+		status string
+	}{
+		{billing.GateReasonNotOpened, QualityStatusSkippedNotOpened},
+		{billing.GateReasonPaused, QualityStatusSkippedPaused},
+		{billing.GateReasonExpired, QualityStatusSkippedExpired},
+	}
+	for _, tc := range cases {
+		fake := &fakeBilling{gateResp: billing.GateDecision{State: billing.GateRejected, Reason: tc.reason}}
+		service := &Service{billing: fake}
 
-	service.chargeQualityRound(context.Background(), 7, "rec-1",
-		&emrquality.Report{FailureReason: "大模型质检结果不完整，请重试；本次未完成病历。"}, "rec-1:123", false)
-
-	if len(fake.deductions) != 0 {
-		t.Fatalf("failed quality run must not deduct: %+v", fake.deductions)
+		degradation := service.qualityRoundSkip(context.Background(), 7)
+		if degradation == nil {
+			t.Fatalf("%s: expected quality to be skipped", tc.reason)
+		}
+		if degradation.Status != tc.status {
+			t.Fatalf("%s: status = %s, want %s", tc.reason, degradation.Status, tc.status)
+		}
+		if strings.TrimSpace(degradation.Message) == "" {
+			t.Fatalf("%s: degradation message must not be empty", tc.reason)
+		}
+		if len(fake.deductions) != 0 {
+			t.Fatalf("%s: quality must never deduct: %+v", tc.reason, fake.deductions)
+		}
 	}
 }
 
@@ -277,8 +246,8 @@ func TestManualSaveAndAutoSaveDoNotDeduct(t *testing.T) {
 	if len(fake.deductions) != 0 {
 		t.Fatalf("manual/auto save must not deduct: %+v", fake.deductions)
 	}
-	if fake.quotaCalls != 0 {
-		t.Fatalf("manual/auto save must not run quota gate: %d", fake.quotaCalls)
+	if fake.gateCalls != 0 {
+		t.Fatalf("manual/auto save must not run gate: %d", fake.gateCalls)
 	}
 }
 
@@ -286,19 +255,15 @@ func TestManualSaveAndAutoSaveDoNotDeduct(t *testing.T) {
 func TestDeductionFailuresDoNotBreakBusiness(t *testing.T) {
 	for _, deductErr := range []error{
 		billing.ErrAlreadyDeducted,
-		&billing.InsufficientEntitlementError{Unit: "record", Current: 0, Required: 1, Shortfall: 1},
+		&billing.InsufficientEntitlementError{Unit: "person", Current: 0, Required: 1, Shortfall: 1},
 		errors.New("billing db down"),
 	} {
 		fake := &fakeBilling{deductErr: deductErr}
-		handler := newDraftTestHandler(fake, 2700, nil)
+		handler := newDraftTestHandler(fake)
 		handler.chargeGeneratedDraft(context.Background(), EmrWorkerRequest{TenantID: 7, RecordingID: 42}, &Record{ID: "rec-1"})
 
-		service := &Service{billing: fake}
-		service.chargeQualityRound(context.Background(), 7, "rec-1", &emrquality.Report{RunID: "run-9"}, "rec-1:1", false)
-
-		// 两个扣量点都真实尝试过；失败被吞掉，业务调用方可以继续返回成功结果。
-		if len(fake.deductions) != 2 {
-			t.Fatalf("deduct error %v: deductions = %d, want 2", deductErr, len(fake.deductions))
+		if len(fake.deductions) != 1 {
+			t.Fatalf("deduct error %v: deductions = %d, want 1", deductErr, len(fake.deductions))
 		}
 	}
 }
@@ -307,9 +272,11 @@ func TestDeductionFailuresDoNotBreakBusiness(t *testing.T) {
 func TestBillingNotConfiguredIsNoop(t *testing.T) {
 	handler := &InternalHandler{}
 	handler.chargeGeneratedDraft(context.Background(), EmrWorkerRequest{TenantID: 7, RecordingID: 42}, &Record{ID: "rec-1"})
-	if err := handler.ensureDraftQuota(context.Background(), 7, 42); err != nil {
-		t.Fatalf("quota gate without billing must pass, got %v", err)
+	if err := handler.ensureDraftQuota(context.Background(), 7); err != nil {
+		t.Fatalf("gate without billing must pass, got %v", err)
 	}
 	service := &Service{}
-	service.chargeQualityRound(context.Background(), 7, "rec-1", &emrquality.Report{RunID: "run-9"}, "rec-1:1", false)
+	if degradation := service.qualityRoundSkip(context.Background(), 7); degradation != nil {
+		t.Fatalf("quality without billing must run, got %+v", degradation)
+	}
 }
