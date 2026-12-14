@@ -165,8 +165,8 @@ func (s *Service) runGenerateAll(ctx context.Context, tenantID, contentID int64,
 	}
 	imgs := make([]string, len(prompts))
 	// 落库成功后按 form 扣文稿费（article→record 1、script/storyboard→video_script 1；
-	// 图类 form 不扣，唯一扣点是生图成功按张扣 shot）。幂等键 content:article:<id>:deliver
-	// 与 SaveContentV2 共用，重复生成同一 content 不会重复扣。
+	// 图类 form 不扣，唯一扣点是生图成功按张扣 shot）。幂等键按每次生成计：
+	// content:article:<id>:<genKey>:deliver，同一 genKey 重放不重复扣、重新生成再扣。
 	if err := s.persistGeneratedDraft(ctx, tenantID, contentID, form, draft, imgs, fmt.Sprintf("%d", time.Now().UnixNano())); err != nil {
 		fail("persist", err)
 		return
@@ -193,8 +193,9 @@ func (s *Service) runGenerateAll(ctx context.Context, tenantID, contentID int64,
 
 // persistGeneratedDraft 是 generate-all 的唯一交付出口：先把最终文案/样式/图位落库，
 // 落库成功后再按 form 扣文稿费（chargeArticle：article→record、script/storyboard→
-// video_script、图类 form 不扣）。落库失败不扣费；重复生成同一 content 时幂等键
-// content:article:<id>:deliver 相同，由计费层去重，不会重复扣。
+// video_script、图类 form 不扣）。落库失败不扣费；幂等键按 genKey 计
+// （content:article:<id>:<genKey>:deliver）：同一 genKey 重试由计费层去重，
+// 新一次生成（新 genKey）必须再扣。
 func (s *Service) persistGeneratedDraft(ctx context.Context, tenantID, contentID int64, form string, draft map[string]any, images []string, genKey string) error {
 	copyRaw, _ := json.Marshal(draft)
 	pp, _ := json.Marshal(draft["publish_package"])

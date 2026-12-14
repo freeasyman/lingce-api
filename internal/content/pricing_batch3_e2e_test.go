@@ -118,8 +118,8 @@ func TestContentPricingSwitchE2E(t *testing.T) {
 		amount string
 		key    string
 	}{
-		{billing.UnitRecord, "-1.00", "content:article:101:deliver"},
-		{billing.UnitVideoScript, "-1.00", "content:article:102:deliver"},
+		{billing.UnitRecord, "-1.00", "content:article:101:gen1:deliver"},
+		{billing.UnitVideoScript, "-1.00", "content:article:102:gen1:deliver"},
 		{billing.UnitShot, "-3.00", "content:card-image:e2e-graphic-cards"},
 		{billing.UnitShot, "-2.00", "content:card-image:e2e-img"},
 	}
@@ -203,17 +203,17 @@ func TestImageFormsSaveFreeAndScriptUnitsE2E(t *testing.T) {
 		t.Fatalf("shot balance = %s, want 5.00 (3 xhs + 2 storyboard images)", got)
 	}
 
-	// 5) 流水逐条核对：单位、金额、幂等键（保存类 content:article:<id>:deliver，图 content:card-image:<key>）。
+	// 5) 流水逐条核对：单位、金额、幂等键（保存类 content:article:<id>:<genKey>:deliver，图 content:card-image:<key>）。
 	ledger := env.UsageLedger("huoke")
 	want := []struct {
 		unit   string
 		amount string
 		key    string
 	}{
-		{billing.UnitRecord, "-1.00", "content:article:301:deliver"},
+		{billing.UnitRecord, "-1.00", "content:article:301:gen1:deliver"},
 		{billing.UnitShot, "-3.00", "content:card-image:e2e-xhs-images"},
-		{billing.UnitVideoScript, "-1.00", "content:article:303:deliver"},
-		{billing.UnitVideoScript, "-1.00", "content:article:304:deliver"},
+		{billing.UnitVideoScript, "-1.00", "content:article:303:gen1:deliver"},
+		{billing.UnitVideoScript, "-1.00", "content:article:304:gen1:deliver"},
 		{billing.UnitShot, "-2.00", "content:card-image:e2e-storyboard-images"},
 	}
 	if len(ledger) != len(want) {

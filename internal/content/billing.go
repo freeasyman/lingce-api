@@ -217,8 +217,9 @@ func (s *Service) ensureFreeContentAction(ctx context.Context, tenantID int64, a
 }
 
 // articleDeductionInput 组装文稿交付的扣量请求：单位由 form 决定（record 或
-// video_script），数量 1；幂等键固定为 content:article:<articleID>:deliver
-// （切换单位绝不改键，否则历史交付会被重扣）。
+// video_script），数量 1；幂等键按「每次生成」计：
+// content:article:<articleID>:<genKey>:deliver —— 同一 genKey 重放不重复扣，
+// 重新生成必须再扣（2026-12-14 口径）；单位切换只改 Unit，键的语义部分不变。
 // 图类 form（xhs_note/moments/poster/graphic）保存不扣费，返回 ok=false。
 func articleDeductionInput(tenantID, articleID int64, form, genKey string) (billing.DeductInput, bool) {
 	if articleID <= 0 {
