@@ -109,7 +109,14 @@ func (s *Service) runGenerateAll(ctx context.Context, tenantID, contentID int64,
 				"layout_code": plan.LayoutCode, "layout_name": plan.LayoutName,
 			}
 		}
-		if err := s.persistGeneratedDraft(ctx, tenantID, contentID, form, draft, []string{}); err != nil {
+		// 只重写文案：保留已有封面/内图（之前这里传空数组，会把用户已生成的图清掉）
+		keepImages := []string{}
+		if rec, rerr := s.store.getContentItemV2(ctx, tenantID, contentID); rerr == nil && rec != nil {
+			if raw := strings.TrimSpace(string(rec.Images)); raw != "" && raw != "null" {
+				_ = json.Unmarshal(rec.Images, &keepImages)
+			}
+		}
+		if err := s.persistGeneratedDraft(ctx, tenantID, contentID, form, draft, keepImages); err != nil {
 			fail("persist", err)
 			return
 		}
