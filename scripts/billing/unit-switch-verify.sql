@@ -4,13 +4,17 @@
 --   psql "$DATABASE_URL" -v batch=2027q1 -f scripts/billing/unit-switch-verify.sql
 --   或：bash scripts/billing/verify-unit-switch.sh
 --
--- 输出六段：
+-- 输出十段：
 --   ① 当前单位分布（product_entitlements 按产品/单位/额度类型/状态）
 --   ② 折算前后对照（按产品：源余额、目标余额、取整差额、行数）
 --   ③ 源单位是否还有未清零的活跃行（折算完成后应为 0）
 --   ④ 额度恒等式异常行（balance = rollover + granted − used；cleared 行按口径豁免）
 --   ⑤ 客户总监（kehu）hour 行：本轮另案不动，应保持非 cleared
 --   ⑥ 订单门市价/折扣/赠量/实收汇总（财务区分促销与坏账）
+--   ⑦ 死额度检查（额度单位不在产品按单位价目里）
+--   ⑧ 2027 价目 gate_mode 自洽
+--   ⑨ 发布阻断断言：active/paused 额度行的 period_id 不得为 NULL（应返回 0 行）
+--   ⑩ 发布阻断断言：受影响 (tenant, product) 的 contract.ProductActive 等价 SQL 必须为 true（应返回 0 行）
 --
 -- 本脚本只有 SELECT，不写任何数据；batch 变量默认 2027q1。
 
@@ -127,3 +131,56 @@ WHERE price_version = '2027'
       OR (product_code = 'huoke' AND gate_mode <> 'per_output')
   )
 ORDER BY 1;
+
+\echo '=== ⑨ 发布阻断：active/paused 额度行的 period_id 不得为 NULL（应返回 0 行）==='
+-- product_entitlements.period_id 是 contract.ProductActive 的 JOIN 键
+-- （internal/contract/contract.go: `JOIN subscription_periods p ON p.id = e.period_id`）。
+-- 折算（cmd/billing-unit-switch）新建的人次行如果没写 period_id，JOIN 不上 → 产品被判
+-- 「未开通」→ 门户 token 访问产品 API 一律 403。折算工具已改为「继承源行 / 租户当前有效
+-- 合同行，都没有就整批拒绝」，本断言用于确认迁移后没有遗留 NULL 行。
+SELECT tenant_id, product_code, unit, edition, quota_type, status,
+       granted, used, rollover_bal, balance, period_end
+FROM product_entitlements
+WHERE status IN ('active', 'paused')
+  AND period_id IS NULL
+ORDER BY tenant_id, product_code, unit, edition, quota_type
+LIMIT 50;
+
+\echo '=== ⑩ 发布阻断：受影响 (tenant, product) 的 contract.ProductActive 必须为 true（应返回 0 行）==='
+-- 等价于 internal/contract/contract.go ProductActive 的 SQL：
+--   e.status='active' OR (e.status='paused' AND e.granted>0)
+--   AND p.status='active' AND p.started_on <= 今天 <= p.expired_on
+-- 「受影响」= 本批存档行对应的目标额度行仍参与准入判定（active，或 paused 且有发放）。
+WITH affected AS (
+    SELECT DISTINCT a.tenant_id, a.product_code
+    FROM product_entitlements_unit_switch_archive a
+    JOIN product_entitlements e
+      ON e.tenant_id = a.tenant_id
+     AND e.product_code = a.product_code
+     AND e.unit = a.target_unit
+     AND e.edition = a.edition
+     AND e.quota_type = a.quota_type
+    WHERE a.batch = :'batch'
+      AND a.reverted_at IS NULL
+      AND (e.status = 'active' OR (e.status = 'paused' AND e.granted > 0))
+),
+gated AS (
+    SELECT a.tenant_id, a.product_code,
+           EXISTS (
+               SELECT 1
+               FROM product_entitlements e
+               JOIN subscription_periods p ON p.id = e.period_id
+               WHERE e.tenant_id = a.tenant_id
+                 AND e.product_code = a.product_code
+                 AND (e.status = 'active' OR (e.status = 'paused' AND e.granted > 0))
+                 AND p.status = 'active'
+                 AND p.started_on <= CURRENT_DATE
+                 AND p.expired_on >= CURRENT_DATE
+           ) AS product_active
+    FROM affected a
+)
+SELECT tenant_id, product_code
+FROM gated
+WHERE NOT product_active
+ORDER BY tenant_id, product_code
+LIMIT 50;

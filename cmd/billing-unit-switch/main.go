@@ -15,6 +15,10 @@
 //     product_entitlements_unit_switch_archive（逐行存档折算前原值），需要回滚时走
 //     scripts/billing/unit-switch-prod-rollback.sql（一次性脚本 + verify + 人工确认）；
 //   - apply 整批一个事务，任何一行失败整体回滚，不会出现「一半 hour 一半 person」；
+//   - 目标额度行必须带 period_id（继承源行，源行为空时取租户当前有效合同行；都没有则整批拒绝），
+//     否则 contract.ProductActive 的 JOIN 失败，产品被判「未开通」，门户访问一律 403；
+//   - verify 除对照金额外，还断言「无 active/paused 且 period_id 为 NULL 的额度行」与
+//     「受影响 (tenant, product) 的 ProductActive 为 true」，任一不满足退出码非 0（发布门禁）；
 //   - 幂等键含批次号：apply 重复执行不重复折算；dev 回滚用 switchr: 前缀反向冲销。
 package main
 
@@ -119,6 +123,13 @@ func main() {
 		fail("encode result: %v", err)
 	}
 	fmt.Println(string(encoded))
+
+	// verify 是发布门禁：报告照常打印，但 period_id / ProductActive 断言不通过时退出码非 0。
+	if report, ok := result.(*unitswitch.VerifyReport); ok {
+		if err := report.Validate(); err != nil {
+			fail("%v", err)
+		}
+	}
 }
 
 // parseTenantIDs 解析 -tenants 逗号分隔的租户 id。

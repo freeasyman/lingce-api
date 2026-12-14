@@ -80,6 +80,9 @@ type SourceRow struct {
 	QuotaType   string `json:"quota_type"`
 	PeriodEnd   string `json:"period_end"`
 	Status      string `json:"status"`
+	// PeriodID 是源行归属的合同/服务期行（product_entitlements.period_id，可能为 NULL）。
+	// 目标行必须继承它，否则 contract.ProductActive 的 JOIN 不上，产品会被判「未开通」→ 403。
+	PeriodID *int64 `json:"period_id,omitempty"`
 	// 金额单位统一为「分」（NUMERIC(14,2) × 100），避免浮点误差。
 	Granted  int64 `json:"granted_cents"`
 	Used     int64 `json:"used_cents"`
@@ -96,6 +99,9 @@ type TargetGroup struct {
 	QuotaType   string `json:"quota_type"`
 	PeriodEnd   string `json:"period_end"`
 	Status      string `json:"status"`
+	// PeriodID 是折算后目标行要写入的合同/服务期行，由 runner 解析源行继承而来；
+	// 落库前必须非空（见 runner.resolveGroupPeriods / upsertTargetRow）。
+	PeriodID *int64 `json:"period_id,omitempty"`
 	// 金额单位统一为「分」；used = rollover + granted − balance。
 	Granted  int64 `json:"granted_cents"`
 	Rollover int64 `json:"rollover_cents"`

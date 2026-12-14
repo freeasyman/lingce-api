@@ -65,7 +65,9 @@ CREATE TABLE operations_admins (
 );
 
 -- 服务闸门（GetSubscriptionState）与合同判定（contract.CanAccess）读合同表，
--- 与主线一致：有合同行时以合同为准。并发用例不种合同行，走旧订阅回退。
+-- 与主线一致：有合同行时以合同为准。并发用例不种合同行，走旧订阅回退；
+-- 开通/续费事务会在同一事务里新建 active 合同行并写 period_id，所以这里也要有
+-- updated_at 与 active 唯一索引（与迁移 037/038 的生产 schema 对齐）。
 CREATE TABLE subscription_periods (
     id BIGSERIAL PRIMARY KEY,
     tenant_id BIGINT NOT NULL,
@@ -73,8 +75,13 @@ CREATE TABLE subscription_periods (
     expired_on DATE NOT NULL,
     status VARCHAR(16) NOT NULL DEFAULT 'active',
     source VARCHAR(32) NOT NULL DEFAULT 'manual',
-    contract_type VARCHAR(16) NOT NULL DEFAULT 'formal'
+    contract_type VARCHAR(16) NOT NULL DEFAULT 'formal',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+CREATE UNIQUE INDEX uq_subscription_periods_primary_active
+    ON subscription_periods (tenant_id)
+    WHERE status = 'active' AND contract_type IN ('formal', 'trial');
 
 CREATE TABLE product_catalog (
     id BIGSERIAL PRIMARY KEY,
@@ -107,6 +114,7 @@ CREATE TABLE product_entitlements (
     balance NUMERIC(14,2) NOT NULL DEFAULT 0,
     period_end DATE NOT NULL,
     status VARCHAR(16) NOT NULL DEFAULT 'active',
+    period_id BIGINT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     CONSTRAINT product_entitlements_tenant_check CHECK (tenant_id > 0),

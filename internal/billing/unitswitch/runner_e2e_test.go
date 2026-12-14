@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/freeasyman/lingce-api/internal/billing/unitswitch"
+	"github.com/freeasyman/lingce-api/internal/contract"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -45,21 +46,49 @@ func newTestPool(t *testing.T) (*pgxpool.Pool, int64) {
 		_, _ = pool.Exec(ctx, `DELETE FROM entitlement_ledger WHERE tenant_id = $1`, tenantID)
 		_, _ = pool.Exec(ctx, `DELETE FROM product_entitlements_unit_switch_archive WHERE tenant_id = $1`, tenantID)
 		_, _ = pool.Exec(ctx, `DELETE FROM product_entitlements WHERE tenant_id = $1`, tenantID)
+		_, _ = pool.Exec(ctx, `DELETE FROM subscription_periods WHERE tenant_id = $1`, tenantID)
 	})
 	return pool, tenantID
 }
 
-// seedEntitlement 建一行额度（金额用字符串，直接落 NUMERIC）。
+// seedPeriod 建一条覆盖今天的 active 合同行，返回 period_id。
+func seedPeriod(t *testing.T, pool *pgxpool.Pool, tenantID int64) int64 {
+	t.Helper()
+	var periodID int64
+	if err := pool.QueryRow(context.Background(), `
+INSERT INTO subscription_periods (tenant_id, started_on, expired_on, status, source, contract_type)
+VALUES ($1, CURRENT_DATE - 30, CURRENT_DATE + 365, 'active', 'manual', 'formal')
+RETURNING id`, tenantID).Scan(&periodID); err != nil {
+		t.Fatalf("seed subscription period: %v", err)
+	}
+	return periodID
+}
+
+// seedEntitlement 建一行额度（金额用字符串，直接落 NUMERIC）；periodID 为 nil 表示源行没有 period_id。
 func seedEntitlement(t *testing.T, pool *pgxpool.Pool, tenantID int64, productCode, unit, edition, quotaType string,
-	granted, used, rollover, balance, periodEnd, status string) {
+	granted, used, rollover, balance, periodEnd, status string, periodID *int64) {
 	t.Helper()
 	if _, err := pool.Exec(context.Background(), `
 INSERT INTO product_entitlements
-    (tenant_id, product_code, unit, edition, quota_type, granted, used, rollover_bal, balance, period_end, status)
-VALUES ($1, $2, $3, $4, $5, $6::numeric, $7::numeric, $8::numeric, $9::numeric, $10::date, $11)`,
-		tenantID, productCode, unit, edition, quotaType, granted, used, rollover, balance, periodEnd, status); err != nil {
+    (tenant_id, product_code, unit, edition, quota_type, granted, used, rollover_bal, balance, period_end, status, period_id)
+VALUES ($1, $2, $3, $4, $5, $6::numeric, $7::numeric, $8::numeric, $9::numeric, $10::date, $11, $12)`,
+		tenantID, productCode, unit, edition, quotaType, granted, used, rollover, balance, periodEnd, status, periodID); err != nil {
 		t.Fatalf("seed entitlement %s/%s: %v", productCode, unit, err)
 	}
+}
+
+// entitlementPeriodID 读一行额度的 period_id（NULL 返回 nil）。
+func entitlementPeriodID(t *testing.T, pool *pgxpool.Pool, tenantID int64, productCode, unit, quotaType string) *int64 {
+	t.Helper()
+	var periodID *int64
+	err := pool.QueryRow(context.Background(), `
+SELECT period_id FROM product_entitlements
+WHERE tenant_id = $1 AND product_code = $2 AND unit = $3 AND quota_type = $4`,
+		tenantID, productCode, unit, quotaType).Scan(&periodID)
+	if err != nil {
+		t.Fatalf("read entitlement period_id %s/%s: %v", productCode, unit, err)
+	}
+	return periodID
 }
 
 // entitlementRow 读一行额度。
@@ -82,17 +111,18 @@ WHERE tenant_id = $1 AND product_code = $2 AND unit = $3 AND quota_type = $4`,
 func TestUnitSwitchApplyVerifyRollback(t *testing.T) {
 	pool, tenantID := newTestPool(t)
 	ctx := context.Background()
+	periodID := seedPeriod(t, pool, tenantID)
 
 	// yingke：12 小时发放用了 2 小时，余 10 小时 → 60 人次余量、72 人次发放。
-	seedEntitlement(t, pool, tenantID, "yingke", "hour", "standard", "official", "12.00", "2.00", "0.00", "10.00", "2027-06-30", "active")
+	seedEntitlement(t, pool, tenantID, "yingke", "hour", "standard", "official", "12.00", "2.00", "0.00", "10.00", "2027-06-30", "active", &periodID)
 	// tingxie：hour 8 小时 + record 5 份 + round 3 轮 → 合并成一行 person。
-	seedEntitlement(t, pool, tenantID, "tingxie", "hour", "standard", "official", "8.00", "0.00", "0.00", "8.00", "2027-06-30", "active")
-	seedEntitlement(t, pool, tenantID, "tingxie", "record", "standard", "official", "5.00", "0.00", "0.00", "5.00", "2027-06-30", "active")
-	seedEntitlement(t, pool, tenantID, "tingxie", "round", "standard", "official", "3.00", "0.00", "0.00", "3.00", "2027-06-30", "paused")
+	seedEntitlement(t, pool, tenantID, "tingxie", "hour", "standard", "official", "8.00", "0.00", "0.00", "8.00", "2027-06-30", "active", &periodID)
+	seedEntitlement(t, pool, tenantID, "tingxie", "record", "standard", "official", "5.00", "0.00", "0.00", "5.00", "2027-06-30", "active", &periodID)
+	seedEntitlement(t, pool, tenantID, "tingxie", "round", "standard", "official", "3.00", "0.00", "0.00", "3.00", "2027-06-30", "paused", &periodID)
 	// 已清零的 hour 行：不折算、保留痕迹。
-	seedEntitlement(t, pool, tenantID, "yingke", "hour", "standard", "trial", "0.00", "0.00", "0.00", "0.00", "2026-12-01", "cleared")
+	seedEntitlement(t, pool, tenantID, "yingke", "hour", "standard", "trial", "0.00", "0.00", "0.00", "0.00", "2026-12-01", "cleared", nil)
 	// 客户总监：另案不动。
-	seedEntitlement(t, pool, tenantID, "kehu", "hour", "standard", "official", "400.00", "0.00", "0.00", "400.00", "2027-06-30", "active")
+	seedEntitlement(t, pool, tenantID, "kehu", "hour", "standard", "official", "400.00", "0.00", "0.00", "400.00", "2027-06-30", "active", &periodID)
 
 	runner, err := unitswitch.NewRunner(pool, "test-batch", "unitswitch-test")
 	if err != nil {
@@ -139,6 +169,20 @@ func TestUnitSwitchApplyVerifyRollback(t *testing.T) {
 		granted != "56.00" || used != "0.00" || balance != "56.00" || status != "active" {
 		t.Fatalf("tingxie.person 合并结果不对: granted=%s used=%s balance=%s status=%s", granted, used, balance, status)
 	}
+	// 折算新建的行必须继承源行的 period_id；否则 ProductActive 的 JOIN 失败 → 门户 403。
+	for _, product := range []string{"yingke", "tingxie"} {
+		got := entitlementPeriodID(t, pool, tenantID, product, "person", "official")
+		if got == nil || *got != periodID {
+			t.Fatalf("%s.person 的 period_id 应继承源行 %d，实际 %v", product, periodID, got)
+		}
+		active, err := contract.ProductActive(ctx, pool, tenantID, product, time.Now())
+		if err != nil {
+			t.Fatalf("ProductActive(%s): %v", product, err)
+		}
+		if !active {
+			t.Fatalf("折算后 %s 的 ProductActive 应为 true（period_id 缺失会让产品被判未开通）", product)
+		}
+	}
 	// 客户总监不动。
 	if _, _, _, balance, _, found := entitlementRow(t, pool, tenantID, "kehu", "hour", "official"); !found || balance != "400.00" {
 		t.Fatalf("客户总监额度不应被折算，实际 balance=%s", balance)
@@ -169,6 +213,15 @@ WHERE tenant_id = $1 AND source = 'correction' AND idempotency_key LIKE 'switch:
 	}
 	if verify.InvariantBad != 0 {
 		t.Fatalf("折算后额度应满足恒等式，异常行: %+v", verify.UnbalancedRows)
+	}
+	if verify.NullPeriodRows != 0 {
+		t.Fatalf("不应存在 active/paused 且 period_id 为 NULL 的额度行: %+v", verify.NullPeriodSample)
+	}
+	if verify.ProductActiveBad != 0 {
+		t.Fatalf("受影响 (tenant, product) 的 ProductActive 应全部为 true: %+v", verify.ProductActiveSample)
+	}
+	if err := verify.Validate(); err != nil {
+		t.Fatalf("verify 发布断言应通过: %v", err)
 	}
 	if verify.ArchiveCount != 4 {
 		t.Fatalf("存档应有 4 行，实际 %d", verify.ArchiveCount)
@@ -224,7 +277,8 @@ WHERE tenant_id = $1 AND product_code = 'yingke' AND unit = 'person' AND quota_t
 // TestUnitSwitchInventory 校验盘点包含全部单位与金额合计。
 func TestUnitSwitchInventory(t *testing.T) {
 	pool, tenantID := newTestPool(t)
-	seedEntitlement(t, pool, tenantID, "hegui", "hour", "standard", "official", "6.00", "1.00", "0.00", "5.00", "2027-06-30", "active")
+	periodID := seedPeriod(t, pool, tenantID)
+	seedEntitlement(t, pool, tenantID, "hegui", "hour", "standard", "official", "6.00", "1.00", "0.00", "5.00", "2027-06-30", "active", &periodID)
 
 	runner, err := unitswitch.NewRunner(pool, "inventory", "unitswitch-test")
 	if err != nil {
@@ -254,8 +308,9 @@ func TestUnitSwitchSkipsHuokeHour(t *testing.T) {
 	pool, tenantID := newTestPool(t)
 	ctx := context.Background()
 
+	periodID := seedPeriod(t, pool, tenantID)
 	seedEntitlement(t, pool, tenantID, "huoke", "hour", "standard", "official",
-		"10.00", "0.00", "0.00", "10.00", "2027-06-30", "active")
+		"10.00", "0.00", "0.00", "10.00", "2027-06-30", "active", &periodID)
 
 	runner, err := unitswitch.NewRunner(pool, "2027huoke", "test")
 	if err != nil {
@@ -288,8 +343,9 @@ func TestUnitSwitchRollbackBlocksDrift(t *testing.T) {
 	pool, tenantID := newTestPool(t)
 	ctx := context.Background()
 
+	periodID := seedPeriod(t, pool, tenantID)
 	seedEntitlement(t, pool, tenantID, "yingke", "hour", "standard", "official",
-		"12.00", "2.00", "0.00", "10.00", "2027-06-30", "active")
+		"12.00", "2.00", "0.00", "10.00", "2027-06-30", "active", &periodID)
 	runner, err := unitswitch.NewRunner(pool, "2027drift", "test")
 	if err != nil {
 		t.Fatalf("NewRunner: %v", err)
@@ -315,5 +371,130 @@ WHERE tenant_id = $1 AND product_code = 'yingke' AND unit = 'person'`, tenantID)
 	}
 	if balance != "160.00" {
 		t.Fatalf("目标行余额应为 60+100=160，实际 %s", balance)
+	}
+}
+
+// TestUnitSwitchFallsBackToActivePeriod 校验兜底 2：源行没有 period_id，但租户有当前有效的
+// 合同时，目标人次行挂到该租户当前有效的 subscription_periods.id，而不是写 NULL。
+func TestUnitSwitchFallsBackToActivePeriod(t *testing.T) {
+	pool, tenantID := newTestPool(t)
+	ctx := context.Background()
+	periodID := seedPeriod(t, pool, tenantID)
+
+	seedEntitlement(t, pool, tenantID, "suifang", "hour", "standard", "official",
+		"10.00", "0.00", "0.00", "10.00", "2027-06-30", "active", nil)
+
+	runner, err := unitswitch.NewRunner(pool, "fallback", "test")
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+	if _, err := runner.ForTenants(tenantID).Apply(ctx); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	got := entitlementPeriodID(t, pool, tenantID, "suifang", "person", "official")
+	if got == nil || *got != periodID {
+		t.Fatalf("源行无 period_id 时应兜底挂到租户当前有效合同 %d，实际 %v", periodID, got)
+	}
+	active, err := contract.ProductActive(ctx, pool, tenantID, "suifang", time.Now())
+	if err != nil {
+		t.Fatalf("ProductActive: %v", err)
+	}
+	if !active {
+		t.Fatal("兜底挂 period_id 后 ProductActive 应为 true")
+	}
+}
+
+// TestUnitSwitchRejectsMissingPeriod 校验：源行没有 period_id、租户也没有当前有效合同时，
+// 迁移整批拒绝并报错——不产生 NULL period_id 的行、不写流水、不改源行。
+func TestUnitSwitchRejectsMissingPeriod(t *testing.T) {
+	pool, tenantID := newTestPool(t)
+	ctx := context.Background()
+
+	// 两个产品各一条 hour 行，租户一条 subscription_periods 都没有。
+	seedEntitlement(t, pool, tenantID, "hegui", "hour", "standard", "official",
+		"6.00", "1.00", "0.00", "5.00", "2027-06-30", "active", nil)
+	seedEntitlement(t, pool, tenantID, "tingxie", "hour", "standard", "official",
+		"8.00", "0.00", "0.00", "8.00", "2027-06-30", "active", nil)
+
+	runner, err := unitswitch.NewRunner(pool, "noperiod", "test")
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+	runner = runner.ForTenants(tenantID)
+
+	// 预演阶段就应报错（提前暴露，不等到写库）。
+	if _, err := runner.Plan(ctx); !errors.Is(err, unitswitch.ErrMissingPeriod) {
+		t.Fatalf("Plan 应返回 ErrMissingPeriod，实际 %v", err)
+	}
+	if _, err := runner.Apply(ctx); !errors.Is(err, unitswitch.ErrMissingPeriod) {
+		t.Fatalf("Apply 应整批拒绝并返回 ErrMissingPeriod，实际 %v", err)
+	}
+
+	// 源行本来就是 2 条 hour（period_id 为 NULL），拒绝后不应新增任何额度行，
+	// 更不应出现 NULL period_id 的非 hour 行（即折算目标行）。
+	var totalRows, personRows, nullTargetRows, ledgerRows, archiveRows int
+	if err := pool.QueryRow(ctx, `
+SELECT (SELECT count(*) FROM product_entitlements WHERE tenant_id = $1),
+       (SELECT count(*) FROM product_entitlements WHERE tenant_id = $1 AND unit = 'person'),
+       (SELECT count(*) FROM product_entitlements WHERE tenant_id = $1 AND period_id IS NULL AND unit <> 'hour'),
+       (SELECT count(*) FROM entitlement_ledger WHERE tenant_id = $1),
+       (SELECT count(*) FROM product_entitlements_unit_switch_archive WHERE tenant_id = $1)`,
+		tenantID).Scan(&totalRows, &personRows, &nullTargetRows, &ledgerRows, &archiveRows); err != nil {
+		t.Fatalf("读取拒绝后的库状态失败: %v", err)
+	}
+	if totalRows != 2 || personRows != 0 || nullTargetRows != 0 {
+		t.Fatalf("拒绝后不应产生目标行/NULL period 行：rows=%d person=%d null_target=%d",
+			totalRows, personRows, nullTargetRows)
+	}
+	if ledgerRows != 0 || archiveRows != 0 {
+		t.Fatalf("拒绝后不应写流水/存档：ledger=%d archive=%d", ledgerRows, archiveRows)
+	}
+	// 源行原样保留。
+	if granted, _, _, balance, status, found := entitlementRow(t, pool, tenantID, "hegui", "hour", "official"); !found ||
+		granted != "6.00" || balance != "5.00" || status != "active" {
+		t.Fatalf("拒绝后源行不应被改动: granted=%s balance=%s status=%s", granted, balance, status)
+	}
+}
+
+// TestUnitSwitchVerifyBlocksNullPeriod 校验 verify 的两条发布断言确实能抓住原缺陷：
+// 把折算后的目标行 period_id 改回 NULL（复现 bug 现场），verify 必须报告并阻断。
+func TestUnitSwitchVerifyBlocksNullPeriod(t *testing.T) {
+	pool, tenantID := newTestPool(t)
+	ctx := context.Background()
+	periodID := seedPeriod(t, pool, tenantID)
+
+	seedEntitlement(t, pool, tenantID, "yingke", "hour", "standard", "official",
+		"12.00", "2.00", "0.00", "10.00", "2027-06-30", "active", &periodID)
+	runner, err := unitswitch.NewRunner(pool, "verifygate", "test")
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+	if _, err := runner.ForTenants(tenantID).Apply(ctx); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+
+	// 复现原缺陷现场：新行 period_id 为 NULL。
+	if _, err := pool.Exec(ctx, `
+UPDATE product_entitlements SET period_id = NULL
+WHERE tenant_id = $1 AND product_code = 'yingke' AND unit = 'person'`, tenantID); err != nil {
+		t.Fatalf("模拟 period_id 丢失: %v", err)
+	}
+	// 缺陷现场里 ProductActive 必然为 false（这就是 403 的根因），先确认前提成立。
+	if active, err := contract.ProductActive(ctx, pool, tenantID, "yingke", time.Now()); err != nil || active {
+		t.Fatalf("前提不成立：period_id 为 NULL 时 ProductActive 应为 false，实际 active=%v err=%v", active, err)
+	}
+
+	verify, err := runner.Verify(ctx)
+	if err != nil {
+		t.Fatalf("Verify: %v", err)
+	}
+	if verify.NullPeriodRows == 0 {
+		t.Fatalf("verify 应报告 period_id 为 NULL 的行: %+v", verify)
+	}
+	if verify.ProductActiveBad == 0 {
+		t.Fatalf("verify 应报告 ProductActive 为 false 的 (tenant, product): %+v", verify)
+	}
+	if err := verify.Validate(); err == nil {
+		t.Fatal("verify.Validate 应返回错误（发布阻断）")
 	}
 }

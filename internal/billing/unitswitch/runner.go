@@ -16,11 +16,17 @@ import (
 
 	"github.com/freeasyman/lingce-api/internal/billing"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // ErrNothingToDo 表示没有匹配的源额度行（已经折算过，或本来就没有 hour 行）。
 var ErrNothingToDo = errors.New("unitswitch: no source entitlement rows to convert")
+
+// ErrMissingPeriod 表示目标额度行没有可写入的 period_id（源行也没有、租户也没有当前有效的
+// subscription_periods）。这种情况必须整批拒绝：插 NULL 的额度行会让
+// contract.ProductActive 的 JOIN 失败，产品被判「未开通」，客户访问一律 403。
+var ErrMissingPeriod = errors.New("unitswitch: target entitlement has no resolvable subscription period")
 
 // ErrRollbackBlocked 表示目标额度已被消耗，原样回滚会凭空多出额度。
 var ErrRollbackBlocked = errors.New("unitswitch: target balance has been consumed, rollback is not safe")
@@ -144,6 +150,11 @@ func (r *Runner) Plan(ctx context.Context) (*PlanReport, error) {
 	if err != nil {
 		return nil, err
 	}
+	// 预演阶段就解析 period_id：源行缺 period 且租户没有有效合同时提前报错，
+	// 不要等到 apply 才把问题暴露在写库事务里。
+	if err := r.attachTargetPeriods(ctx, r.pool, sources, groups); err != nil {
+		return nil, err
+	}
 	report := &PlanReport{Batch: r.batch, Groups: groups, Skipped: skipped}
 	report.SourceBalance, report.TargetBalance, report.RoundingDelta = summarizePlan(groups)
 	if len(groups) == 0 && len(skipped) == 0 {
@@ -179,6 +190,190 @@ func summarizePlan(groups []TargetGroup) (sourceTotal, targetTotal, roundingDelt
 		string(billing.FormatQuotaCents(roundingCents))
 }
 
+// ---------------------------------------------------------------------------
+// 目标行的 period_id 归属（发布阻断缺陷修复）
+// ---------------------------------------------------------------------------
+//
+// 背景：product_entitlements.period_id 是产品准入闸门 contract.ProductActive 的 JOIN 键
+// （contract.go: `JOIN subscription_periods p ON p.id = e.period_id`）。折算新建的人次行
+// 一旦不写 period_id，JOIN 不上 → 产品被判「未开通」→ 门户 token 调产品 API 全部 403。
+//
+// 归属规则（按优先级）：
+//  1. 继承源行的 period_id（同一目标组内源行 period 不一致时见 pickGroupPeriod）；
+//  2. 源行 period_id 为 NULL 时，取该租户「当前有效」的 subscription_periods.id
+//     （status=active 且 started_on <= 今天 <= expired_on，与 contract.Effective 同口径）；
+//  3. 两者都没有 → 整批拒绝（ErrMissingPeriod），绝不写入 NULL。
+//
+// 另外，目标行已存在（ON CONFLICT DO UPDATE）时只在它自己的 period_id 为 NULL 时才补写，
+// 不覆盖运营后续挂上的合同归属。
+
+// rowQuerier 是解析 period_id 需要的只读查询面（*pgxpool.Pool 与 pgx.Tx 均满足）。
+type rowQuerier interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+}
+
+// periodRef 是一行 subscription_periods 的定位信息。
+type periodRef struct {
+	ID        int64
+	TenantID  int64
+	Status    string
+	ExpiredOn string
+	// Covers 表示这条合同行覆盖「数据库今天」（started_on <= CURRENT_DATE <= expired_on）。
+	Covers bool
+}
+
+// loadTenantPeriods 读取本批涉及的租户的全部合同行，并给出每个租户当前有效的合同行 id。
+//
+// 一次查询覆盖两类用途：源行 period_id 的合法性校验、以及源行 period_id 为空时的兜底。
+func loadTenantPeriods(ctx context.Context, q rowQuerier, tenantIDs []int64) (map[int64]periodRef, map[int64]int64, error) {
+	refs := make(map[int64]periodRef, len(tenantIDs))
+	active := make(map[int64]int64, len(tenantIDs))
+	if len(tenantIDs) == 0 {
+		return refs, active, nil
+	}
+	rows, err := q.Query(ctx, `
+SELECT id, tenant_id, status, to_char(expired_on, 'YYYY-MM-DD'),
+       (status = 'active' AND started_on <= CURRENT_DATE AND expired_on >= CURRENT_DATE)
+FROM subscription_periods
+WHERE tenant_id = ANY($1)
+ORDER BY tenant_id, id`, tenantIDs)
+	if err != nil {
+		return nil, nil, fmt.Errorf("load tenant subscription periods: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var ref periodRef
+		if err := rows.Scan(&ref.ID, &ref.TenantID, &ref.Status, &ref.ExpiredOn, &ref.Covers); err != nil {
+			return nil, nil, fmt.Errorf("scan tenant subscription period: %w", err)
+		}
+		refs[ref.ID] = ref
+		if ref.Covers {
+			// status=active 由 Covers 内含；部分唯一索引保证一个租户最多一条 active。
+			active[ref.TenantID] = ref.ID
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, fmt.Errorf("iterate tenant subscription periods: %w", err)
+	}
+	return refs, active, nil
+}
+
+// attachTargetPeriods 给每个目标组解析 period_id；任何一组解析不出来就整批失败。
+func (r *Runner) attachTargetPeriods(ctx context.Context, q rowQuerier, sources []SourceRow, groups []TargetGroup) error {
+	tenantIDs := make([]int64, 0, len(sources))
+	seen := make(map[int64]struct{}, len(sources))
+	for _, source := range sources {
+		if _, ok := seen[source.TenantID]; ok {
+			continue
+		}
+		seen[source.TenantID] = struct{}{}
+		tenantIDs = append(tenantIDs, source.TenantID)
+	}
+	refs, active, err := loadTenantPeriods(ctx, q, tenantIDs)
+	if err != nil {
+		return err
+	}
+	return resolveGroupPeriods(groups, refs, active)
+}
+
+// resolveGroupPeriods 逐组解析 period_id，把无法归属的问题收集成一条 ErrMissingPeriod 错误。
+func resolveGroupPeriods(groups []TargetGroup, refs map[int64]periodRef, active map[int64]int64) error {
+	problems := make([]string, 0)
+	seen := make(map[string]struct{}, 4)
+	addProblem := func(message string) {
+		if _, ok := seen[message]; ok {
+			return
+		}
+		seen[message] = struct{}{}
+		problems = append(problems, message)
+	}
+	for index := range groups {
+		group := &groups[index]
+		resolved := make([]int64, 0, len(group.Sources))
+		for _, source := range group.Sources {
+			if source.PeriodID != nil {
+				if _, ok := refs[*source.PeriodID]; !ok {
+					addProblem(fmt.Sprintf(
+						"租户 %d %s/%s：源额度行 %d 的 period_id=%d 在 subscription_periods 中不存在",
+						source.TenantID, source.ProductCode, source.Unit, source.ID, *source.PeriodID))
+					continue
+				}
+				resolved = append(resolved, *source.PeriodID)
+				continue
+			}
+			if periodID := active[source.TenantID]; periodID > 0 {
+				resolved = append(resolved, periodID)
+				continue
+			}
+			addProblem(fmt.Sprintf(
+				"租户 %d %s/%s：源额度行 %d 没有 period_id，且该租户没有当前有效的 subscription_periods"+
+					"（status=active 且覆盖今天）",
+				source.TenantID, source.ProductCode, source.Unit, source.ID))
+		}
+		if len(resolved) == 0 {
+			continue
+		}
+		group.PeriodID = pickGroupPeriod(group.TenantID, resolved, refs, active)
+	}
+	if len(problems) > 0 {
+		sort.Strings(problems)
+		return fmt.Errorf("%w：%s（整批拒绝，不写入任何额度行）", ErrMissingPeriod, strings.Join(problems, "；"))
+	}
+	return nil
+}
+
+// pickGroupPeriod 在一个目标组的多个源行 period 之间做确定性选择。
+//
+// 正常情况（同一租户同一产品同一档位的额度来自同一合同行）直接继承。
+// 历史数据里可能出现多份合同行的额度被并进同一行 person（额度唯一键不含 period_id），
+// 此时按「能过产品准入优先」排序：
+//  1. 本租户当前有效的合同行（否则新行永远 JOIN 不上 → 403）；
+//  2. 仍为 active 的合同行；
+//  3. 到期更晚的（与 group.PeriodEnd 取最大的口径一致），最后取较大 id。
+func pickGroupPeriod(tenantID int64, ids []int64, refs map[int64]periodRef, active map[int64]int64) *int64 {
+	pick := ids[0]
+	uniform := true
+	for _, id := range ids {
+		if id != pick {
+			uniform = false
+			break
+		}
+	}
+	if uniform {
+		return &pick
+	}
+	if current := active[tenantID]; current > 0 {
+		for _, id := range ids {
+			if id == current {
+				return &current
+			}
+		}
+	}
+	better := func(candidate, current int64) bool {
+		next, nextOK := refs[candidate]
+		best, bestOK := refs[current]
+		if !nextOK {
+			return false
+		}
+		if !bestOK {
+			return true
+		}
+		if (next.Status == "active") != (best.Status == "active") {
+			return next.Status == "active"
+		}
+		if next.ExpiredOn != best.ExpiredOn {
+			return next.ExpiredOn > best.ExpiredOn
+		}
+		return candidate > current
+	}
+	for _, id := range ids {
+		if better(id, pick) {
+			pick = id
+		}
+	}
+	return &pick
+}
+
 // ApplyReport 是 apply 的结果。
 type ApplyReport struct {
 	Batch         string   `json:"batch"`
@@ -212,6 +407,10 @@ func (r *Runner) Apply(ctx context.Context) (*ApplyReport, error) {
 	}
 	if len(groups) == 0 {
 		return nil, ErrNothingToDo
+	}
+	// 目标行的 period_id 必须先解析成功，再写任何流水/额度：解析失败整批回滚。
+	if err := r.attachTargetPeriods(ctx, tx, sources, groups); err != nil {
+		return nil, err
 	}
 	// 安全阀：目标单位必须在该产品的按单位价目里。否则折算会生成「无人可扣」的死额度
 	//（例：获客 2027 价目只有 shot/record/video_script，把它的旧 hour 折成 person 就没人能消费）。
@@ -350,12 +549,20 @@ WHERE id = ANY($1)`, ids); err != nil {
 }
 
 // upsertTargetRow 写入目标额度行：同一租户同一产品同一目标单位合并为一行。
+//
+// period_id 必须继承源行（或租户当前有效合同行），落库不允许 NULL：
+// contract.ProductActive 用 `JOIN subscription_periods p ON p.id = e.period_id` 判产品开通，
+// period_id 为 NULL 的额度行会被判「未开通」，门户 token 访问产品 API 一律 403。
 func upsertTargetRow(ctx context.Context, tx pgx.Tx, group TargetGroup) error {
+	if group.PeriodID == nil || *group.PeriodID <= 0 {
+		return fmt.Errorf("%w：租户 %d %s/%s 的目标额度行没有可继承的 period_id",
+			ErrMissingPeriod, group.TenantID, group.ProductCode, group.TargetUnit)
+	}
 	used := group.Used()
 	if _, err := tx.Exec(ctx, `
 INSERT INTO product_entitlements
-    (tenant_id, product_code, unit, edition, quota_type, granted, used, rollover_bal, balance, period_end, status)
-VALUES ($1, $2, $3, $4, $5, $6::numeric, $7::numeric, $8::numeric, $9::numeric, $10::date, $11)
+    (tenant_id, product_code, unit, edition, quota_type, granted, used, rollover_bal, balance, period_end, status, period_id)
+VALUES ($1, $2, $3, $4, $5, $6::numeric, $7::numeric, $8::numeric, $9::numeric, $10::date, $11, $12)
 ON CONFLICT (tenant_id, product_code, unit, edition, quota_type)
 DO UPDATE SET granted = product_entitlements.granted + EXCLUDED.granted,
               rollover_bal = product_entitlements.rollover_bal + EXCLUDED.rollover_bal,
@@ -364,6 +571,9 @@ DO UPDATE SET granted = product_entitlements.granted + EXCLUDED.granted,
                      + (product_entitlements.rollover_bal + EXCLUDED.rollover_bal)
                      - (product_entitlements.balance + EXCLUDED.balance),
               period_end = GREATEST(product_entitlements.period_end, EXCLUDED.period_end),
+              -- 已存在的行只在它自己 period_id 为 NULL 时补写（顺手修历史 NULL 行），
+              -- 不覆盖运营后续挂上的合同归属。
+              period_id = COALESCE(product_entitlements.period_id, EXCLUDED.period_id),
               status = CASE
                          WHEN product_entitlements.status = 'paused' OR EXCLUDED.status = 'paused' THEN 'paused'
                          ELSE 'active'
@@ -374,7 +584,7 @@ DO UPDATE SET granted = product_entitlements.granted + EXCLUDED.granted,
 		billing.FormatQuotaCents(used).String(),
 		billing.FormatQuotaCents(group.Rollover).String(),
 		billing.FormatQuotaCents(group.Balance).String(),
-		group.PeriodEnd, group.Status); err != nil {
+		group.PeriodEnd, group.Status, *group.PeriodID); err != nil {
 		return fmt.Errorf("upsert target entitlement %d/%s/%s: %w",
 			group.TenantID, group.ProductCode, group.TargetUnit, err)
 	}
@@ -512,7 +722,8 @@ func (r *Runner) loadSources(ctx context.Context, tx pgx.Tx) ([]SourceRow, error
 		where += fmt.Sprintf(" AND tenant_id = ANY($%d)", len(args))
 	}
 	query := `
-SELECT id, tenant_id, product_code, unit, edition, quota_type, to_char(period_end, 'YYYY-MM-DD'), status,
+SELECT id, tenant_id, product_code, unit, edition, quota_type, period_id,
+       to_char(period_end, 'YYYY-MM-DD'), status,
        granted::text, used::text, rollover_bal::text, balance::text
 FROM product_entitlements
 WHERE ` + where + `
@@ -536,12 +747,17 @@ ORDER BY tenant_id, product_code, unit, id`
 	for rows.Next() {
 		var (
 			item                             SourceRow
+			periodID                         pgtype.Int8
 			granted, used, rollover, balance string
 		)
 		if err := rows.Scan(&item.ID, &item.TenantID, &item.ProductCode, &item.Unit, &item.Edition,
-			&item.QuotaType, &item.PeriodEnd, &item.Status,
+			&item.QuotaType, &periodID, &item.PeriodEnd, &item.Status,
 			&granted, &used, &rollover, &balance); err != nil {
 			return nil, fmt.Errorf("scan switch source row: %w", err)
+		}
+		if periodID.Valid {
+			id := periodID.Int64
+			item.PeriodID = &id
 		}
 		if item.Granted, err = billing.ParseQuotaCents("granted", billing.Decimal(granted)); err != nil {
 			return nil, err
@@ -936,6 +1152,12 @@ type VerifyReport struct {
 	ArchiveCount   int64           `json:"archive_rows"`
 	RevertedCount  int64           `json:"reverted_rows"`
 	UnbalancedRows []string        `json:"unbalanced_sample,omitempty"`
+	// NullPeriodRows 是 active/paused 且 period_id IS NULL 的额度行数（释放阻断：必须为 0）。
+	NullPeriodRows   int64    `json:"null_period_rows"`
+	NullPeriodSample []string `json:"null_period_sample,omitempty"`
+	// ProductActiveBad 是本批受影响 (tenant, product) 中 contract.ProductActive 等价 SQL 为 false 的对数。
+	ProductActiveBad    int64    `json:"product_active_bad_pairs"`
+	ProductActiveSample []string `json:"product_active_sample,omitempty"`
 }
 
 // Verify 做迁移前后对照（只读，可对生产执行）：
@@ -1033,7 +1255,137 @@ LIMIT 20`)
 	if err := badRows.Err(); err != nil {
 		return nil, fmt.Errorf("iterate invariant rows: %w", err)
 	}
+
+	// 断言 1（发布阻断）：迁移后不允许存在 active/paused 且 period_id IS NULL 的额度行。
+	// 这类行会让 contract.ProductActive 的 JOIN 失败 → 产品被判「未开通」→ 门户 403。
+	//
+	// 口径：
+	//   - 发布门禁（不带 -tenants）照旧全库检查，任何租户有 NULL 行都阻断；
+	//   - 显式 -tenants 的灰度/演练只检查这些租户：否则并行跑的其它测试/其它租户的
+	//     瞬时数据会把本次校验判失败（verify 的租户范围应与 apply 一致）。
+	nullQuery := `
+SELECT count(*) OVER (),
+       tenant_id, product_code, unit, edition, quota_type, status, granted::text, balance::text
+FROM product_entitlements
+WHERE status IN ('active', 'paused')
+  AND period_id IS NULL`
+	nullArgs := make([]any, 0, 1)
+	if len(r.tenants) > 0 {
+		nullArgs = append(nullArgs, r.tenants)
+		nullQuery += fmt.Sprintf(" AND tenant_id = ANY($%d)", len(nullArgs))
+	}
+	nullQuery += `
+ORDER BY tenant_id, product_code, unit, edition, quota_type
+LIMIT 20`
+	nullRows, err := r.pool.Query(ctx, nullQuery, nullArgs...)
+	if err != nil {
+		return nil, fmt.Errorf("verify null period rows: %w", err)
+	}
+	defer nullRows.Close()
+	for nullRows.Next() {
+		var (
+			total             int64
+			tenantID          int64
+			productCode       string
+			unit, edition     string
+			quotaType, status string
+			granted, balance  string
+		)
+		if err := nullRows.Scan(&total, &tenantID, &productCode, &unit, &edition, &quotaType,
+			&status, &granted, &balance); err != nil {
+			return nil, fmt.Errorf("scan null period row: %w", err)
+		}
+		report.NullPeriodRows = total
+		report.NullPeriodSample = append(report.NullPeriodSample,
+			fmt.Sprintf("tenant=%d %s/%s edition=%s quota_type=%s status=%s granted=%s balance=%s",
+				tenantID, productCode, unit, edition, quotaType, status, granted, balance))
+	}
+	if err := nullRows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate null period rows: %w", err)
+	}
+
+	// 断言 2（发布阻断）：本批受影响的每个 (tenant, product)，其 contract.ProductActive
+	// 等价 SQL 必须为 true。等价口径与 internal/contract/contract.go ProductActive 一致：
+	//   e.status='active' OR (e.status='paused' AND e.granted>0)
+	//   AND p.status='active' AND p.started_on <= 今天 <= p.expired_on
+	// 受影响 = 本批存档行对应的目标额度行仍然「参与准入判定」（active，或 paused 且有发放）。
+	gateRows, err := r.pool.Query(ctx, `
+WITH affected AS (
+    SELECT DISTINCT a.tenant_id, a.product_code
+    FROM product_entitlements_unit_switch_archive a
+    JOIN product_entitlements e
+      ON e.tenant_id = a.tenant_id
+     AND e.product_code = a.product_code
+     AND e.unit = a.target_unit
+     AND e.edition = a.edition
+     AND e.quota_type = a.quota_type
+    WHERE a.batch = $1
+      AND a.reverted_at IS NULL
+      AND (e.status = 'active' OR (e.status = 'paused' AND e.granted > 0))
+),
+gated AS (
+    SELECT a.tenant_id, a.product_code,
+           EXISTS (
+               SELECT 1
+               FROM product_entitlements e
+               JOIN subscription_periods p ON p.id = e.period_id
+               WHERE e.tenant_id = a.tenant_id
+                 AND e.product_code = a.product_code
+                 AND (e.status = 'active' OR (e.status = 'paused' AND e.granted > 0))
+                 AND p.status = 'active'
+                 AND p.started_on <= CURRENT_DATE
+                 AND p.expired_on >= CURRENT_DATE
+           ) AS product_active
+    FROM affected a
+)
+SELECT count(*) OVER (), tenant_id, product_code
+FROM gated
+WHERE NOT product_active
+ORDER BY tenant_id, product_code
+LIMIT 20`, r.batch)
+	if err != nil {
+		return nil, fmt.Errorf("verify product active gate: %w", err)
+	}
+	defer gateRows.Close()
+	for gateRows.Next() {
+		var (
+			total       int64
+			tenantID    int64
+			productCode string
+		)
+		if err := gateRows.Scan(&total, &tenantID, &productCode); err != nil {
+			return nil, fmt.Errorf("scan product active row: %w", err)
+		}
+		report.ProductActiveBad = total
+		report.ProductActiveSample = append(report.ProductActiveSample,
+			fmt.Sprintf("tenant=%d product=%s", tenantID, productCode))
+	}
+	if err := gateRows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate product active rows: %w", err)
+	}
 	return report, nil
+}
+
+// Validate 检查发布阻断断言；nil 表示迁移后的数据可以放行。
+//
+// 只把「会导致产品准入 403」的两条断言作为阻断项；恒等式异常仍由报告展示（历史数据可能有，
+// 与本次折算无关），需要时再由人工确认。
+func (r *VerifyReport) Validate() error {
+	problems := make([]string, 0, 2)
+	if r.NullPeriodRows > 0 {
+		problems = append(problems, fmt.Sprintf(
+			"%d 行 active/paused 额度 period_id 为 NULL（示例：%s）",
+			r.NullPeriodRows, strings.Join(r.NullPeriodSample, " | ")))
+	}
+	if r.ProductActiveBad > 0 {
+		problems = append(problems, fmt.Sprintf(
+			"%d 个受影响 (tenant, product) 的 contract.ProductActive 等价 SQL 为 false（示例：%s）",
+			r.ProductActiveBad, strings.Join(r.ProductActiveSample, " | ")))
+	}
+	if len(problems) > 0 {
+		return fmt.Errorf("迁移校验未通过：%s", strings.Join(problems, "；"))
+	}
+	return nil
 }
 
 // sourceUnits 返回产品在规则里配置的源单位（用于校验「源行是否已清零」）。

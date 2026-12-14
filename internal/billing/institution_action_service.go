@@ -1221,6 +1221,12 @@ func (s *InstitutionService) applyIncrementTx(
 			return Order{}, err
 		}
 	}
+	// 加量/赠送针对已开通产品：已有额度行由 ON CONFLICT 保留原 period_id，
+	// 但如果本单新增了单位行，新行会是 active + NULL period（准入 JOIN 不上）。
+	// 同一事务内把仍为 NULL 的行挂到当前 active 合同行，提交后不允许 NULL 行漏出。
+	if err := attachTenantEntitlementsToActivePeriodTx(ctx, tx, tenantID); err != nil {
+		return Order{}, err
+	}
 	return order, nil
 }
 

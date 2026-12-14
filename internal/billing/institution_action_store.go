@@ -113,6 +113,12 @@ const (
 )
 
 // WriteEntitlementTx 写一行额度。
+//
+// 注意：本函数不写 period_id（period 行可能在它之后才插入）。调用方必须在**同一事务内**
+// 要么随后调用 AttachEntitlementsTx(periodID)（新建合同行的流程），要么保证会命中
+// ON CONFLICT 的已有行、period_id 保持不变（加量/赠送走 attachTenantEntitlementsToActivePeriodTx 兜底）。
+// 提交时留下 active/paused + period_id IS NULL 的行，会让 contract.ProductActive JOIN 不上，
+// 产品被判「未开通」→ 门户 403（见 entitlement_period_store.go 的说明）。
 func (s *Store) WriteEntitlementTx(ctx context.Context, tx pgx.Tx, mode entitlementWriteMode,
 	tenantID int64, productCode, unit, edition, quotaType string, amount Decimal, periodEnd string) error {
 	var sql string

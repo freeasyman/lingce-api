@@ -309,14 +309,19 @@ func (f *smokeFlow) run() {
 	// ---------- 12. 到期清零 ----------
 	f.section("到期清零：服务期到期后清空全部额度并写 expired 流水")
 	setSubscriptionExpiredOn(f.t, f.ctx, f.pool, f.tenantID, "CURRENT_DATE - 1")
-	// 主线的到期任务按合同行（subscription_periods）选人；冒烟租户走旧链路没有合同行，
-	// 这里补一条与旧订阅同口径、到期日已过的 active 合同行。
+	// 主线的到期任务按合同行（subscription_periods）选人；开通/续费现在会在同一事务里
+	// 建/复用合同行，这里直接把它改成已过期（与旧订阅同口径），验证到期清零链路。
+	// DO UPDATE 必须同时改 started_on：合同行已有 window_check（started_on <= expired_on），
+	// 只改 expired_on 会撞约束。
 	if _, err := f.pool.Exec(f.ctx, `
 INSERT INTO subscription_periods (tenant_id, started_on, expired_on, status, source, contract_type)
 VALUES ($1, CURRENT_DATE - 400, CURRENT_DATE - 1, 'active', 'legacy_subscription', 'formal')
 ON CONFLICT (tenant_id) WHERE status = 'active' AND contract_type IN ('formal', 'trial')
-DO UPDATE SET expired_on = EXCLUDED.expired_on, status = 'active'`, f.tenantID); err != nil {
-		t.Fatalf("补合同行失败: %v", err)
+DO UPDATE SET started_on = EXCLUDED.started_on,
+              expired_on = EXCLUDED.expired_on,
+              status = 'active',
+              updated_at = NOW()`, f.tenantID); err != nil {
+		t.Fatalf("调整合同行失败: %v", err)
 	}
 	processed, err := f.svc.ExpireDueSubscriptions(f.ctx)
 	if err != nil {

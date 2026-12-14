@@ -200,13 +200,15 @@ VALUES ($1, $2, 'active', CURRENT_DATE, (CURRENT_DATE + INTERVAL '12 months' - I
 RETURNING to_char(started_on, 'YYYY-MM-DD'), to_char(expired_on, 'YYYY-MM-DD')`
 
 const upsertGrantEntitlementSQL = `
-INSERT INTO product_entitlements (tenant_id, product_code, unit, edition, quota_type, granted, balance, period_end, status)
-VALUES ($1, $2, $3, $4, $5, $6::numeric, $6::numeric, $7::date, 'active')
+INSERT INTO product_entitlements (tenant_id, product_code, unit, edition, quota_type, granted, balance, period_end, status, period_id)
+VALUES ($1, $2, $3, $4, $5, $6::numeric, $6::numeric, $7::date, 'active', $8)
 ON CONFLICT (tenant_id, product_code, unit, edition, quota_type)
 DO UPDATE SET granted = product_entitlements.granted + EXCLUDED.granted,
               balance = product_entitlements.balance + EXCLUDED.granted,
               period_end = EXCLUDED.period_end,
               status = 'active',
+              -- 只补空，不覆盖运营已手工归属的 period_id
+              period_id = COALESCE(product_entitlements.period_id, EXCLUDED.period_id),
               updated_at = NOW()`
 
 const insertGrantLedgerSQL = `
@@ -217,10 +219,14 @@ VALUES ($1, $2, $3, 'grant', $4::numeric, $5, $6, $7, $8)`
 //
 //  1. 先抢占订单行（activated_at IS NULL 才能成功），影响 0 行直接返回冲突；
 //  2. 锁租户行，建立或读回统一服务期（已有订阅不延长 expired_on）；
-//  3. 按 items 累加 product_entitlements 并写 entitlement_ledger（grant）；
-//  4. 读回订单，提交。
+//  3. 在同一事务里建/复用一条 subscription_periods 合同行，拿到 periodID；
+//  4. 按 items 累加 product_entitlements 并写 entitlement_ledger（grant）；
+//     每条额度行都带 periodID，再把租户内历史 NULL 行 attach 到该合同行；
+//  5. 读回订单，提交。
 //
 // 任何一步失败整体回滚，且因为第 1 步先于发额度，重复点击不会双倍发额度。
+// 第 3/4 步是发布阻断缺陷修复：旧链路只写 tenant_subscriptions、不写 period_id，
+// 新增额度行会成为 active + NULL period，contract.ProductActive 判「未开通」→ 门户 403。
 func (s *Store) ActivateOrder(ctx context.Context, input ActivateOrderInput) (Order, ServicePeriod, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -252,6 +258,14 @@ func (s *Store) ActivateOrder(ctx context.Context, input ActivateOrderInput) (Or
 	}
 	periodEnd := *period.ExpiredOn
 
+	// 发额度前先拿到合同行 id：额度行与合同行必须同事务落库，
+	// 否则提交后会出现 active + NULL period 的行（contract.ProductActive JOIN 不上）。
+	periodSource, contractType := contractTypeForGrants(input.Grants)
+	periodID, err := ensureGrantPeriodTx(ctx, tx, tenantID, period, periodSource, contractType)
+	if err != nil {
+		return Order{}, ServicePeriod{}, err
+	}
+
 	for _, grant := range input.Grants {
 		if _, err := tx.Exec(ctx, upsertGrantEntitlementSQL,
 			tenantID,
@@ -261,6 +275,7 @@ func (s *Store) ActivateOrder(ctx context.Context, input ActivateOrderInput) (Or
 			grant.QuotaType,
 			grant.Amount.String(),
 			periodEnd,
+			periodID,
 		); err != nil {
 			return Order{}, ServicePeriod{}, fmt.Errorf("grant entitlement %s/%s: %w", grant.ProductCode, grant.Unit, err)
 		}
@@ -276,6 +291,11 @@ func (s *Store) ActivateOrder(ctx context.Context, input ActivateOrderInput) (Or
 		); err != nil {
 			return Order{}, ServicePeriod{}, fmt.Errorf("insert grant ledger %s/%s: %w", grant.ProductCode, grant.Unit, err)
 		}
+	}
+
+	// 历史遗留的 NULL 行在同一事务内补齐（只填空值，不动运营手工归属）。
+	if err := s.AttachEntitlementsTx(ctx, tx, tenantID, periodID); err != nil {
+		return Order{}, ServicePeriod{}, err
 	}
 
 	order, err := queryOrder(ctx, tx, input.OrderID)
