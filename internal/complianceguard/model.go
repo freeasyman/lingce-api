@@ -66,20 +66,39 @@ type CommunicationCheckResponse struct {
 	ModelCode      string `json:"model_code"`
 	RawResponse    string `json:"raw_response"`
 	Findings       []any  `json:"findings"`
+	// Dropped 是单条校验失败被丢弃的 finding 明细；非空时 run 落 partial。
+	Dropped []DroppedFinding `json:"dropped,omitempty"`
 }
 
 type AnalyzeTextResponse struct {
-	RunID          string    `json:"run_id"`
+	RunID          string `json:"run_id"`
+	Status         string `json:"status"`
+	PromptCode     string `json:"prompt_code,omitempty"`
+	PromptVersion  string `json:"prompt_version,omitempty"`
+	ModelCode      string `json:"model_code,omitempty"`
+	RuleSetCode    string `json:"rule_set_code,omitempty"`
+	RuleSetVersion string `json:"rule_set_version,omitempty"`
+	RawResponse    string `json:"raw_response,omitempty"`
+	Findings       []any  `json:"findings,omitempty"`
+	// Dropped 是单条校验失败被丢弃的 finding 明细；非空时 status 为 partial。
+	Dropped    []DroppedFinding `json:"dropped,omitempty"`
+	Error      string           `json:"error,omitempty"`
+	FinishedAt time.Time        `json:"finished_at,omitempty"`
+}
+
+// ComplianceCheckRunSummary 是执行日志接口（/compliance/check-runs）与总览
+// recent_failed_runs 共用的 run 摘要：只暴露状态与丢弃信息，不暴露原文。
+type ComplianceCheckRunSummary struct {
+	ID             string    `json:"id"`
+	SourceID       string    `json:"source_id"`
 	Status         string    `json:"status"`
-	PromptCode     string    `json:"prompt_code,omitempty"`
-	PromptVersion  string    `json:"prompt_version,omitempty"`
-	ModelCode      string    `json:"model_code,omitempty"`
-	RuleSetCode    string    `json:"rule_set_code,omitempty"`
-	RuleSetVersion string    `json:"rule_set_version,omitempty"`
-	RawResponse    string    `json:"raw_response,omitempty"`
-	Findings       []any     `json:"findings,omitempty"`
-	Error          string    `json:"error,omitempty"`
-	FinishedAt     time.Time `json:"finished_at,omitempty"`
+	FindingCount   int       `json:"finding_count"`
+	DiscardedCount int       `json:"discarded_count"`
+	Degraded       bool      `json:"degraded"`
+	ErrorMessage   string    `json:"error_message"`
+	PromptVersion  string    `json:"prompt_version"`
+	ModelCode      string    `json:"model_code"`
+	CreatedAt      time.Time `json:"created_at"`
 }
 
 // FindingListItem 是合规卫士列表页需要的最小业务数据。
@@ -339,6 +358,9 @@ type ComplianceOverview struct {
 	RecentPending          []CheckItemListItem `json:"recent_pending"`
 	RecentReviewed         []CheckItemListItem `json:"recent_reviewed"`
 	RecentConfirmed        []CheckItemListItem `json:"recent_confirmed"`
+	// RecentFailedRuns 是最近 10 条失败或降级（degraded）的检查执行摘要，
+	// 供前端提示“部分结果未计入台账，请重试”；error_message 截断为 200 字。
+	RecentFailedRuns []ComplianceCheckRunSummary `json:"recent_failed_runs"`
 }
 
 // ComplianceRule 是检查标准页面使用的规则定义。

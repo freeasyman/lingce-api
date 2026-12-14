@@ -167,6 +167,10 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux, jwtSecret, internalToken st
 			router.Route{
 				Method: "GET", Path: "/api/v1/compliance/debug/reports/{id}/download", Handler: h.DownloadComplianceReportDebug,
 			},
+			// 检查执行日志的免鉴权别名：租户从 ?tenant_id= 读取，仅开发/测试环境可用。
+			router.Route{
+				Method: "GET", Path: "/api/v1/compliance/debug/check-runs", Handler: h.ListCheckRunsDebug,
+			},
 		)
 	}
 	routes = append(routes,
@@ -179,6 +183,7 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux, jwtSecret, internalToken st
 		router.Route{Method: "GET", Path: "/api/v1/compliance/findings/{id}", Handler: h.GetFinding, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
 		router.Route{Method: "POST", Path: "/api/v1/compliance/findings/{id}/review", Handler: h.ReviewFinding, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
 		router.Route{Method: "GET", Path: "/api/v1/compliance/overview", Handler: h.Overview, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
+		router.Route{Method: "GET", Path: "/api/v1/compliance/check-runs", Handler: h.ListCheckRuns, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
 		router.Route{Method: "GET", Path: "/api/v1/compliance/rules", Handler: h.ListRules, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
 		router.Route{Method: "GET", Path: "/api/v1/compliance/rules/{id}", Handler: h.GetRule, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
 		router.Route{Method: "POST", Path: "/api/v1/compliance/rules", Handler: h.CreateRule, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
@@ -535,6 +540,54 @@ func (h *Handler) Overview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httputil.WriteSuccess(w, overview)
+}
+
+// ListCheckRuns 返回当前租户的检查执行摘要，支持 source_id 过滤。
+//
+// 这是执行日志接口：让“分析失败/部分丢弃”对合规卫士和机构端可见。
+// 只返回摘要字段，不返回模型原文与 error 全文（接口内不截断，但调用方
+// 约定只展示前 200 字）。
+//
+// 署名：DeepSeek Harness Agent
+// 时间：2026-12-14
+func (h *Handler) ListCheckRuns(w http.ResponseWriter, r *http.Request) {
+	_, tenantID, ok := h.requireAbility(w, r, compliancepermission.AbilityFindingRead)
+	if !ok {
+		return
+	}
+	h.writeCheckRuns(w, r, tenantID)
+}
+
+// ListCheckRunsDebug 是开发/测试环境的免鉴权别名，租户从 ?tenant_id= 读取。
+func (h *Handler) ListCheckRunsDebug(w http.ResponseWriter, r *http.Request) {
+	if !h.debugRoutesEnabled() {
+		httputil.WriteForbidden(w, "调试接口仅开发环境可用")
+		return
+	}
+	tenantID, err := strconv.ParseInt(strings.TrimSpace(r.URL.Query().Get("tenant_id")), 10, 64)
+	if err != nil || tenantID <= 0 {
+		httputil.WriteBadRequest(w, "tenant_id is required")
+		return
+	}
+	h.writeCheckRuns(w, r, tenantID)
+}
+
+func (h *Handler) writeCheckRuns(w http.ResponseWriter, r *http.Request, tenantID int64) {
+	limit := 10
+	if value := strings.TrimSpace(r.URL.Query().Get("limit")); value != "" {
+		parsed, err := strconv.Atoi(value)
+		if err != nil || parsed <= 0 || parsed > 50 {
+			httputil.WriteBadRequest(w, "limit must be between 1 and 50")
+			return
+		}
+		limit = parsed
+	}
+	runs, err := h.service.listCheckRuns(r.Context(), tenantID, r.URL.Query().Get("source_id"), limit)
+	if err != nil {
+		httputil.WriteInternalError(w, err.Error())
+		return
+	}
+	httputil.WriteSuccess(w, map[string]any{"runs": runs})
 }
 
 // ListFindings 为待核查和已核查页面提供发现数据。
