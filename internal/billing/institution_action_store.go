@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -24,6 +25,11 @@ type institutionOrderInput struct {
 	Items            []OrderItem
 	TotalAmount      Decimal
 	PayableAmount    Decimal
+	ListAmount       Decimal
+	DiscountAmount   Decimal
+	GiftAmount       Decimal
+	PolicyNo         string
+	PolicyReason     string
 	Source           string
 	SalesmanID       *int64
 	ChannelID        *int64
@@ -41,10 +47,12 @@ type institutionOrderInput struct {
 const insertInstitutionOrderSQL = `
 INSERT INTO billing_orders (order_no, tenant_id, order_type, items, total_amount, payable_amount,
        source, salesman_id, channel_id, price_list_version, status, reason, approved_by,
-       paid_amount, paid_at, confirmed_by, activated_at, activated_by)
+       paid_amount, paid_at, confirmed_by, activated_at, activated_by,
+       list_amount, discount_amount, gift_amount, policy_no, policy_reason)
 VALUES ($1, $2, $3, $4::jsonb, $5::numeric, $6::numeric,
         $7, $8, $9, $10, $11, $12, $13,
-        $14::numeric, $15, $16, CASE WHEN $17::bigint IS NULL THEN NULL ELSE NOW() END, $17)
+        $14::numeric, $15, $16, CASE WHEN $17::bigint IS NULL THEN NULL ELSE NOW() END, $17,
+        $18::numeric, $19::numeric, $20::numeric, $21, $22)
 RETURNING ` + orderColumns
 
 // InsertInstitutionOrderTx 写订单；order_no 撞号返回 ErrOrderNoExists 由 service 换号重试。
@@ -75,6 +83,15 @@ func (s *Store) InsertInstitutionOrderTx(ctx context.Context, tx pgx.Tx, input i
 		input.PaidAt,
 		input.ConfirmedBy,
 		input.ActivatedBy,
+		orderListAmount(CreateOrderInput{
+			OrderType:   input.OrderType,
+			TotalAmount: input.TotalAmount,
+			ListAmount:  input.ListAmount,
+		}).String(),
+		orderDiscountAmount(CreateOrderInput{DiscountAmount: input.DiscountAmount}).String(),
+		orderGiftAmount(CreateOrderInput{GiftAmount: input.GiftAmount}).String(),
+		input.PolicyNo,
+		input.PolicyReason,
 	).Scan)
 	if err != nil {
 		if isUniqueViolation(err) {
@@ -474,4 +491,34 @@ ON CONFLICT (tenant_id) DO UPDATE SET group_id = EXCLUDED.group_id, updated_at =
 		return fmt.Errorf("sync tenant feature assignment from plan: %w", err)
 	}
 	return nil
+}
+
+// TenantHasRole 判断机构是否有某个岗位（role_code）的在职员工。
+//
+// 同时兼容两代数据：institution_employee_roles（新权限体系）与 employees.role（历史列）。
+// 用于 P12「赢客只服务咨询师」的开通校验。
+func (s *Store) TenantHasRole(ctx context.Context, tenantID int64, roleCode string) (bool, error) {
+	roleCode = strings.ToLower(strings.TrimSpace(roleCode))
+	if tenantID <= 0 || roleCode == "" {
+		return false, nil
+	}
+	var exists bool
+	if err := s.pool.QueryRow(ctx, `
+SELECT EXISTS (
+    SELECT 1
+    FROM institution_employee_roles ier
+    JOIN employees e ON e.id = ier.employee_id
+    WHERE ier.tenant_id = $1
+      AND e.deleted_at IS NULL
+      AND lower(trim(COALESCE(ier.role_code, ''))) = $2
+) OR EXISTS (
+    SELECT 1
+    FROM employees e
+    WHERE e.tenant_id = $1
+      AND e.deleted_at IS NULL
+      AND lower(trim(COALESCE(e.role, ''))) = $2
+)`, tenantID, roleCode).Scan(&exists); err != nil {
+		return false, fmt.Errorf("check tenant role %s: %w", roleCode, err)
+	}
+	return exists, nil
 }

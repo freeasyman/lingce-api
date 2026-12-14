@@ -3,6 +3,7 @@ package billing
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 )
@@ -171,8 +172,9 @@ func orderCatalogFixture() []CatalogItem {
 			ProductName:    "听写病历",
 			Edition:        EditionStandard,
 			PriceVersion:   "2026",
+			IsActive:       true,
 			AnnualPrice:    Decimal("21600.00"),
-			Quotas:         Quantities(`{"record":2500,"round":5000,"hour":400}`),
+			Quotas:         Quantities(`{"record":2500,"person":5000,"hour":400}`),
 			IncrementPrice: Decimal("2500.00"),
 			Increments:     Quantities(`{"record":500}`),
 		},
@@ -181,6 +183,7 @@ func orderCatalogFixture() []CatalogItem {
 			ProductName:    "赢客专家",
 			Edition:        EditionStandard,
 			PriceVersion:   "2026",
+			IsActive:       true,
 			AnnualPrice:    Decimal("12600.00"),
 			Quotas:         Quantities(`{"hour":400}`),
 			IncrementPrice: Decimal("1500.00"),
@@ -191,8 +194,9 @@ func orderCatalogFixture() []CatalogItem {
 			ProductName:    "听写病历",
 			Edition:        EditionTrial,
 			PriceVersion:   "2026",
+			IsActive:       true,
 			AnnualPrice:    Decimal("0.00"),
-			Quotas:         Quantities(`{"record":48,"round":96,"hour":8}`),
+			Quotas:         Quantities(`{"record":48,"person":96,"hour":8}`),
 			IncrementPrice: Decimal("0.00"),
 			Increments:     Quantities(`{}`),
 		},
@@ -242,7 +246,7 @@ func TestCreateOrderComputesTotalAndRetriesOrderNo(t *testing.T) {
 				ProductCode: "tingxie",
 				Edition:     "standard",
 				QuotaType:   "official",
-				Quotas:      QuantityInputs{"record": Decimal("2500"), "round": Decimal("5000"), "hour": Decimal("400")},
+				Quotas:      QuantityInputs{"record": Decimal("2500"), "person": Decimal("5000"), "hour": Decimal("400")},
 			},
 			{
 				ProductCode: " yingke ",
@@ -288,50 +292,29 @@ func TestCreateOrderComputesTotalAndRetriesOrderNo(t *testing.T) {
 	}
 }
 
-func TestCreateOrderForcesGiftAmountsToZero(t *testing.T) {
+// TestCreateOrderRejectsGift 校验：录单不再接受赠送单，赠量必须走审批流。
+func TestCreateOrderRejectsGift(t *testing.T) {
 	repo := &fakeRepository{catalogItems: orderCatalogFixture()}
 	service := newOrderTestService(repo)
 
-	order, err := service.CreateOrder(context.Background(), CreateOrderRequest{
+	_, err := service.CreateOrder(context.Background(), CreateOrderRequest{
 		TenantID:  9,
 		OrderType: " gift ",
-		Reason:    " 老板同意补 500 份 ",
+		Reason:    "老板同意补 500 份",
 		Items: []CreateOrderItem{{
 			ProductCode: "tingxie",
 			Edition:     "standard",
 			Quotas:      QuantityInputs{"record": Decimal("500")},
 		}},
 	})
-	if err != nil {
-		t.Fatalf("CreateOrder returned error: %v", err)
+	if err == nil {
+		t.Fatal("录单赠送应被拒绝")
 	}
-	if order.TotalAmount != Decimal("0.00") || order.PayableAmount != Decimal("0.00") {
-		t.Fatalf("gift order amounts must be forced to 0, got total=%s payable=%s", order.TotalAmount, order.PayableAmount)
+	if !strings.Contains(err.Error(), "赠量审批流") {
+		t.Fatalf("错误提示应指向赠量审批流，实际 %v", err)
 	}
-	// E1 起赠送行金额改写为"包数 × increment_price"（500 份 = 1 个增量包 × 2500 元），
-	// 不再沿用年价；总额仍强制为 0。
-	if len(order.Items) != 1 || order.Items[0].Price != Decimal("2500.00") {
-		t.Fatalf("gift item should keep its equivalent price (1 pack × 2500.00), got %+v", order.Items)
-	}
-	if order.Reason != "老板同意补 500 份" {
-		t.Fatalf("reason not trimmed: %q", order.Reason)
-	}
-	if repo.insertOrderCalls != 1 {
-		t.Fatalf("expected 1 insert, got %d", repo.insertOrderCalls)
-	}
-
-	_, err = service.CreateOrder(context.Background(), CreateOrderRequest{
-		TenantID:  9,
-		OrderType: OrderTypeGift,
-		Items: []CreateOrderItem{{
-			ProductCode: "tingxie",
-			Edition:     "standard",
-			Quotas:      QuantityInputs{"record": Decimal("500")},
-		}},
-	})
-	assertValidationError(t, err)
-	if repo.insertOrderCalls != 1 {
-		t.Fatalf("gift without reason must not be inserted, insert calls = %d", repo.insertOrderCalls)
+	if repo.insertOrderCalls != 0 {
+		t.Fatalf("被拒绝的赠送单不应落库，实际插入 %d 次", repo.insertOrderCalls)
 	}
 }
 
@@ -536,7 +519,7 @@ func TestActivateOrderGrantsOnceAndReturnsEntitlements(t *testing.T) {
 					ProductCode: "tingxie",
 					Edition:     EditionStandard,
 					QuotaType:   QuotaTypeOfficial,
-					Quotas:      Quantities(`{"record":2500,"round":5000,"hour":400}`),
+					Quotas:      Quantities(`{"record":2500,"person":5000,"hour":400}`),
 					Price:       Decimal("21600.00"),
 				}},
 			},
@@ -585,7 +568,7 @@ func TestActivateOrderGrantsOnceAndReturnsEntitlements(t *testing.T) {
 	if len(repo.activateInput.AllowedStatuses) != 1 || repo.activateInput.AllowedStatuses[0] != OrderStatusSettled {
 		t.Fatalf("paid order should only activate from settled, got %v", repo.activateInput.AllowedStatuses)
 	}
-	wantUnits := []string{"hour", "record", "round"}
+	wantUnits := []string{"hour", "person", "record"}
 	if len(repo.grantedLines) != len(wantUnits) {
 		t.Fatalf("expected %d grant lines, got %d: %+v", len(wantUnits), len(repo.grantedLines), repo.grantedLines)
 	}
@@ -851,7 +834,7 @@ func TestOrderGrantLinesSortsAndValidates(t *testing.T) {
 			ProductCode: "tingxie",
 			Edition:     "standard",
 			QuotaType:   "official",
-			Quotas:      Quantities(`{"ROUND":5000,"record":2500,"hour":400}`),
+			Quotas:      Quantities(`{"SHOT":5000,"record":2500,"hour":400}`),
 		}},
 	}
 	lines, err := order.GrantLines()
@@ -861,7 +844,7 @@ func TestOrderGrantLinesSortsAndValidates(t *testing.T) {
 	if len(lines) != 3 {
 		t.Fatalf("expected 3 grant lines, got %d", len(lines))
 	}
-	want := []string{"hour", "record", "round"}
+	want := []string{"hour", "record", "shot"}
 	for index, unit := range want {
 		if lines[index].Unit != unit {
 			t.Fatalf("grant line %d unit = %q, want %q", index, lines[index].Unit, unit)

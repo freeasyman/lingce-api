@@ -14,12 +14,15 @@ import (
 const orderColumns = `id, order_no, tenant_id, order_type, COALESCE(items, '[]'::jsonb)::text,
        total_amount::text, payable_amount::text, source, salesman_id, channel_id, price_list_version,
        paid_amount::text, paid_at, confirmed_by, status, reason, approved_by,
-       activated_at, activated_by, created_at, updated_at`
+       activated_at, activated_by, created_at, updated_at,
+       list_amount::text, discount_amount::text, gift_amount::text, policy_no, policy_reason`
 
 const insertOrderSQL = `
 INSERT INTO billing_orders (order_no, tenant_id, order_type, items, total_amount, payable_amount,
-       source, salesman_id, channel_id, price_list_version, status, reason, approved_by)
-VALUES ($1, $2, $3, $4::jsonb, $5::numeric, $6::numeric, $7, $8, $9, $10, 'created', $11, $12)
+       source, salesman_id, channel_id, price_list_version, status, reason, approved_by,
+       list_amount, discount_amount, gift_amount, policy_no, policy_reason)
+VALUES ($1, $2, $3, $4::jsonb, $5::numeric, $6::numeric, $7, $8, $9, $10, 'created', $11, $12,
+        $13::numeric, $14::numeric, $15::numeric, $16, $17)
 RETURNING ` + orderColumns
 
 // InsertOrder 写入一笔 created 订单；order_no 唯一索引冲突返回 ErrOrderNoExists 由 service 换号重试。
@@ -45,6 +48,11 @@ func (s *Store) InsertOrder(ctx context.Context, input CreateOrderInput) (Order,
 		input.PriceListVersion,
 		input.Reason,
 		input.ApprovedBy,
+		orderListAmount(input).String(),
+		orderDiscountAmount(input).String(),
+		orderGiftAmount(input).String(),
+		input.PolicyNo,
+		input.PolicyReason,
 	).Scan)
 	if err != nil {
 		if isUniqueViolation(err) {
@@ -80,7 +88,9 @@ func (s *Store) ListOrders(ctx context.Context, query OrderQuery) ([]Order, int6
 		return nil, 0, fmt.Errorf("count billing orders: %w", err)
 	}
 
-	pageArgs := append(append(make([]any, 0, len(args)+2), args...), query.Offset(), int64(query.PageSize))
+	// SQL 是 LIMIT $N OFFSET $N+1，实参必须按「先 pageSize 后 offset」的顺序给，
+	// 否则第 1 页恒为 LIMIT 0、列表永远返回空（D-4）。
+	pageArgs := append(append(make([]any, 0, len(args)+2), args...), int64(query.PageSize), query.Offset())
 	pageSQL := fmt.Sprintf(`SELECT %s
 FROM billing_orders
 WHERE %s
@@ -383,11 +393,14 @@ func (s *Store) classifyOrderConflict(ctx context.Context, querier orderQuerier,
 // scanOrder 统一解析订单一行（列表、详情与事务内读回共用）。
 func scanOrder(scan func(dest ...any) error) (Order, error) {
 	var (
-		order   Order
-		items   string
-		total   string
-		payable string
-		paid    string
+		order    Order
+		items    string
+		total    string
+		payable  string
+		paid     string
+		list     string
+		discount string
+		gift     string
 	)
 	if err := scan(
 		&order.ID,
@@ -411,12 +424,20 @@ func scanOrder(scan func(dest ...any) error) (Order, error) {
 		&order.ActivatedBy,
 		&order.CreatedAt,
 		&order.UpdatedAt,
+		&list,
+		&discount,
+		&gift,
+		&order.PolicyNo,
+		&order.PolicyReason,
 	); err != nil {
 		return Order{}, err
 	}
 	order.TotalAmount = Decimal(total)
 	order.PayableAmount = Decimal(payable)
 	order.PaidAmount = Decimal(paid)
+	order.ListAmount = Decimal(list)
+	order.DiscountAmount = Decimal(discount)
+	order.GiftAmount = Decimal(gift)
 	order.Items = []OrderItem{}
 	if trimmed := strings.TrimSpace(items); trimmed != "" && trimmed != "[]" {
 		if err := json.Unmarshal([]byte(trimmed), &order.Items); err != nil {
@@ -427,4 +448,31 @@ func scanOrder(scan func(dest ...any) error) (Order, error) {
 		}
 	}
 	return order, nil
+}
+
+// orderListAmount 返回门市价：手工录单没显式给 list_amount 时按 total_amount 兜底。
+func orderListAmount(input CreateOrderInput) Decimal {
+	if strings.TrimSpace(string(input.ListAmount)) != "" {
+		return input.ListAmount
+	}
+	if input.OrderType == OrderTypeGift {
+		return "0"
+	}
+	return input.TotalAmount
+}
+
+// orderDiscountAmount 返回折扣额（空值按 0）。
+func orderDiscountAmount(input CreateOrderInput) Decimal {
+	if strings.TrimSpace(string(input.DiscountAmount)) == "" {
+		return "0"
+	}
+	return input.DiscountAmount
+}
+
+// orderGiftAmount 返回赠量等价金额（空值按 0）。
+func orderGiftAmount(input CreateOrderInput) Decimal {
+	if strings.TrimSpace(string(input.GiftAmount)) == "" {
+		return "0"
+	}
+	return input.GiftAmount
 }

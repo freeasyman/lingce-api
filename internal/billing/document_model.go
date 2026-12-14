@@ -115,6 +115,19 @@ func documentTypeOfKind(kind string) (string, error) {
 	return "", invalidf("kind 只能是 trial 或 formal")
 }
 
+// documentTypeForInstitution 以机构当前状态决定通知函类型（D-6）：
+//   - 试用期内（Mode=trial）→ 试用开通通知函；
+//   - 已转正 / 正式服务（Mode=formal）→ 服务开通确认函。
+//
+// 试用函只在试用期内生成：机构转正后再点「生成通知函」（无论前端传 trial 还是 formal），
+// 得到的都是正式开通函，且金额/产品行一律按正式口径；反过来，试用期内也不会凭空生成正式函。
+func documentTypeForInstitution(institution *Institution) string {
+	if institution != nil && normalizeEnum(institution.Mode) == AccountModeTrial {
+		return DocTypeTrialNotice
+	}
+	return DocTypeServiceConfirm
+}
+
 // documentTitleOf 返回文档标题（也是 PDF 大标题）。
 func documentTitleOf(docType string) string {
 	if docType == DocTypeTrialNotice {

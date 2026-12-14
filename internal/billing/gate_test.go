@@ -39,7 +39,7 @@ func TestSubscriptionGuardMapsPausedAndExpired(t *testing.T) {
 	}
 }
 
-// 三种客户侧拒绝的 (status, code, message) 必须完全固定。
+// 四种客户侧拒绝的 (status, code, message) 必须完全固定。
 func TestGateRejectionCustomerMessages(t *testing.T) {
 	insufficient := &InsufficientEntitlementError{Unit: "hour", Current: 1, Required: 2, Shortfall: 1}
 	cases := []struct {
@@ -49,6 +49,10 @@ func TestGateRejectionCustomerMessages(t *testing.T) {
 		code    string
 		message string
 	}{
+		{
+			name: "not_opened", err: fmt.Errorf("gate: %w", ErrProductNotOpened),
+			status: http.StatusForbidden, code: CodeProductNotOpened, message: MessageProductNotOpened,
+		},
 		{
 			name: "expired", err: fmt.Errorf("check quota: %w", ErrSubscriptionExpired),
 			status: http.StatusConflict, code: CodeSubscriptionExpired, message: MessageSubscriptionExpired,
@@ -90,6 +94,7 @@ func TestGateRejectionCustomerMessages(t *testing.T) {
 // 客户口径文案不能出现「运营」这类内部称呼；三种拒绝都必须带对客可执行的指引。
 func TestCustomerGateMessagesAreCustomerFacing(t *testing.T) {
 	messages := map[string]string{
+		"not_opened":   MessageProductNotOpened,
 		"expired":      MessageSubscriptionExpired,
 		"paused":       MessageSubscriptionPaused,
 		"insufficient": MessageInsufficientEntitlement,
@@ -97,6 +102,12 @@ func TestCustomerGateMessagesAreCustomerFacing(t *testing.T) {
 	for name, message := range messages {
 		if strings.Contains(message, "运营") {
 			t.Fatalf("%s 文案含内部称呼: %q", name, message)
+		}
+		if name == "not_opened" {
+			if !strings.Contains(message, "顾问") {
+				t.Fatalf("未开通报文应引导联系顾问: %q", message)
+			}
+			continue
 		}
 		if name == "insufficient" {
 			if !strings.Contains(message, "客服") {
@@ -119,6 +130,7 @@ func TestInternalBillingErrorUsesCustomerGate(t *testing.T) {
 		code    string
 		message string
 	}{
+		{name: "not_opened", err: ErrProductNotOpened, status: http.StatusForbidden, code: CodeProductNotOpened, message: MessageProductNotOpened},
 		{name: "expired", err: ErrSubscriptionExpired, status: http.StatusConflict, code: CodeSubscriptionExpired, message: MessageSubscriptionExpired},
 		{name: "paused", err: ErrSubscriptionPaused, status: http.StatusConflict, code: CodeSubscriptionPaused, message: MessageSubscriptionPaused},
 		{

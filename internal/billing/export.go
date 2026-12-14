@@ -33,6 +33,8 @@ var ledgerCSVHeader = []string{
 	"product_code",
 	"product_name",
 	"unit",
+	"unit_label",
+	"unit_generation",
 	"type",
 	"amount",
 	"source",
@@ -44,17 +46,22 @@ var ledgerCSVHeader = []string{
 
 // LedgerExportRow 是导出的一行流水：流水字段 + 价目表里的产品名（流水表本身不存产品名）。
 type LedgerExportRow struct {
-	TenantID      int64
-	ProductCode   string
-	ProductName   string
-	Unit          string
-	Type          string
-	Amount        Decimal
-	Source        string
-	Reason        string
-	LinkedOrderID *int64
-	Operator      string
-	CreatedAt     time.Time
+	TenantID    int64
+	ProductCode string
+	ProductName string
+	Unit        string
+	// UnitLabel 是「产品 + 单位」的人话文案（导出时按产品补，流水表只存单位键）。
+	UnitLabel string
+	// UnitGeneration 是单位代际：legacy（hour / round / prompt 与旧口径单位）/
+	// current（2027 新单位）。财务按 (product, unit, generation) 汇总，hour 与 person 不可相加。
+	UnitGeneration string
+	Type           string
+	Amount         Decimal
+	Source         string
+	Reason         string
+	LinkedOrderID  *int64
+	Operator       string
+	CreatedAt      time.Time
 }
 
 // LedgerExport 是导出结果：下载文件名 + 待写出的行。
@@ -86,6 +93,12 @@ func (s *Service) ExportLedger(ctx context.Context, query LedgerQuery) (*LedgerE
 	if rows == nil {
 		rows = []LedgerExportRow{}
 	}
+	// 单位文案与代际在导出时补：流水表只存 unit 键，产品维度只在导出这一层展开，
+	// 不要求每次扣量都把文案写进流水（历史行也能立刻拿到正确标签）。
+	for index := range rows {
+		rows[index].UnitLabel = ledgerUnitLabel(rows[index].ProductCode, rows[index].Unit)
+		rows[index].UnitGeneration = unitGenerationOf(rows[index].ProductCode, rows[index].Unit)
+	}
 	return &LedgerExport{
 		Filename: fmt.Sprintf("entitlement-ledger-%d-%s.csv", query.TenantID, s.clock().Format("20060102")),
 		Rows:     rows,
@@ -111,16 +124,18 @@ func writeLedgerCSV(w io.Writer, rows []LedgerExportRow) error {
 		record[1] = row.ProductCode
 		record[2] = row.ProductName
 		record[3] = row.Unit
-		record[4] = row.Type
-		record[5] = row.Amount.String()
-		record[6] = row.Source
-		record[7] = row.Reason
-		record[8] = ""
+		record[4] = row.UnitLabel
+		record[5] = row.UnitGeneration
+		record[6] = row.Type
+		record[7] = row.Amount.String()
+		record[8] = row.Source
+		record[9] = row.Reason
+		record[10] = ""
 		if row.LinkedOrderID != nil {
-			record[8] = strconv.FormatInt(*row.LinkedOrderID, 10)
+			record[10] = strconv.FormatInt(*row.LinkedOrderID, 10)
 		}
-		record[9] = row.Operator
-		record[10] = row.CreatedAt.UTC().Format(ledgerCSVTimeLayout)
+		record[11] = row.Operator
+		record[12] = row.CreatedAt.UTC().Format(ledgerCSVTimeLayout)
 		if err := writer.Write(record); err != nil {
 			return fmt.Errorf("write csv row: %w", err)
 		}
@@ -130,4 +145,53 @@ func writeLedgerCSV(w io.Writer, rows []LedgerExportRow) error {
 		return fmt.Errorf("flush csv: %w", err)
 	}
 	return nil
+}
+
+// 单位代际（C13）。用「产品当前单位表 + 单位键」判定，不使用流水时间：
+//   - 产品有登记（documentUnitOrder）时，登记内的单位是 current，登记外的是 legacy
+//     （例如听写旧的 record 份数、获客折算后残留的 person 死额度）；
+//   - 产品未登记时，退休单位（hour/round/prompt）为 legacy，新单位为 current。
+//
+// 注意：客户总监（kehu）的 hour 仍在其产品单位表里，因此标 current——它还是
+// 在售口径，不是「历史只读」。hour 与 person 不可相加的口径由 unit_generation
+// 与 product_code 两列共同保证。
+func unitGenerationOf(productCode, unit string) string {
+	productCode = normalizeEnum(productCode)
+	unit = normalizeEnum(unit)
+	if units, ok := documentUnitOrder[productCode]; ok {
+		for _, current := range units {
+			if normalizeEnum(current) == unit {
+				return "current"
+			}
+		}
+		return "legacy"
+	}
+	switch unit {
+	case UnitHour, "round", "prompt":
+		return "legacy"
+	default:
+		return "current"
+	}
+}
+
+// ledgerLegacyUnitLabels 是历史单位在台账里的兜底文案（退出定价的单位不再进
+// documentUnitLabels，但导出必须让人看得懂旧行）。
+var ledgerLegacyUnitLabels = map[string]string{
+	"hour":   "小时",
+	"person": "人次",
+	"record": "份/篇（旧口径）",
+	"round":  "轮（旧口径）",
+	"prompt": "题次（旧口径）",
+}
+
+// ledgerUnitLabel 返回台账里的单位人话文案：current 单位用产品专属文案，
+// legacy 单位用历史兜底文案（避免把旧 `record=份病历` 写成 `篇文章`）。
+func ledgerUnitLabel(productCode, unit string) string {
+	unit = normalizeEnum(unit)
+	if unitGenerationOf(productCode, unit) == "legacy" {
+		if label, ok := ledgerLegacyUnitLabels[unit]; ok {
+			return label
+		}
+	}
+	return documentUnitLabel(normalizeEnum(productCode), unit)
 }

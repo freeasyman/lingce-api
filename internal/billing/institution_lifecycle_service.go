@@ -250,6 +250,12 @@ func (s *InstitutionService) CorrectEntitlement(ctx context.Context, tenantID in
 	if err != nil {
 		return nil, invalidf("调整数量 %s", err)
 	}
+	// 调额度只认产品当前价目的单位：价目里没有的单位（旧口径遗留）不提供调整入口，
+	// 也就没有「旧单位分支」需要维护。客户总监（kehu）的价目里仍有 hour，照常可调。
+	if !product.hasUnit(req.Unit) {
+		return nil, invalidf("产品 %s 的当前价目里没有单位 %s；可调整的单位：%s",
+			req.ProductCode, UnitLabel(req.Unit), strings.Join(product.unitKeys(), "/"))
+	}
 	packCents, needsApproval := correctionNeedsApproval(product, req.Unit, amountCents)
 	if needsApproval && req.Approver == "" {
 		return nil, invalidf("本次调整达到 1 个增量包（%s %s），请填审批人",

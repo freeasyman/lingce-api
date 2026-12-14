@@ -110,7 +110,7 @@ CREATE TABLE product_entitlements (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     CONSTRAINT product_entitlements_tenant_check CHECK (tenant_id > 0),
-    CONSTRAINT product_entitlements_unit_check CHECK (unit IN ('hour','record','round','shot','prompt','person')),
+    CONSTRAINT product_entitlements_unit_check CHECK (unit IN ('hour','record','round','shot','prompt','person','video_script')),
     CONSTRAINT product_entitlements_quota_type_check CHECK (quota_type IN ('official','trial')),
     CONSTRAINT product_entitlements_status_check CHECK (status IN ('active','paused','expired','cleared'))
 );
@@ -157,6 +157,11 @@ CREATE TABLE billing_orders (
     activated_by BIGINT,
     reason TEXT NOT NULL DEFAULT '',
     approved_by BIGINT,
+    list_amount NUMERIC(12,2) NOT NULL DEFAULT 0,
+    discount_amount NUMERIC(12,2) NOT NULL DEFAULT 0,
+    gift_amount NUMERIC(12,2) NOT NULL DEFAULT 0,
+    policy_no VARCHAR(64) NOT NULL DEFAULT '',
+    policy_reason TEXT NOT NULL DEFAULT '',
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     CONSTRAINT billing_orders_tenant_check CHECK (tenant_id > 0),

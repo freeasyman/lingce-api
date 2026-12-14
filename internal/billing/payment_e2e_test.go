@@ -33,7 +33,9 @@ func (e *billingTestEnv) activateFormalUnpaid(tenantID int64, productCode string
 	if _, err := e.svc.ActivateFormal(e.ctx, tenantID, billing.FormalActivationRequest{
 		ProductCodes: []string{productCode},
 		EndDate:      endDate,
-		Payment:      billing.ActivationPayment{Mode: "unpaid"},
+		// 测试机构没有咨询师岗位；P12 的生产口径默认拒绝开通赢客。
+		AllowNoConsultant: true,
+		Payment:           billing.ActivationPayment{Mode: "unpaid"},
 	}, e.adminID); err != nil {
 		e.t.Fatalf("正式开通（挂账）失败: %v", err)
 	}
@@ -68,14 +70,14 @@ func TestBillingPaymentAllocation(t *testing.T) {
 	channelName, salesName := env.seedChannelWithSales("收款")
 	tenantA := env.createInstitution("收款测试门诊A", "口腔", []string{"口腔科"}, channelName, salesName)
 	tenantB := env.createInstitution("收款测试门诊B", "眼科", []string{"眼科"}, channelName, salesName)
-	env.activateFormalUnpaid(tenantA.ID, "yingke") // 12600
-	env.activateFormalUnpaid(tenantB.ID, "yingke") // 12600
+	env.activateFormalUnpaid(tenantA.ID, "yingke") // 6000（2027 门市价）
+	env.activateFormalUnpaid(tenantB.ID, "yingke") // 6000
 
 	orderA := env.firstOrderID(tenantA.ID)
 	orderB := env.firstOrderID(tenantB.ID)
 	today := time.Now().Format("2006-01-02")
 
-	// 一笔收款 20000 同时核销两个租户的订单：A 全收 12600、B 部分收 5000。
+	// 一笔收款 20000 同时核销两个租户的订单：A 全收 6000、B 部分收 5000。
 	result, err := env.svc.CreatePayment(ctx, billing.CreatePaymentRequest{
 		PayerName:  "测试付款方",
 		Amount:     "20000",
@@ -83,7 +85,7 @@ func TestBillingPaymentAllocation(t *testing.T) {
 		Method:     "对公转账",
 		Note:       "跨租户核销",
 		Allocations: []billing.PaymentAllocationInput{
-			{OrderID: orderA, Amount: "12600"},
+			{OrderID: orderA, Amount: "6000"},
 			{OrderID: orderB, Amount: "5000"},
 		},
 	}, env.adminID)
@@ -94,11 +96,11 @@ func TestBillingPaymentAllocation(t *testing.T) {
 	if len(result.Allocations) != 2 {
 		t.Fatalf("应有 2 条核销明细，实际 %d", len(result.Allocations))
 	}
-	if money(string(result.Payment.Amount)) != "20000.00" || money(string(result.Payment.Settled)) != "17600.00" {
+	if money(string(result.Payment.Amount)) != "20000.00" || money(string(result.Payment.Settled)) != "11000.00" {
 		t.Fatalf("收款单金额/已核销不对: amount=%s settled=%s", result.Payment.Amount, result.Payment.Settled)
 	}
-	if money(string(result.UnallocatedBalance)) != "2400.00" {
-		t.Fatalf("未核销余额应为 2400，实际 %s", result.UnallocatedBalance)
+	if money(string(result.UnallocatedBalance)) != "9000.00" {
+		t.Fatalf("未核销余额应为 9000，实际 %s", result.UnallocatedBalance)
 	}
 	if result.Payment.State != "部分核销" || result.Payment.Status != billing.PaymentStatusPartial {
 		t.Fatalf("收款单状态不对: state=%s status=%s", result.Payment.State, result.Payment.Status)
@@ -106,7 +108,7 @@ func TestBillingPaymentAllocation(t *testing.T) {
 
 	paidA, statusA := env.orderPaymentState(orderA)
 	paidB, statusB := env.orderPaymentState(orderB)
-	if paidA != "12600.00" || statusA != billing.OrderStatusSettled {
+	if paidA != "6000.00" || statusA != billing.OrderStatusSettled {
 		t.Fatalf("A 订单应收满：paid=%s status=%s", paidA, statusA)
 	}
 	if paidB != "5000.00" || statusB != billing.OrderStatusPaid {
@@ -125,7 +127,7 @@ SELECT count(*) FROM billing_payment_allocations WHERE payment_id = $1`, result.
 	// 重复核销幂等：同一笔收款、同样金额再提交一次，不重复加已收。
 	repeat, err := env.svc.AllocatePayment(ctx, result.Payment.ID, billing.CreatePaymentRequest{
 		Allocations: []billing.PaymentAllocationInput{
-			{OrderID: orderA, Amount: "12600"},
+			{OrderID: orderA, Amount: "6000"},
 			{OrderID: orderB, Amount: "5000"},
 		},
 	}, env.adminID)
@@ -138,11 +140,11 @@ SELECT count(*) FROM billing_payment_allocations WHERE payment_id = $1`, result.
 	if paidB, _ := env.orderPaymentState(orderB); paidB != "5000.00" {
 		t.Fatalf("重复核销不应重复加已收，实际 %s", paidB)
 	}
-	if money(string(repeat.Payment.Settled)) != "17600.00" {
+	if money(string(repeat.Payment.Settled)) != "11000.00" {
 		t.Fatalf("重复核销后已核销不应变化，实际 %s", repeat.Payment.Settled)
 	}
 
-	// 核销金额不能超过应收：B 还剩 7600，用一张新收款单核销 20000 会被拒绝。
+	// 核销金额不能超过应收：B 还剩 1000，用一张新收款单核销 20000 会被拒绝。
 	over, err := env.svc.CreatePayment(ctx, billing.CreatePaymentRequest{
 		Amount:     "20000",
 		ReceivedOn: today,
@@ -172,11 +174,11 @@ SELECT count(*) FROM billing_payment_allocations WHERE payment_id = $1`, result.
 			continue
 		}
 		found = true
-		if money(string(item.Amount)) != "20000.00" || money(string(item.Settled)) != "17600.00" {
+		if money(string(item.Amount)) != "20000.00" || money(string(item.Settled)) != "11000.00" {
 			t.Fatalf("收款单列表金额不对: %+v", item)
 		}
-		if money(string(item.ReceivableTotal)) != "25200.00" {
-			t.Fatalf("应收合计应为 25200（12600+12600），实际 %s", item.ReceivableTotal)
+		if money(string(item.ReceivableTotal)) != "12000.00" {
+			t.Fatalf("应收合计应为 12000（6000+6000），实际 %s", item.ReceivableTotal)
 		}
 		if item.State != "部分核销" {
 			t.Fatalf("收款单展示状态不对: %s", item.State)

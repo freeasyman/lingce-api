@@ -82,18 +82,19 @@ func TestBatch3InvoiceRulesAndListing(t *testing.T) {
 		t.Fatalf("超应收错误提示不对: %v", err)
 	}
 
-	// 2. 第一张 10000，第二张 5000 会超过 12600，改为 2600 正好开满。
-	first, err := env.svc.CreateInvoice(env.ctx, invoiceRequest(institution.ID, orderID, "10000", ""), env.adminID)
+	// 2. 赢客 2027 门市价 6,000：第一张 4,000，第二张 2,500 会超过 6,000，
+	// 改为 2,000 正好开满。
+	first, err := env.svc.CreateInvoice(env.ctx, invoiceRequest(institution.ID, orderID, "4000", ""), env.adminID)
 	if err != nil {
 		t.Fatalf("创建第一张发票失败: %v", err)
 	}
 	if first.Status != billing.InvoiceStatusApplied || first.InvoiceNo != "" {
 		t.Fatalf("新建发票状态应为 applied 且无号: %+v", first)
 	}
-	if _, err := env.svc.CreateInvoice(env.ctx, invoiceRequest(institution.ID, orderID, "5000", ""), env.adminID); err == nil {
+	if _, err := env.svc.CreateInvoice(env.ctx, invoiceRequest(institution.ID, orderID, "2500", ""), env.adminID); err == nil {
 		t.Fatal("累计开票超过应收应被拒绝")
 	}
-	second, err := env.svc.CreateInvoice(env.ctx, invoiceRequest(institution.ID, orderID, "2600", ""), env.adminID)
+	second, err := env.svc.CreateInvoice(env.ctx, invoiceRequest(institution.ID, orderID, "2000", ""), env.adminID)
 	if err != nil {
 		t.Fatalf("创建第二张发票失败: %v", err)
 	}
@@ -145,7 +146,7 @@ func TestBatch3InvoiceRulesAndListing(t *testing.T) {
 		t.Fatalf("重复发票号错误应为 ErrInvoiceNoExists，实际 %v", err)
 	}
 
-	// 6. 作废第二张后释放额度：可以再开 2600。
+	// 6. 作废第二张后释放额度：可以再开 2,000。
 	voided, err := env.svc.VoidInvoice(env.ctx, second.ID, billing.VoidInvoiceRequest{Note: "抬头开错"}, env.adminID)
 	if err != nil {
 		t.Fatalf("作废发票失败: %v", err)
@@ -156,7 +157,7 @@ func TestBatch3InvoiceRulesAndListing(t *testing.T) {
 	if again, err := env.svc.VoidInvoice(env.ctx, second.ID, billing.VoidInvoiceRequest{}, env.adminID); err != nil || again.Status != billing.InvoiceStatusVoided {
 		t.Fatalf("重复作废应幂等: %+v err=%v", again, err)
 	}
-	replacement, err := env.svc.CreateInvoice(env.ctx, invoiceRequest(institution.ID, orderID, "2600", ""), env.adminID)
+	replacement, err := env.svc.CreateInvoice(env.ctx, invoiceRequest(institution.ID, orderID, "2000", ""), env.adminID)
 	if err != nil {
 		t.Fatalf("作废释放额度后应能重开: %v", err)
 	}
@@ -228,7 +229,7 @@ func TestBatch3FinanceExportContent(t *testing.T) {
 	orderID := env.firstOrderID(institution.ID)
 	today := time.Now().Format("2006-01-02")
 
-	invoice, err := env.svc.CreateInvoice(env.ctx, invoiceRequest(institution.ID, orderID, "12600", ""), env.adminID)
+	invoice, err := env.svc.CreateInvoice(env.ctx, invoiceRequest(institution.ID, orderID, "6000", ""), env.adminID)
 	if err != nil {
 		t.Fatalf("创建导出发票失败: %v", err)
 	}
@@ -237,12 +238,12 @@ func TestBatch3FinanceExportContent(t *testing.T) {
 	}
 	payment, err := env.svc.CreatePayment(env.ctx, billing.CreatePaymentRequest{
 		PayerName:  "导出测试付款方",
-		Amount:     "12600",
+		Amount:     "6000",
 		ReceivedOn: today,
 		Method:     "对公转账",
 		VoucherNo:  "V-B3-" + env.suffix,
 		Allocations: []billing.PaymentAllocationInput{
-			{OrderID: orderID, Amount: "12600"},
+			{OrderID: orderID, Amount: "6000"},
 		},
 	}, env.adminID)
 	if err != nil {
@@ -341,11 +342,13 @@ VALUES ($1, '批次三测试产品', 'standard', '2026', 1000, '{"hour":10}'::js
 
 	today := time.Now().Format("2006-01-02")
 	item, err := env.svc.CreateCatalogVersionWithApproval(ctx, billing.CreateCatalogVersionV2Request{
-		ProductCode:    productCode,
-		Unit:           "hour",
-		AnnualPrice:    "1200",
-		IncrementPrice: "150",
-		IncrementSize:  "7",
+		ProductCode: productCode,
+		Unit:        "hour",
+		AnnualPrice: "1200",
+		// 2027 口径校验「增量包单价 ≥ 订阅单价」：基础量 10 → 订阅单价 120/单位，
+		// 包规格 5 → 包价需 ≥ 600，这里取 500 会失败，所以用 600。
+		IncrementPrice: "600",
+		IncrementSize:  "5",
 		EffectiveFrom:  today,
 		Approver:       "王院长",
 		Reason:         "年度成本调整",
@@ -359,7 +362,7 @@ VALUES ($1, '批次三测试产品', 'standard', '2026', 1000, '{"hour":10}'::js
 	if !strings.Contains(item.Quotas.String(), `"hour"`) || !strings.Contains(item.Quotas.String(), "10") {
 		t.Fatalf("新版本应沿用原额度，实际 %s", item.Quotas.String())
 	}
-	if !strings.Contains(item.Increments.String(), `"hour"`) || !strings.Contains(item.Increments.String(), "7") {
+	if !strings.Contains(item.Increments.String(), `"hour"`) || !strings.Contains(item.Increments.String(), "5") {
 		t.Fatalf("新版本增量包规格不对: %s", item.Increments.String())
 	}
 
@@ -379,7 +382,7 @@ VALUES ($1, '批次三测试产品', 'standard', '2026', 1000, '{"hour":10}'::js
 		ProductCode:    productCode,
 		Unit:           "hour",
 		AnnualPrice:    "1400",
-		IncrementPrice: "170",
+		IncrementPrice: "1200",
 		IncrementSize:  "8",
 		EffectiveFrom:  tomorrow,
 		Approver:       "王院长",
@@ -417,7 +420,7 @@ SELECT count(*) FROM system_action_logs WHERE action_code = 'billing.catalog.ver
 	// 审批人/原因缺失在 service 层直接拒绝，不落库。
 	if _, err := env.svc.CreateCatalogVersionWithApproval(ctx, billing.CreateCatalogVersionV2Request{
 		ProductCode: productCode, Unit: "hour", AnnualPrice: "1500",
-		IncrementPrice: "180", IncrementSize: "9", EffectiveFrom: today,
+		IncrementPrice: "1000", IncrementSize: "9", EffectiveFrom: today,
 	}, env.adminID); err == nil {
 		t.Fatal("缺少审批人/原因应被拒绝")
 	}
@@ -429,11 +432,11 @@ func TestBatch3CorrectionIdempotencyAndChangeLog(t *testing.T) {
 	institution := activateLifecycleInstitution(t, env)
 	tenantID := institution.ID
 
-	_, _, balanceBefore, _ := entitlementSnapshot(t, env, tenantID, "yingke", "hour")
+	_, _, balanceBefore, _ := entitlementSnapshot(t, env, tenantID, "yingke", "person")
 	key := "b3-correction-" + env.suffix
 	request := billing.EntitlementCorrectionRequest{
 		ProductCode:    "yingke",
-		Unit:           "hour",
+		Unit:           "person",
 		Amount:         "5",
 		Reason:         "第3批幂等测试",
 		IdempotencyKey: key,
@@ -444,7 +447,7 @@ func TestBatch3CorrectionIdempotencyAndChangeLog(t *testing.T) {
 	if _, err := env.svc.CorrectEntitlement(env.ctx, tenantID, request, env.adminID); err != nil {
 		t.Fatalf("重复调额度（同幂等键）应成功: %v", err)
 	}
-	_, _, balanceAfter, _ := entitlementSnapshot(t, env, tenantID, "yingke", "hour")
+	_, _, balanceAfter, _ := entitlementSnapshot(t, env, tenantID, "yingke", "person")
 	if balanceAfter != addMoney(balanceBefore, "5") {
 		t.Fatalf("重复提交不应重复加额度：before=%s after=%s", balanceBefore, balanceAfter)
 	}

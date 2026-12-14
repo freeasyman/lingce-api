@@ -114,12 +114,12 @@ func (f *smokeFlow) run() {
 	f.section("录单：单独品订单（tingxie standard，hour 10 / record 5）")
 	paidOrder := f.createOrder(billing.OrderTypeSingle, billing.EditionStandard, billing.QuotaTypeOfficial,
 		billing.QuantityInputs{"hour": "10", "record": "5"}, "")
-	f.expectOrder(paidOrder, billing.OrderStatusCreated, "21600", "21600")
+	f.expectOrder(paidOrder, billing.OrderStatusCreated, "16800", "16800")
 
 	// ---------- 2. 回款确认 ----------
-	f.section("回款确认：全款 21600")
-	settled := f.settle(paidOrder, "21600", 1)
-	f.expectOrder(settled, billing.OrderStatusSettled, "21600", "21600")
+	f.section("回款确认：全款 16800")
+	settled := f.settle(paidOrder, "16800", 1)
+	f.expectOrder(settled, billing.OrderStatusSettled, "16800", "16800")
 	if settled.PaidAt == nil {
 		t.Fatal("回款确认后 paid_at 为空")
 	}
@@ -207,7 +207,7 @@ func (f *smokeFlow) run() {
 	f.section("续费（mode=renew）：服务期顺延 + 结转上期未用完额度")
 	renewOrder := f.createOrder(billing.OrderTypeSingle, billing.EditionStandard, billing.QuotaTypeOfficial,
 		billing.QuantityInputs{"hour": "10", "record": "5"}, "")
-	f.settle(renewOrder, "21600", 1)
+	f.settle(renewOrder, "16800", 1)
 	beforeRenewExpired := expiredOn
 	renew1 := f.renew(renewOrder)
 	if renew1.ServicePeriod == nil || renew1.ServicePeriod.ExpiredOn == nil {
@@ -244,7 +244,7 @@ func (f *smokeFlow) run() {
 	f.section("续费（第二次）：旧结转 6 不再滚存，只结转本周期自己剩下的 10")
 	renewOrder2 := f.createOrder(billing.OrderTypeSingle, billing.EditionStandard, billing.QuotaTypeOfficial,
 		billing.QuantityInputs{"hour": "10", "record": "5"}, "")
-	f.settle(renewOrder2, "21600", 1)
+	f.settle(renewOrder2, "16800", 1)
 	renew2 := f.renew(renewOrder2)
 	if renew2.ServicePeriod == nil || renew2.ServicePeriod.ExpiredOn == nil {
 		t.Fatalf("第二次续费后服务期为空: %+v", renew2.ServicePeriod)
@@ -289,7 +289,7 @@ func (f *smokeFlow) run() {
 	setSubscriptionExpiredOn(f.t, f.ctx, f.pool, f.tenantID, "CURRENT_DATE - 31")
 	lateOrder := f.createOrder(billing.OrderTypeSingle, billing.EditionStandard, billing.QuotaTypeOfficial,
 		billing.QuantityInputs{"hour": "10", "record": "5"}, "")
-	f.settle(lateOrder, "21600", 1)
+	f.settle(lateOrder, "16800", 1)
 	late := f.renew(lateOrder)
 	if late.ServicePeriod == nil || late.ServicePeriod.ExpiredOn == nil {
 		t.Fatalf("脱期续费后服务期为空: %+v", late.ServicePeriod)
@@ -624,12 +624,33 @@ WHERE table_schema='public'
 	if tables != 4 {
 		t.Fatalf("计费 4 张表未全部建好（%d/4），请先跑 scripts/billing/setup-billing-test-db.sh", tables)
 	}
-	var catalogRows int
+	// 价目：2026 种子 12 行 + 2027 切换 10 行（5 产品 × 标准/试用；客户总监另案不换单位）。
+	var catalogRows, catalog2027Rows, unitDictRows, catalogUnitRows int
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM product_catalog`).Scan(&catalogRows); err != nil {
 		t.Fatalf("检查价目表失败: %v", err)
 	}
-	if catalogRows != 12 {
-		t.Fatalf("product_catalog 应有 12 行（6 产品 × 标准/试用），实际 %d", catalogRows)
+	if catalogRows < 22 {
+		t.Fatalf("product_catalog 应有 22 行（2026 的 12 行 + 2027 的 10 行），实际 %d", catalogRows)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM product_catalog WHERE price_version = '2027'`).
+		Scan(&catalog2027Rows); err != nil {
+		t.Fatalf("检查 2027 价目失败: %v", err)
+	}
+	if catalog2027Rows != 10 {
+		t.Fatalf("2027 价目应有 10 行（5 产品 × 标准/试用），实际 %d", catalog2027Rows)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM billing_unit_dict`).Scan(&unitDictRows); err != nil {
+		t.Fatalf("检查单位字典失败: %v", err)
+	}
+	if unitDictRows != 5 {
+		t.Fatalf("单位字典应正好 5 行（person/shot/record/video_script + 客户总监的 hour），实际 %d", unitDictRows)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM product_catalog_units WHERE price_version = '2027'`).
+		Scan(&catalogUnitRows); err != nil {
+		t.Fatalf("检查按单位价目失败: %v", err)
+	}
+	if catalogUnitRows < 14 {
+		t.Fatalf("2027 按单位价目应有 14 行（获客三件套 3 + 四产品各 1 + 试用 7），实际 %d", catalogUnitRows)
 	}
 }
 

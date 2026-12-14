@@ -19,8 +19,10 @@ import (
 // 产品档位、额度类型与流水类型枚举，与迁移 20261110_002 的 CHECK 约束保持一致。
 const (
 	EditionStandard = "standard"
-	EditionLight    = "light"
-	EditionTrial    = "trial"
+	// EditionLight 是历史遗留档位，从未启用（产品只有标准订阅，D4「无能力费名目」）。
+	// 保留常量仅为兼容历史价目行与 CHECK 约束，不要在新代码里使用。
+	EditionLight = "light"
+	EditionTrial = "trial"
 
 	QuotaTypeOfficial = "official"
 	QuotaTypeTrial    = "trial"
@@ -32,8 +34,14 @@ const (
 // Editions 是可写入价目表的档位集合。
 var Editions = []string{EditionStandard, EditionLight, EditionTrial}
 
-// Units 是额度与流水支持的计量单位集合。
-var Units = []string{"hour", "record", "round", "shot", "prompt", "person"}
+// Units 是额度与流水支持的可写计量单位集合。
+//
+// 2027 起只有四个单位对五产品生效：person / shot / record / video_script。
+// hour 只留给客户总监（kehu 另案仍按小时计费），它的价目表里仍然有 hour。
+//
+// round（轮质控）与 prompt（题次）已整体退休：代码里不再有它们的定义、校验与展示；
+// 它们只存在于历史额度行与历史流水的归档数据里，由迁移工具读取，不参与任何计算。
+var Units = []string{UnitPerson, UnitShot, UnitRecord, UnitVideoScript, UnitHour}
 
 // 流水分页默认值与上限（与接口约定一致：默认 50，上限 200）。
 const (
@@ -153,6 +161,11 @@ type CatalogItem struct {
 	IncrementPrice Decimal    `json:"increment_price"`
 	Increments     Quantities `json:"increments"`
 	IsActive       bool       `json:"is_active"`
+	// GateMode 是产品维度的计量口径（2027 起写入）：per_action / per_output。
+	// 2026 及以前的版本由迁移一次性转换为 per_output。
+	GateMode string `json:"gate_mode,omitempty"`
+	// PricingModel 是价目模型：legacy（单值增量价）/ per_unit（按单位定价）。
+	PricingModel string `json:"pricing_model,omitempty"`
 	// EffectiveFrom 是价目版本生效日；空串表示历史版本（立即生效）。
 	EffectiveFrom string `json:"effective_from,omitempty"`
 	Approver      string `json:"approver,omitempty"`
@@ -181,6 +194,8 @@ type CatalogVersionInput struct {
 	Quotas         Quantities
 	IncrementPrice Decimal
 	Increments     Quantities
+	GateMode       string
+	PricingModel   string
 	// EffectiveFrom 为空表示历史版本（立即生效）；改价接口传入审批后的生效日。
 	EffectiveFrom *time.Time
 	Approver      string
@@ -190,74 +205,7 @@ type CatalogVersionInput struct {
 // QuantityInputs 是"单位 → 数量"的入参映射，值可以是数字或数字字符串。
 type QuantityInputs map[string]Decimal
 
-// CreateCatalogRequest 是 POST /api/v1/ops/billing/catalog 的请求体。
-//
-// product_name 可选：不传时沿用同产品已有版本的名字（没有历史版本时退回 product_code），
-// 避免价目表新版本出现空产品名。
-type CreateCatalogRequest struct {
-	ProductCode    string         `json:"product_code"`
-	ProductName    string         `json:"product_name"`
-	Edition        string         `json:"edition"`
-	PriceVersion   string         `json:"price_version"`
-	AnnualPrice    Decimal        `json:"annual_price"`
-	Quotas         QuantityInputs `json:"quotas"`
-	IncrementPrice Decimal        `json:"increment_price"`
-	Increments     QuantityInputs `json:"increments"`
-}
-
-// Normalize 校验并归一化新增价目版本的入参。
-func (r CreateCatalogRequest) Normalize() (CatalogVersionInput, error) {
-	productCode := strings.TrimSpace(r.ProductCode)
-	if productCode == "" {
-		return CatalogVersionInput{}, invalidf("product_code is required")
-	}
-	if len(productCode) > 32 {
-		return CatalogVersionInput{}, invalidf("product_code must be at most 32 characters")
-	}
-	productName := strings.TrimSpace(r.ProductName)
-	if len(productName) > 64 {
-		return CatalogVersionInput{}, invalidf("product_name must be at most 64 characters")
-	}
-	edition := strings.ToLower(strings.TrimSpace(r.Edition))
-	if !IsValidEdition(edition) {
-		return CatalogVersionInput{}, invalidf("edition must be one of %s", strings.Join(Editions, "/"))
-	}
-	priceVersion := strings.TrimSpace(r.PriceVersion)
-	if priceVersion == "" {
-		return CatalogVersionInput{}, invalidf("price_version is required")
-	}
-	if len(priceVersion) > 32 {
-		return CatalogVersionInput{}, invalidf("price_version must be at most 32 characters")
-	}
-	annualPrice, err := normalizeAmount("annual_price", r.AnnualPrice, maxCatalogAmount)
-	if err != nil {
-		return CatalogVersionInput{}, err
-	}
-	incrementPrice, err := normalizeAmount("increment_price", r.IncrementPrice, maxCatalogAmount)
-	if err != nil {
-		return CatalogVersionInput{}, err
-	}
-	quotas, err := normalizeQuantities("quotas", r.Quotas)
-	if err != nil {
-		return CatalogVersionInput{}, err
-	}
-	increments, err := normalizeQuantities("increments", r.Increments)
-	if err != nil {
-		return CatalogVersionInput{}, err
-	}
-	return CatalogVersionInput{
-		ProductCode:    productCode,
-		ProductName:    productName,
-		Edition:        edition,
-		PriceVersion:   priceVersion,
-		AnnualPrice:    annualPrice,
-		Quotas:         quotas,
-		IncrementPrice: incrementPrice,
-		Increments:     increments,
-	}, nil
-}
-
-// normalizeAmount 校验金额/数量的取值范围，空值按 0 处理。
+// normalizeAmount 校验金额/数量文本：必须是普通十进制数字、非负、不超过上限。
 func normalizeAmount(field string, value Decimal, max float64) (Decimal, error) {
 	text := strings.TrimSpace(string(value))
 	if text == "" {

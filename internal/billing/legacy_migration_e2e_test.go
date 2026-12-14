@@ -88,9 +88,9 @@ func TestLegacyMigrationLifecycle(t *testing.T) {
 		t.Fatalf("读 tenants.valid_to 失败: %v", err)
 	}
 
-	// 3. 迁移 tingxie + yingke：95 天折算
-	//    tingxie: record 2500→651, round 5000→1301, hour 400→104
-	//    yingke:  hour 400→104
+	// 3. 迁移 tingxie + yingke：95 天折算（2027 口径，两个产品都是 person）
+	//    tingxie: 6000 人次接诊 × 95/365 = 1561.64 → 1562
+	//    yingke:  2000 人次成交分析 × 95/365 = 520.55 → 521
 	migrated, err := env.svc.MigrateLegacy(ctx, institution.ID, billing.MigrateLegacyRequest{
 		ProductCodes: []string{"tingxie", "yingke"},
 	}, env.adminID)
@@ -103,17 +103,11 @@ func TestLegacyMigrationLifecycle(t *testing.T) {
 	if migrated.Start != legacyStart || migrated.End != legacyEnd {
 		t.Fatalf("迁移后有效期应与旧系统一致: %s ~ %s（实际 %s ~ %s）", legacyStart, legacyEnd, migrated.Start, migrated.End)
 	}
-	if got := string(migrated.Products["tingxie"]["record"].Granted); got != "651.00" {
-		t.Fatalf("tingxie.record 应发 651（2500×95/365 四舍五入），实际 %s", got)
+	if got := string(migrated.Products["tingxie"]["person"].Granted); got != "1562.00" {
+		t.Fatalf("tingxie.person 应发 1562（6000×95/365 四舍五入），实际 %s", got)
 	}
-	if got := string(migrated.Products["tingxie"]["round"].Granted); got != "1301.00" {
-		t.Fatalf("tingxie.round 应发 1301（5000×95/365 四舍五入），实际 %s", got)
-	}
-	if got := string(migrated.Products["tingxie"]["hour"].Granted); got != "104.00" {
-		t.Fatalf("tingxie.hour 应发 104（400×95/365 四舍五入），实际 %s", got)
-	}
-	if got := string(migrated.Products["yingke"]["hour"].Granted); got != "104.00" {
-		t.Fatalf("yingke.hour 应发 104，实际 %s", got)
+	if got := string(migrated.Products["yingke"]["person"].Granted); got != "521.00" {
+		t.Fatalf("yingke.person 应发 521（2000×95/365 四舍五入），实际 %s", got)
 	}
 	if len(migrated.Receivables) != 0 {
 		t.Fatalf("迁移不建订单、不应有应收，实际 %+v", migrated.Receivables)
@@ -143,15 +137,15 @@ SELECT count(*) FROM entitlement_ledger
 WHERE tenant_id = $1 AND type = 'grant' AND source = 'legacy_migration'`, institution.ID).Scan(&ledgerCount); err != nil {
 		t.Fatalf("读迁移流水数失败: %v", err)
 	}
-	if ledgerCount != 4 {
-		t.Fatalf("迁移应写 4 条流水（tingxie 3 单位 + yingke 1 单位），实际 %d", ledgerCount)
+	if ledgerCount != 2 {
+		t.Fatalf("迁移应写 2 条流水（tingxie 1 单位 + yingke 1 单位），实际 %d", ledgerCount)
 	}
 	var keyExists bool
 	if err := env.pool.QueryRow(ctx, `
 SELECT EXISTS (
     SELECT 1 FROM entitlement_ledger
     WHERE tenant_id = $1 AND idempotency_key = $2
-)`, institution.ID, "legacy:"+itoa(institution.ID)+":tingxie:record").Scan(&keyExists); err != nil {
+)`, institution.ID, "legacy:"+itoa(institution.ID)+":tingxie:person").Scan(&keyExists); err != nil {
 		t.Fatalf("读幂等键失败: %v", err)
 	}
 	if !keyExists {
@@ -160,7 +154,7 @@ SELECT EXISTS (
 	var reason string
 	if err := env.pool.QueryRow(ctx, `
 SELECT reason FROM entitlement_ledger
-WHERE tenant_id = $1 AND idempotency_key = $2`, institution.ID, "legacy:"+itoa(institution.ID)+":tingxie:record").Scan(&reason); err != nil {
+WHERE tenant_id = $1 AND idempotency_key = $2`, institution.ID, "legacy:"+itoa(institution.ID)+":tingxie:person").Scan(&reason); err != nil {
 		t.Fatalf("读流水原因失败: %v", err)
 	}
 	if reason != "存量迁移（剩余 95 天）" {
@@ -169,7 +163,7 @@ WHERE tenant_id = $1 AND idempotency_key = $2`, institution.ID, "legacy:"+itoa(i
 	var entitlementUsed, entitlementPeriodEnd string
 	if err := env.pool.QueryRow(ctx, `
 SELECT used::text, to_char(period_end,'YYYY-MM-DD') FROM product_entitlements
-WHERE tenant_id = $1 AND product_code = 'tingxie' AND unit = 'record'
+WHERE tenant_id = $1 AND product_code = 'tingxie' AND unit = 'person'
   AND edition = 'standard' AND quota_type = 'official'`, institution.ID).Scan(&entitlementUsed, &entitlementPeriodEnd); err != nil {
 		t.Fatalf("读额度行失败: %v", err)
 	}
@@ -205,8 +199,8 @@ SELECT to_char(expired_on,'YYYY-MM-DD') FROM tenant_subscriptions WHERE tenant_i
 	if !strings.Contains(err.Error(), "该机构已完成迁移，如需增加产品请使用加产品") {
 		t.Fatalf("重复迁移的报错文案不对: %v", err)
 	}
-	if got := string(migrated.Products["tingxie"]["record"].Granted); got != "651.00" {
-		t.Fatalf("重复迁移不应重复加额度，tingxie.record 应为 651，实际 %s", got)
+	if got := string(migrated.Products["tingxie"]["person"].Granted); got != "1562.00" {
+		t.Fatalf("重复迁移不应重复加额度，tingxie.person 应为 1562，实际 %s", got)
 	}
 	var ledgerAfterRepeat int
 	if err := env.pool.QueryRow(ctx, `

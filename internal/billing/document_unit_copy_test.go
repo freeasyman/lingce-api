@@ -1,6 +1,7 @@
 package billing
 
-// 通知函额度单位文案的回归测试：小时类单位必须写清「是什么录音」。
+// 通知函额度单位文案的回归测试：五产品只有 2027 口径的单位，
+// 客户总监（kehu）的小时类单位必须写清「是什么录音」。
 //
 // 这份期望值与前端 packages/product-ui/src/quota-product-units.ts 的产品单位表
 // 保持一致；前端对应用例在 quota-product-units.test.ts。改文案时两边一起改。
@@ -12,12 +13,12 @@ import (
 
 func TestDocumentUnitLabelsSpeakRecordingType(t *testing.T) {
 	want := map[string]map[string]string{
-		"yingke":  {"hour": "小时接待录音"},
+		"yingke":  {"person": "人次成交分析"},
 		"kehu":    {"hour": "小时接诊录音", "shot": "张截图", "record": "次对话", "person": "人次"},
-		"suifang": {"hour": "小时接诊录音"},
-		"tingxie": {"record": "份病历", "round": "轮质控", "hour": "小时接诊录音"},
-		"hegui":   {"hour": "小时沟通录音"},
-		"huoke":   {"hour": "小时沟通录音", "prompt": "次AI问答", "record": "份脚本", "shot": "张图文"},
+		"suifang": {"person": "人次随访分析"},
+		"tingxie": {"person": "人次接诊"},
+		"hegui":   {"person": "人次合规检查"},
+		"huoke":   {"shot": "张图片", "record": "篇文章", "video_script": "条视频脚本"},
 	}
 	for code, units := range want {
 		for unit, label := range units {
