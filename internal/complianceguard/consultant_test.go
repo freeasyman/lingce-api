@@ -96,9 +96,12 @@ func TestConsultantFindingPassesRiskCandidateContract(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := parseFindingsForRuntime(string(raw), transcript, []string{"communication.misleading.exclusivity"}, "risk_candidate_v1")
+	got, dropped, err := parseFindingsForRuntime(string(raw), transcript, []string{"communication.misleading.exclusivity"}, "risk_candidate_v1")
 	if err != nil {
 		t.Fatalf("consultant finding rejected: %v", err)
+	}
+	if len(dropped) != 0 {
+		t.Fatalf("dropped = %d, want 0", len(dropped))
 	}
 	if len(got) != 1 {
 		t.Fatalf("findings = %d, want 1", len(got))

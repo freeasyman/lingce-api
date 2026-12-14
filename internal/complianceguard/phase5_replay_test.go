@@ -224,7 +224,7 @@ func TestPhase5RealReplay(t *testing.T) {
 			}
 			samples[i].Raw = out
 			runtimes[i].GatewayResponseJSON = string(raw)
-			samples[i].Findings, err = parseFindingsForRuntime(out.Content, samples[i].Request.CleanedTranscript, ruleCodes(rules), contract)
+			samples[i].Findings, _, err = parseFindingsForRuntime(out.Content, samples[i].Request.CleanedTranscript, ruleCodes(rules), contract)
 			if err != nil {
 				samples[i].Error = err.Error()
 			} else if len(samples[i].Findings) != samples[i].Expected {

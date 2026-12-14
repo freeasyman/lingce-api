@@ -661,14 +661,15 @@ func (s *Service) getOverview(ctx context.Context, tenantID int64, period *overv
 	start, end := period.args()
 
 	overview := &ComplianceOverview{
-		MonthlyTrend:    make([]MonthlyTrendPoint, 0, 4),
-		ByScene:         make([]OverviewBucket, 0),
-		ByDepartment:    make([]OverviewBucket, 0),
-		ByEmployee:      make([]OverviewBucket, 0),
-		ByRule:          make([]OverviewBucket, 0),
-		RecentPending:   make([]CheckItemListItem, 0),
-		RecentReviewed:  make([]CheckItemListItem, 0),
-		RecentConfirmed: make([]CheckItemListItem, 0),
+		MonthlyTrend:     make([]MonthlyTrendPoint, 0, 4),
+		ByScene:          make([]OverviewBucket, 0),
+		ByDepartment:     make([]OverviewBucket, 0),
+		ByEmployee:       make([]OverviewBucket, 0),
+		ByRule:           make([]OverviewBucket, 0),
+		RecentPending:    make([]CheckItemListItem, 0),
+		RecentReviewed:   make([]CheckItemListItem, 0),
+		RecentConfirmed:  make([]CheckItemListItem, 0),
+		RecentFailedRuns: make([]ComplianceCheckRunSummary, 0),
 	}
 	if err := s.pool.QueryRow(ctx, `
 		SELECT
@@ -776,7 +777,86 @@ func (s *Service) getOverview(ctx context.Context, tenantID int64, period *overv
 	if err != nil {
 		return nil, fmt.Errorf("load recent confirmed compliance findings: %w", err)
 	}
+	overview.RecentFailedRuns, err = s.loadRecentFailedRuns(ctx, tenantID)
+	if err != nil {
+		return nil, fmt.Errorf("load recent failed compliance runs: %w", err)
+	}
 	return overview, nil
+}
+
+// loadRecentFailedRuns 返回最近 10 条失败或降级（degraded）的检查执行摘要。
+//
+// 只取摘要字段，error_message 截断为 200 字，不把模型错误全文推到前端。
+func (s *Service) loadRecentFailedRuns(ctx context.Context, tenantID int64) ([]ComplianceCheckRunSummary, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT id::text, source_id, status, finding_count, discarded_count, degraded,
+		       LEFT(error_message, 200), prompt_version, model_code, created_at
+		FROM compliance_check_runs
+		WHERE tenant_id = $1
+		  AND (status = 'failed' OR degraded = true)
+		ORDER BY created_at DESC
+		LIMIT 10
+	`, tenantID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	items := make([]ComplianceCheckRunSummary, 0, 10)
+	for rows.Next() {
+		var item ComplianceCheckRunSummary
+		if err := rows.Scan(&item.ID, &item.SourceID, &item.Status, &item.FindingCount,
+			&item.DiscardedCount, &item.Degraded, &item.ErrorMessage, &item.PromptVersion,
+			&item.ModelCode, &item.CreatedAt); err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+// listCheckRuns 按 source_id 返回当前租户的检查执行摘要（默认最近 10 条）。
+func (s *Service) listCheckRuns(ctx context.Context, tenantID int64, sourceID string, limit int) ([]ComplianceCheckRunSummary, error) {
+	if s.pool == nil {
+		return nil, fmt.Errorf("database pool is not configured")
+	}
+	if limit <= 0 {
+		limit = 10
+	}
+	if limit > 50 {
+		limit = 50
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT id::text, source_id, status, finding_count, discarded_count, degraded,
+		       error_message, prompt_version, model_code, created_at
+		FROM compliance_check_runs
+		WHERE tenant_id = $1
+		  AND ($2 = '' OR source_id = $2)
+		ORDER BY created_at DESC
+		LIMIT $3
+	`, tenantID, strings.TrimSpace(sourceID), limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	items := make([]ComplianceCheckRunSummary, 0, limit)
+	for rows.Next() {
+		var item ComplianceCheckRunSummary
+		if err := rows.Scan(&item.ID, &item.SourceID, &item.Status, &item.FindingCount,
+			&item.DiscardedCount, &item.Degraded, &item.ErrorMessage, &item.PromptVersion,
+			&item.ModelCode, &item.CreatedAt); err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 func (s *Service) loadOverviewBuckets(ctx context.Context, query string, args ...any) ([]OverviewBucket, error) {
@@ -1523,10 +1603,21 @@ func (s *Service) AcceptCommunicationCheck(ctx context.Context, req Communicatio
 		return nil, runtime, err
 	}
 	runtime.FormattedResult = formatJSONText(llmResponse.Content)
-	findings, err := parseFindingsForRuntime(llmResponse.Content, req.CleanedTranscript, runtimeRules(runtime), runtime.OutputContract)
+	findings, dropped, err := parseFindingsForRuntime(llmResponse.Content, req.CleanedTranscript, runtimeRules(runtime), runtime.OutputContract)
 	if err != nil {
 		runtime.GatewayError = err.Error()
 		if persistErr := s.failCommunicationRun(ctx, requestID, runtime, inputFingerprint, executionKey, err); persistErr != nil {
+			return nil, runtime, persistErr
+		}
+		return nil, runtime, err
+	}
+	if len(findings) == 0 && len(dropped) > 0 {
+		// 单条丢弃语义的兜底：模型输出的 finding 全部校验失败。
+		// 整体仍按 failed 落库，但把丢弃明细写进 run，便于前端提示重试。
+		// TODO(retry)：本阶段不做自动重试；后续接入指数退避 + 最大次数时在此处挂钩。
+		err := fmt.Errorf("all findings discarded: %d", len(dropped))
+		runtime.GatewayError = err.Error()
+		if persistErr := s.failCommunicationRunDiscarded(ctx, requestID, runtime, inputFingerprint, executionKey, dropped); persistErr != nil {
 			return nil, runtime, persistErr
 		}
 		return nil, runtime, err
@@ -1551,6 +1642,13 @@ func (s *Service) AcceptCommunicationCheck(ctx context.Context, req Communicatio
 		ModelCode:      modelConfig.ModelCode,
 		Findings:       findings,
 		RawResponse:    llmResponse.Content,
+	}
+	if len(dropped) > 0 {
+		// 部分 finding 被丢弃：合格 findings 照常入库，run 标记 partial + degraded。
+		response.Code = "PARTIAL"
+		response.Status = "partial"
+		response.Message = fmt.Sprintf("communication check completed with %d findings discarded", len(dropped))
+		response.Dropped = dropped
 	}
 	if err := s.completeCommunicationRun(ctx, response, runtime, inputFingerprint, executionKey); err != nil {
 		return nil, runtime, err
@@ -1761,6 +1859,9 @@ func (r *storedCommunicationResult) toResponse(req CommunicationCheckRequest) *C
 	case "completed":
 		code = "COMPLETED"
 		message = "communication check completed"
+	case "partial":
+		code = "PARTIAL"
+		message = "communication check completed with discarded findings"
 	case "failed":
 		code = "FAILED"
 		message = r.ErrorMessage
@@ -1810,8 +1911,48 @@ func (s *Service) failCommunicationRun(ctx context.Context, requestID string, ru
 	return nil
 }
 
+// failCommunicationRunDiscarded 记录“全部 finding 被单条校验丢弃”的失败 run：
+// status=failed，error_message 只写丢弃总数，丢弃明细落 discarded_reasons。
+//
+// TODO(retry)：本阶段不自动重试。后续接入重试（指数退避 + 最大次数）时，
+// 从这里发起重试并在 execution_key 上区分 attempt。
+func (s *Service) failCommunicationRunDiscarded(ctx context.Context, requestID string, runtime *communicationRuntime, inputFingerprint, executionKey string, dropped []DroppedFinding) error {
+	rawResponse := jsonObjectOrEmpty(runtime.GatewayResponseJSON)
+	_, err := s.pool.Exec(ctx, `
+		UPDATE compliance_check_runs
+		SET status = 'failed',
+		    input_fingerprint = $1,
+		    raw_response = $2::jsonb,
+		    error_message = $3,
+		    discarded_count = $4,
+		    discarded_reasons = $5,
+		    degraded = true,
+		    completed_at = NOW(),
+		    updated_at = NOW()
+		WHERE id::text = $6 AND execution_key = $7
+	`, inputFingerprint, rawResponse, fmt.Sprintf("all findings discarded: %d", len(dropped)), len(dropped), encodeDroppedReasons(dropped), requestID, executionKey)
+	if err != nil {
+		return fmt.Errorf("persist discarded communication run: %w", err)
+	}
+	return nil
+}
+
+func encodeDroppedReasons(dropped []DroppedFinding) string {
+	if len(dropped) == 0 {
+		return ""
+	}
+	encoded, err := json.Marshal(dropped)
+	if err != nil {
+		return "[]"
+	}
+	return string(encoded)
+}
+
 // completeCommunicationRun 将执行结果写入 run，并把每条发现拆成可查询的
 // compliance_findings 记录。两部分在同一事务中提交，避免 run 与发现不一致。
+//
+// partial 语义：response.Dropped 非空时 status='partial'、degraded=true，
+// 丢弃明细落 discarded_count / discarded_reasons；合格 findings 照常入库。
 //
 // 署名：Codex，合规卫士开发 Agent
 // 时间：2026-09-14
@@ -1822,8 +1963,12 @@ func (s *Service) completeCommunicationRun(ctx context.Context, response *Commun
 	if err != nil {
 		return fmt.Errorf("encode findings for validation: %w", err)
 	}
-	if _, err := parseFindingsForRuntime(string(raw), runtime.Request.CleanedTranscript, runtimeRules(runtime), runtime.OutputContract); err != nil {
+	boundaryFindings, boundaryDropped, err := parseFindingsForRuntime(string(raw), runtime.Request.CleanedTranscript, runtimeRules(runtime), runtime.OutputContract)
+	if err != nil {
 		return fmt.Errorf("reject unverified communication result before persistence: %w", err)
+	}
+	if len(boundaryFindings) != len(response.Findings) || len(boundaryDropped) > 0 {
+		return fmt.Errorf("reject unverified communication result before persistence: %d findings passed, %d discarded", len(boundaryFindings), len(boundaryDropped))
 	}
 	if s.pool == nil {
 		return fmt.Errorf("database pool is not configured")
@@ -1851,19 +1996,33 @@ func (s *Service) completeCommunicationRun(ctx context.Context, response *Commun
 		_ = tx.Rollback(ctx)
 	}()
 
+	status := "completed"
+	discardedCount := len(response.Dropped)
+	degraded := discardedCount > 0
+	discardedReasons := ""
+	errorMessage := ""
+	if degraded {
+		// 合格 findings 非空才会走到这里（全部丢弃在 AcceptCommunicationCheck
+		// 已按 failed 拦截）；status=partial 标记“有结果但部分被丢弃”。
+		status = "partial"
+		discardedReasons = encodeDroppedReasons(response.Dropped)
+	}
 	_, err = tx.Exec(ctx, `
 		UPDATE compliance_check_runs
-		SET status = 'completed',
-		    input_fingerprint = $1,
-		    finding_count = $2,
-		    finding_rule_codes = $3::jsonb,
-		    raw_response = $4::jsonb,
-		    result_json = $5::jsonb,
-		    error_message = '',
+		SET status = $1,
+		    input_fingerprint = $2,
+		    finding_count = $3,
+		    finding_rule_codes = $4::jsonb,
+		    raw_response = $5::jsonb,
+		    result_json = $6::jsonb,
+		    error_message = $7,
+		    discarded_count = $8,
+		    discarded_reasons = $9,
+		    degraded = $10,
 		    completed_at = NOW(),
 		    updated_at = NOW()
-		WHERE id::text = $6 AND execution_key = $7
-	`, inputFingerprint, len(response.Findings), mustMarshalIndent(findingRuleCodes), rawResponse, string(resultJSON), response.RunID, executionKey)
+		WHERE id::text = $11 AND execution_key = $12
+	`, status, inputFingerprint, len(response.Findings), mustMarshalIndent(findingRuleCodes), rawResponse, string(resultJSON), errorMessage, discardedCount, discardedReasons, degraded, response.RunID, executionKey)
 	if err != nil {
 		return fmt.Errorf("persist completed communication run: %w", err)
 	}
@@ -2465,14 +2624,23 @@ func (s *Service) AnalyzeText(ctx context.Context, req AnalyzeTextRequest) (*Ana
 		return &AnalyzeTextResponse{Status: "failed", PromptCode: runtime.PromptCode, PromptVersion: runtime.PromptVersion, RuleSetCode: runtime.RuleSetCode, RuleSetVersion: runtime.RuleSetVersion, Error: err.Error()}, err
 	}
 
-	findings, err := parseFindingsForRuntime(resp.Content, req.Text, runtimeRules(runtime), runtime.OutputContract)
+	findings, dropped, err := parseFindingsForRuntime(resp.Content, req.Text, runtimeRules(runtime), runtime.OutputContract)
 	if err != nil {
 		return &AnalyzeTextResponse{Status: "failed", PromptCode: runtime.PromptCode, PromptVersion: runtime.PromptVersion, RuleSetCode: runtime.RuleSetCode, RuleSetVersion: runtime.RuleSetVersion, RawResponse: resp.Content, Error: err.Error()}, err
+	}
+	if len(findings) == 0 && len(dropped) > 0 {
+		// 调试分析接口保持旧语义：全部被丢弃等价于解析失败，返回错误说明。
+		err := fmt.Errorf("all findings discarded: %d", len(dropped))
+		return &AnalyzeTextResponse{Status: "failed", PromptCode: runtime.PromptCode, PromptVersion: runtime.PromptVersion, RuleSetCode: runtime.RuleSetCode, RuleSetVersion: runtime.RuleSetVersion, RawResponse: resp.Content, Error: err.Error()}, err
+	}
+	status := "completed"
+	if len(dropped) > 0 {
+		status = "partial"
 	}
 
 	return &AnalyzeTextResponse{
 		RunID:          req.SourceID,
-		Status:         "completed",
+		Status:         status,
 		PromptCode:     runtime.PromptCode,
 		PromptVersion:  runtime.PromptVersion,
 		ModelCode:      resp.ModelCode,
@@ -2480,6 +2648,7 @@ func (s *Service) AnalyzeText(ctx context.Context, req AnalyzeTextRequest) (*Ana
 		RuleSetVersion: runtime.RuleSetVersion,
 		RawResponse:    resp.Content,
 		Findings:       findings,
+		Dropped:        dropped,
 		FinishedAt:     time.Now().UTC(),
 	}, nil
 }
@@ -2594,15 +2763,16 @@ func applyCommunicationModelParams(params *llmgateway.Params, raw map[string]any
 	}
 }
 
-func parseFindings(raw, transcript string, rules []string) ([]any, error) {
+func parseFindings(raw, transcript string, rules []string) ([]any, []DroppedFinding, error) {
 	return decodeCommunicationFindings(raw, transcript, rules)
 }
 
-func parseFindingsForRuntime(raw, transcript string, rules []string, contract string) ([]any, error) {
+func parseFindingsForRuntime(raw, transcript string, rules []string, contract string) ([]any, []DroppedFinding, error) {
 	if contract == "risk_candidate_v1" {
 		return parseFindings(raw, transcript, rules)
 	}
-	return parseLegacyFindings(raw, transcript, rules)
+	findings, err := parseLegacyFindings(raw, transcript, rules)
+	return findings, nil, err
 }
 
 func parseLegacyFindings(raw, transcript string, rules []string) ([]any, error) {
