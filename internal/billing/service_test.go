@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
-	"strings"
 	"testing"
 	"time"
 )
@@ -35,6 +34,7 @@ func (f *fakeRepository) IsDeducted(_ context.Context, _ int64, idempotencyKey s
 type fakeRepository struct {
 	catalogFilter CatalogFilter
 	catalogItems  []CatalogItem
+	catalogUnits  []CatalogUnit
 	catalogCalls  int
 	catalogErr    error
 	replayResult  *DeductResult
@@ -54,6 +54,11 @@ type fakeRepository struct {
 	servicePeriodTenantID int64
 	servicePeriod         *ServicePeriod
 	servicePeriodErr      error
+
+	gateProductState    GateProductState
+	gateProductStateErr error
+	gateAudits          []GateAuditInput
+	gateAuditErr        error
 
 	ledgerQuery LedgerQuery
 	ledgerItems []LedgerEntry
@@ -135,19 +140,32 @@ func (f *fakeRepository) GetSubscriptionState(_ context.Context, _ int64) (strin
 	return f.subscriptionState, nil
 }
 
+// GetGateProductState / InsertGateAudit 满足 Repository：gate 的数据库用例走 e2e，
+// 纯单测只关心动作映射与判定顺序，这里给一个「已开通、未暂停」的默认状态。
+func (f *fakeRepository) GetGateProductState(_ context.Context, _ int64, _ string) (GateProductState, error) {
+	if f.gateProductStateErr != nil {
+		return GateProductState{}, f.gateProductStateErr
+	}
+	return f.gateProductState, nil
+}
+
+func (f *fakeRepository) InsertGateAudit(_ context.Context, input GateAuditInput) error {
+	if f.gateAuditErr != nil {
+		return f.gateAuditErr
+	}
+	f.gateAudits = append(f.gateAudits, input)
+	return nil
+}
+
 func (f *fakeRepository) ListCatalog(_ context.Context, filter CatalogFilter) ([]CatalogItem, error) {
 	f.catalogCalls++
 	f.catalogFilter = filter
 	return f.catalogItems, f.catalogErr
 }
 
-func (f *fakeRepository) InsertCatalogVersion(_ context.Context, input CatalogVersionInput) (CatalogItem, error) {
-	f.insertCalls++
-	f.insertInput = input
-	if f.insertErr != nil {
-		return CatalogItem{}, f.insertErr
-	}
-	return f.insertItem, nil
+// ListCatalogUnits 模拟按单位价目；单测默认没有（走旧 JSONB 价目）。
+func (f *fakeRepository) ListCatalogUnits(_ context.Context, _ CatalogUnitFilter) ([]CatalogUnit, error) {
+	return f.catalogUnits, nil
 }
 
 func (f *fakeRepository) ListEntitlements(_ context.Context, tenantID int64, product string, includeZero bool) ([]Entitlement, error) {
@@ -234,123 +252,6 @@ func TestListCatalogReturnsEmptySliceInsteadOfNil(t *testing.T) {
 	}
 	if len(items) != 0 {
 		t.Fatalf("expected no items, got %d", len(items))
-	}
-}
-
-func TestCreateCatalogVersionValidatesInput(t *testing.T) {
-	longCode := strings.Repeat("x", 33)
-	cases := []struct {
-		name string
-		req  CreateCatalogRequest
-	}{
-		{"missing product_code", CreateCatalogRequest{Edition: EditionStandard, PriceVersion: "2026"}},
-		{"invalid edition", CreateCatalogRequest{ProductCode: "yingke", Edition: "enterprise", PriceVersion: "2026"}},
-		{"missing price_version", CreateCatalogRequest{ProductCode: "yingke", Edition: EditionStandard}},
-		{"unsupported quota unit", CreateCatalogRequest{
-			ProductCode: "yingke", Edition: EditionStandard, PriceVersion: "2026",
-			Quotas: QuantityInputs{"minute": Decimal("100")},
-		}},
-		{"unsupported increment unit", CreateCatalogRequest{
-			ProductCode: "yingke", Edition: EditionStandard, PriceVersion: "2026",
-			Increments: QuantityInputs{"包": Decimal("1")},
-		}},
-		{"negative annual_price", CreateCatalogRequest{
-			ProductCode: "yingke", Edition: EditionStandard, PriceVersion: "2026",
-			AnnualPrice: Decimal("-1"),
-		}},
-		{"non numeric increment_price", CreateCatalogRequest{
-			ProductCode: "yingke", Edition: EditionStandard, PriceVersion: "2026",
-			IncrementPrice: Decimal("abc"),
-		}},
-		{"negative quota", CreateCatalogRequest{
-			ProductCode: "yingke", Edition: EditionStandard, PriceVersion: "2026",
-			Quotas: QuantityInputs{"hour": Decimal("-5")},
-		}},
-		{"duplicate unit after trimming", CreateCatalogRequest{
-			ProductCode: "yingke", Edition: EditionStandard, PriceVersion: "2026",
-			Quotas: QuantityInputs{"hour": Decimal("1"), " hour": Decimal("2")},
-		}},
-		{"product_code too long", CreateCatalogRequest{
-			ProductCode: longCode, Edition: EditionStandard, PriceVersion: "2026",
-		}},
-	}
-	for _, test := range cases {
-		t.Run(test.name, func(t *testing.T) {
-			repo := &fakeRepository{}
-			service := NewService(repo)
-			_, err := service.CreateCatalogVersion(context.Background(), test.req)
-			assertValidationError(t, err)
-			if repo.insertCalls != 0 {
-				t.Fatalf("store must not be called for invalid input, calls=%d", repo.insertCalls)
-			}
-		})
-	}
-}
-
-func TestCreateCatalogVersionNormalizesPayload(t *testing.T) {
-	repo := &fakeRepository{insertItem: CatalogItem{ProductCode: "yingke", Edition: EditionStandard, PriceVersion: "2027"}}
-	service := NewService(repo)
-
-	item, err := service.CreateCatalogVersion(context.Background(), CreateCatalogRequest{
-		ProductCode:    " yingke ",
-		ProductName:    " 赢客专家 ",
-		Edition:        " Standard ",
-		PriceVersion:   " 2027 ",
-		AnnualPrice:    Decimal("13200.50"),
-		Quotas:         QuantityInputs{"hour": Decimal("500"), "record": Decimal("10.5")},
-		IncrementPrice: Decimal("1600"),
-		Increments:     QuantityInputs{"hour": Decimal("90")},
-	})
-	if err != nil {
-		t.Fatalf("CreateCatalogVersion returned error: %v", err)
-	}
-	if item.PriceVersion != "2027" {
-		t.Fatalf("unexpected item: %+v", item)
-	}
-	input := repo.insertInput
-	if input.ProductCode != "yingke" || input.ProductName != "赢客专家" || input.Edition != EditionStandard || input.PriceVersion != "2027" {
-		t.Fatalf("input not normalized: %+v", input)
-	}
-	if input.AnnualPrice.String() != "13200.50" || input.IncrementPrice.String() != "1600" {
-		t.Fatalf("amounts not preserved as decimal text: %+v", input)
-	}
-	if input.Quotas.String() != `{"hour":500,"record":10.5}` {
-		t.Fatalf("quotas json = %s", input.Quotas.String())
-	}
-	if input.Increments.String() != `{"hour":90}` {
-		t.Fatalf("increments json = %s", input.Increments.String())
-	}
-}
-
-func TestCreateCatalogVersionDefaultsEmptyAmountsAndQuantities(t *testing.T) {
-	repo := &fakeRepository{}
-	service := NewService(repo)
-
-	if _, err := service.CreateCatalogVersion(context.Background(), CreateCatalogRequest{
-		ProductCode:  "yingke",
-		Edition:      EditionTrial,
-		PriceVersion: "2027",
-	}); err != nil {
-		t.Fatalf("CreateCatalogVersion returned error: %v", err)
-	}
-	input := repo.insertInput
-	if input.AnnualPrice.String() != "0" || input.IncrementPrice.String() != "0" {
-		t.Fatalf("empty amounts should fall back to 0: %+v", input)
-	}
-	if input.Quotas.String() != "{}" || input.Increments.String() != "{}" {
-		t.Fatalf("empty quantities should fall back to {}: quotas=%s increments=%s", input.Quotas, input.Increments)
-	}
-}
-
-func TestCreateCatalogVersionReturnsConflict(t *testing.T) {
-	repo := &fakeRepository{insertErr: ErrCatalogVersionExists}
-	service := NewService(repo)
-
-	_, err := service.CreateCatalogVersion(context.Background(), CreateCatalogRequest{
-		ProductCode: "yingke", Edition: EditionStandard, PriceVersion: "2026",
-	})
-	if !errors.Is(err, ErrCatalogVersionExists) {
-		t.Fatalf("expected ErrCatalogVersionExists, got %v", err)
 	}
 }
 

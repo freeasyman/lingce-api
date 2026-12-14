@@ -30,48 +30,65 @@ func (s *Service) CreateOrder(ctx context.Context, req CreateOrderRequest) (Orde
 	for _, item := range latestCatalogVersions(catalogItems) {
 		catalogIndex[catalogKey(item.ProductCode, item.Edition)] = item
 	}
+	// 按单位价目（product_catalog_units）：赠送/加量单需要按单位反推包数与包价。
+	unitRows, err := s.repo.ListCatalogUnits(ctx, CatalogUnitFilter{PriceVersion: draft.PriceListVersion})
+	if err != nil {
+		return Order{}, fmt.Errorf("resolve order catalog units: %w", err)
+	}
+	catalogUnitIndex := indexedCatalogUnits(unitRows)
 
 	priceVersion := draft.PriceListVersion
 	totalCents := int64(0)
-	giftNeedsApproval := false
 	for index := range draft.Items {
 		item := &draft.Items[index]
 		catalogItem, found := catalogIndex[catalogKey(item.ProductCode, item.Edition)]
 		if found && priceVersion == "" && comparePriceVersion(catalogItem.PriceVersion, priceVersion) > 0 {
 			priceVersion = catalogItem.PriceVersion
 		}
-		if draft.OrderType == OrderTypeGift {
-			// 赠送：从 items.quotas 反推包数，再按价目表增量包价算"相当于多少元"。
-			// 这里必须能命中价目表（否则无法校验包数与审批），所以不能缺省行金额。
+		unitSet := catalogUnitIndex[catalogUnitKey(item.ProductCode, item.Edition, catalogItem.PriceVersion)]
+		perUnit := catalogItem.PricingModel == CatalogPricingPerUnit
+		// 加量单显式给了行金额时不查价目（与旧口径一致）。
+		needPricing := draft.OrderType == OrderTypeIncrement && item.Price == ""
+		if needPricing {
+			// 赠送 / 加量：按单位反推包数。赠送还要校验审批并算「相当于多少元」。
 			if !found {
 				return Order{}, invalidItemsf("items[%d]: product %s edition %s not found in price list %q",
 					index, item.ProductCode, item.Edition, draft.PriceListVersion)
 			}
-			increments, err := parseGiftIncrements(catalogItem)
+			packs, err := incrementPacksOf(catalogItem, unitSet)
 			if err != nil {
 				return Order{}, invalidItemsf("items[%d]: %s", index, err)
 			}
-			packs, err := giftPacks(item.Quotas, increments)
+			increments := make(map[string]Decimal, len(packs))
+			for _, pack := range packs {
+				increments[pack.Unit] = pack.Size
+			}
+			packsByUnit, _, err := giftPacksByUnit(item.Quotas, increments)
 			if err != nil {
 				return Order{}, invalidItemsf("items[%d]: %s", index, err)
 			}
-			if packs > maxGiftPacksWithoutApproval {
-				giftNeedsApproval = true
+			if item.Price == "" {
+				// 加量单：按单位价目算实际包价；旧价目（单值）仍按单包价。
+				if perUnit {
+					cents, err := giftEquivalentForPacks(packs, packsByUnit, perUnit)
+					if err != nil {
+						return Order{}, invalidItemsf("items[%d]: %s", index, err)
+					}
+					item.Price = centsToDecimal(cents)
+				} else {
+					cents, err := parseAmountCents(catalogItem.IncrementPrice)
+					if err != nil {
+						return Order{}, invalidItemsf("items[%d].price from price list %s", index, err)
+					}
+					item.Price = centsToDecimal(cents)
+				}
 			}
-			cents, err := giftEquivalentCents(catalogItem, packs)
-			if err != nil {
-				return Order{}, invalidItemsf("items[%d]: %s", index, err)
-			}
-			item.Price = centsToDecimal(cents)
 		} else if item.Price == "" {
 			if !found {
 				return Order{}, invalidItemsf("items[%d]: product %s edition %s not found in price list %q",
 					index, item.ProductCode, item.Edition, draft.PriceListVersion)
 			}
 			catalogPrice := catalogItem.AnnualPrice
-			if draft.OrderType == OrderTypeIncrement {
-				catalogPrice = catalogItem.IncrementPrice
-			}
 			cents, err := parseAmountCents(catalogPrice)
 			if err != nil {
 				return Order{}, invalidItemsf("items[%d].price from price list %s", index, err)
@@ -87,20 +104,17 @@ func (s *Service) CreateOrder(ctx context.Context, req CreateOrderRequest) (Orde
 		}
 		totalCents += cents
 	}
-	if draft.OrderType == OrderTypeGift {
-		// > 1 个增量包必须老板点头：没有 approved_by 直接拒绝，避免运营绕过审批挂大额赠送。
-		if giftNeedsApproval && draft.ApprovedBy == nil {
-			return Order{}, ErrGiftApprovalRequired
-		}
-		totalCents = 0
-	}
-
+	listCents := totalCents
+	giftCents := int64(0)
 	input := CreateOrderInput{
 		TenantID:         draft.TenantID,
 		OrderType:        draft.OrderType,
 		Items:            draft.Items,
-		TotalAmount:      centsToDecimal(totalCents),
+		TotalAmount:      centsToDecimal(listCents),
 		PayableAmount:    centsToDecimal(totalCents),
+		ListAmount:       centsToDecimal(listCents),
+		GiftAmount:       centsToDecimal(giftCents),
+		DiscountAmount:   "0",
 		Source:           draft.Source,
 		SalesmanID:       draft.SalesmanID,
 		ChannelID:        draft.ChannelID,

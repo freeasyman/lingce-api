@@ -701,7 +701,7 @@ func (s *Service) BuildStylePrompts(ctx context.Context, tenantID int64, req Sty
 		return nil, err
 	}
 	styles, layouts, colors := splitCandidates(all)
-	// 风格为空 = "自动"：与 GenerateAll 一致，由系统按内容自动挑一套，
+	// 风格为空 = "自动"：由系统按内容自动挑一套，
 	// 不要求用户手选（排版/配色可选、风格自动是合法组合）。
 	if strings.TrimSpace(req.StyleCode) == "" {
 		rec, recErr := s.RecommendStyleCandidates(ctx, tenantID, StyleRecommendRequest{
@@ -1191,8 +1191,9 @@ func brandFlatColorBlock(area int) string {
 // styleSupportsSolidBg 判断这套画风能不能撑住"大面积实色底"（品牌色主色档）。
 //
 // 依据画风名与特征里的关键词：
-//   平涂/扁平/平面色块/海报/版画/色块 → 能（这类画风本来就是硬边色块）
-//   水彩/粉彩/留白/线稿/白底/水墨/绘本 → 不能（美学依赖浅底与呼吸感）
+//
+//	平涂/扁平/平面色块/海报/版画/色块 → 能（这类画风本来就是硬边色块）
+//	水彩/粉彩/留白/线稿/白底/水墨/绘本 → 不能（美学依赖浅底与呼吸感）
 func styleSupportsSolidBg(name, traits string) bool {
 	text := name + " " + traits
 	good := []string{"平涂", "扁平", "平面色块", "色块", "海报", "版画", "几何构成", "剪纸"}

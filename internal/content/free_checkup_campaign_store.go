@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"time"
-
 )
 
 // FreeCheckupCampaign 投放码：渠道 + 销售 + 场景 + 活动名 + 随机令牌。

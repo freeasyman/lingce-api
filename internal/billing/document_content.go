@@ -2,12 +2,13 @@ package billing
 
 // 从机构档案数据组装通知函内容（纯函数，不查库）。
 //
-// 文案与 06-原型/运营端计费Demo.html 的 openLetter() 保持一致，额度单位按产品说人话：
-// 小时接诊录音 / 小时沟通录音 / 小时接待录音 / 份病历 / 轮质控 /
-// 张截图 / 次对话 / 人次 / 次AI问答 / 份脚本 / 张图文。
+// 额度单位按产品说人话（2027 口径）：
+//   人次成交分析 / 人次随访分析 / 人次合规检查 / 人次接诊 / 张图片 / 篇文章 / 条视频脚本；
+//   客户总监（kehu 另案）仍按小时计费，它的 hour 文案保留。
+// round / prompt 已整体删除：它们不再出现在任何通知函里（只有归档数据里还有）。
 //
-// 小时类单位必须写清「这些小时是什么录音」：客户看不懂「小时随访生成」，
-// 但看得懂「400 小时接诊录音」。单位仍是 hour，只改展示文案。
+// 客户总监的小时必须写清「这些小时是什么录音」：客户看不懂「小时随访生成」，
+// 但看得懂「400 小时接诊录音」。
 
 import (
 	"sort"
@@ -23,12 +24,12 @@ var documentProductOrder = []string{"yingke", "kehu", "suifang", "tingxie", "heg
 
 // documentUnitOrder 是每个产品下额度单位的展示顺序（与价目表/设计稿一致）。
 var documentUnitOrder = map[string][]string{
-	"yingke":  {"hour"},
+	"yingke":  {"person"},
 	"kehu":    {"hour", "shot", "record", "person"},
-	"suifang": {"hour"},
-	"tingxie": {"record", "round", "hour"},
-	"hegui":   {"hour"},
-	"huoke":   {"hour", "prompt", "record", "shot"},
+	"suifang": {"person"},
+	"tingxie": {"person"},
+	"hegui":   {"person"},
+	"huoke":   {"shot", "record", "video_script"},
 }
 
 // documentUnitLabels 是「产品 + 单位」对应的中文单位文案。
@@ -37,17 +38,17 @@ var documentUnitOrder = map[string][]string{
 // packages/product-ui/src/quota-product-units.ts，两边的 hour 文案由
 // document_unit_copy_test.go / quota-product-units.test.ts 锁定为同一组值。
 var documentUnitLabels = map[string]map[string]string{
-	"yingke":  {"hour": "小时接待录音"},
+	"yingke":  {"person": "人次成交分析"},
 	"kehu":    {"hour": "小时接诊录音", "shot": "张截图", "record": "次对话", "person": "人次"},
-	"suifang": {"hour": "小时接诊录音"},
-	"tingxie": {"record": "份病历", "round": "轮质控", "hour": "小时接诊录音"},
-	"hegui":   {"hour": "小时沟通录音"},
-	"huoke":   {"hour": "小时沟通录音", "prompt": "次AI问答", "record": "份脚本", "shot": "张图文"},
+	"suifang": {"person": "人次随访分析"},
+	"tingxie": {"person": "人次接诊"},
+	"hegui":   {"person": "人次合规检查"},
+	"huoke":   {"shot": "张图片", "record": "篇文章", "video_script": "条视频脚本"},
 }
 
 // documentUnitFallback 是产品不在上表时的兜底单位文案。
 var documentUnitFallback = map[string]string{
-	"hour": "小时", "record": "条", "round": "轮", "shot": "张", "prompt": "次AI问答", "person": "人",
+	"hour": "小时", "record": "条", "shot": "张", "person": "人", "video_script": "条",
 }
 
 // documentProductFallbackNames 是 product_catalog 查不到时的产品名兜底。

@@ -46,9 +46,13 @@ func (s *DocumentService) clock() time.Time {
 }
 
 // Generate 生成一份通知函并留档。
+//
+// 函类型以机构当前状态决定（D-6）：kind 仍要做格式校验（非法值 400），但不再作为
+// 函类型的唯一依据——试用期内的机构出试用函；已转正的机构出正式开通函（金额/产品行
+// 按正式口径）。这样转正后即使前端还带着 trial 的旧请求，也不会再生出一份「用正式
+// 数据填充的试用函」。
 func (s *DocumentService) Generate(ctx context.Context, tenantID, adminID int64, req GenerateDocumentRequest) (*DocumentItem, error) {
-	docType, err := documentTypeOfKind(req.Kind)
-	if err != nil {
+	if _, err := documentTypeOfKind(req.Kind); err != nil {
 		return nil, err
 	}
 
@@ -57,6 +61,13 @@ func (s *DocumentService) Generate(ctx context.Context, tenantID, adminID int64,
 	if err := s.institutions.requireTenantAccess(ctx, tenantID, adminID); err != nil {
 		return nil, err
 	}
+
+	// 机构当前状态决定函类型（D-6）；未开通的机构由 buildLetter 报 400。
+	institution, err := s.institutions.GetInstitutionForAdmin(ctx, tenantID, adminID)
+	if err != nil {
+		return nil, err
+	}
+	docType := documentTypeForInstitution(institution)
 
 	// 幂等：一次开通只对应一份函。同机构同类型已生成过 → 直接返回已有的那份。
 	existingDocs, err := s.store.ListDocumentsByTenant(ctx, tenantID)
@@ -178,15 +189,26 @@ func (s *DocumentService) Preview(ctx context.Context, docID, adminID int64) (*b
 //
 // 用途：归属（销售）变更后让函自动更新。只更新已存在的函；没有函时什么也不做，
 // 避免在客户还没有开通过时凭空生成一封「通知函」。
+// D-6：机构已转正后，存档的试用函不再用当前（正式）数据重排——试用函只在试用期内
+// 有效，保留其试用期生成时的原样；其余函照常重排。
 func (s *DocumentService) RegenerateForTenant(ctx context.Context, tenantID, adminID int64) (int, error) {
 	docs, err := s.store.ListDocumentsByTenant(ctx, tenantID)
 	if err != nil {
 		return 0, fmt.Errorf("查询已有通知函失败: %w", err)
 	}
+	institution, err := s.institutions.GetInstitutionForAdmin(ctx, tenantID, adminID)
+	if err != nil {
+		return 0, err
+	}
+	currentType := documentTypeForInstitution(institution)
 	now := s.clock()
 	updated := 0
 	for index := range docs {
 		doc := docs[index]
+		// D-6：转正后不再把正式数据写进存档的试用函。
+		if normalizeEnum(doc.DocType) == DocTypeTrialNotice && currentType == DocTypeServiceConfirm {
+			continue
+		}
 		content, err := s.renderLetter(ctx, tenantID, adminID, doc.DocType, doc.DocNo, now)
 		if err != nil {
 			return updated, err

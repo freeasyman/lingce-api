@@ -24,6 +24,11 @@ func (s *InstitutionService) GetPricing(ctx context.Context) (*PricingPayload, e
 	if err != nil {
 		return nil, fmt.Errorf("load product catalog: %w", err)
 	}
+	unitRows, err := s.store.ListCatalogUnits(ctx, CatalogUnitFilter{})
+	if err != nil {
+		return nil, err
+	}
+	unitSets := indexedCatalogUnits(unitRows)
 	latest := effectiveCatalogVersions(items, s.today())
 	products := make(map[string]ProductDefinition, len(latest))
 	for _, item := range latest {
@@ -35,6 +40,7 @@ func (s *InstitutionService) GetPricing(ctx context.Context) (*PricingPayload, e
 		if err != nil {
 			return nil, fmt.Errorf("catalog %s quotas: %w", item.ProductCode, err)
 		}
+		unitPrices := make(map[string]Decimal, 4)
 		for _, pair := range pairs {
 			units[pair.Unit] = pair.Amount
 		}
@@ -43,17 +49,57 @@ func (s *InstitutionService) GetPricing(ctx context.Context) (*PricingPayload, e
 		if err != nil {
 			return nil, fmt.Errorf("catalog %s increments: %w", item.ProductCode, err)
 		}
+		incPrices := make(map[string]Decimal, 4)
 		for _, pair := range incPairs {
 			increments[pair.Unit] = pair.Amount
 		}
 		code := normalizeEnum(item.ProductCode)
+		// 按单位价目（2027 起）：基础量 / 包规格 / 订阅单价 / 增量包价都按单位独立。
+		set := unitSets[catalogUnitKey(code, EditionStandard, item.PriceVersion)]
+		// D18：标准订阅价由单位价目派生（Σ 基础量 × 单价）；legacy 价目仍读 annual_price。
+		price := item.AnnualPrice
+		if len(set) > 0 {
+			for unit, row := range set {
+				unitPrices[unit] = row.UnitPrice
+				if cents, err := parseEntitlementCents("increment_size", row.IncrementSize); err == nil && cents > 0 {
+					incPrices[unit] = row.IncrementPrice
+				}
+			}
+			if pricingModelOrDefault(item.PricingModel) == CatalogPricingPerUnit {
+				for _, pair := range subscriptionQuotasFromUnits(set) {
+					units[pair.Unit] = pair.Amount
+				}
+				for _, pair := range incrementQuotasFromUnits(set) {
+					increments[pair.Unit] = pair.Amount
+				}
+				derived, ok, err := DeriveSubscriptionPrice(set)
+				if err != nil {
+					return nil, fmt.Errorf("catalog %s 订阅价派生: %w", item.ProductCode, err)
+				}
+				if ok {
+					if storedCents, err := parseAmountCents(item.AnnualPrice); err == nil {
+						if derivedCents, err := parseAmountCents(derived); err == nil && storedCents != derivedCents {
+							return nil, fmt.Errorf(
+								"价目不一致：%s %s 的 annual_price=%s，但 Σ 基础量 × 单价 = %s（D18）",
+								item.ProductCode, item.PriceVersion, item.AnnualPrice, derived)
+						}
+					}
+					price = derived
+				}
+			}
+		}
 		products[code] = ProductDefinition{
-			Code:     code,
-			Name:     item.ProductName,
-			Price:    item.AnnualPrice,
-			Units:    units,
-			Inc:      increments,
-			IncPrice: item.IncrementPrice,
+			Code:          code,
+			Name:          item.ProductName,
+			Price:         price,
+			Units:         units,
+			Inc:           increments,
+			IncPrice:      item.IncrementPrice,
+			IncPrices:     incPrices,
+			UnitPrices:    unitPrices,
+			GateMode:      gateModeOrDefault(item.GateMode),
+			PricingModel:  pricingModelOrDefault(item.PricingModel),
+			Subscriptions: subscriptionOptions(item, price, units),
 		}
 	}
 
@@ -92,6 +138,25 @@ func (s *InstitutionService) GetPricing(ctx context.Context) (*PricingPayload, e
 		bundles[index].SinglePrice = centsToDecimal(singleCents)
 	}
 	return &PricingPayload{Products: ordered, Bundles: bundles, IsMock: false}, nil
+}
+
+// subscriptionOptions 返回产品的可选订阅（当前每个产品一个 standard，含基础量与价格）。
+//
+// 「开通 = 选产品 + 选订阅」的前端一步流程直接渲染这个列表；
+// 订阅价与基础量来自同一份价目版本，保证「订阅含 6,000 人次 = 6,000 元」可自洽展示。
+// price 由调用方传入：per_unit 价目传「Σ 基础量 × 单价」的派生值（D18），legacy 传 annual_price。
+func subscriptionOptions(item CatalogItem, price Decimal, quotas map[string]Decimal) []SubscriptionOption {
+	quotaCopy := make(map[string]Decimal, len(quotas))
+	for unit, amount := range quotas {
+		quotaCopy[unit] = amount
+	}
+	return []SubscriptionOption{{
+		Code:         StandardSubscriptionCode,
+		Name:         item.ProductName + "标准订阅",
+		Price:        price,
+		Quotas:       quotaCopy,
+		PriceVersion: item.PriceVersion,
+	}}
 }
 
 // channelTypeFromOrgType 把库里的组织类型映射成前端渠道类型。

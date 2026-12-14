@@ -88,7 +88,7 @@ func (h *Handler) GenerateCardImage(w http.ResponseWriter, r *http.Request) {
 	count := normalizeCardImageCount(req.N)
 	// 同步生图是会真实调用图片模型的交付接口：生成前按张数预检 shot，
 	// 额度不足直接拒绝，不能像历史上那样绕过计费白调模型。
-	if err := h.service.ensureContentQuota(r.Context(), tenantID, contentBillingUnitShot, float64(count)); err != nil {
+	if err := h.service.ensureAsyncImageQuota(r.Context(), tenantID, count); err != nil {
 		writeContentError(w, err)
 		return
 	}
@@ -145,16 +145,19 @@ func (h *Handler) GenerateContentV2(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		TopicID  int64  `json:"topic_id"`
-		Form     string `json:"form"`
-		Count    int    `json:"count"`
-		WhoPosts string `json:"who_posts"`
+		TopicID   int64  `json:"topic_id"`
+		Form      string `json:"form"`
+		Count     int    `json:"count"`
+		WhoPosts  string `json:"who_posts"`
+		RequestID string `json:"request_id"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		httputil.WriteBadRequest(w, "Invalid request body")
 		return
 	}
-	content, err := h.service.GenerateContentV2(r.Context(), tenantID, req.TopicID, req.Form, req.Count, req.WhoPosts)
+	// 请求级幂等键：同一 request_id 的重试不重复扣费
+	ctx := withGenerationKey(r.Context(), req.RequestID)
+	content, err := h.service.GenerateContentV2(ctx, tenantID, req.TopicID, req.Form, req.Count, req.WhoPosts)
 	if err != nil {
 		slog.Error("generate content v2 failed", "tenant_id", tenantID, "topic_id", req.TopicID, "form", req.Form, "error", err)
 		writeContentError(w, err)
@@ -170,7 +173,7 @@ func (h *Handler) registerDraftRoutes(mux *http.ServeMux, deps router.RouteDeps)
 		{Method: "POST", Path: "/api/v1/content-items", Handler: h.SaveContentV2, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
 		{Method: "POST", Path: "/api/v1/content-items/actions/generate-v2", Handler: h.GenerateContentV2, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
 		{Method: "POST", Path: "/api/v1/content-items/actions/export-images-zip", Handler: h.ExportImagesZip, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
-{Method: "POST", Path: "/api/v1/content-items/actions/sign-content-urls", Handler: h.SignContentURLs, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
+		{Method: "POST", Path: "/api/v1/content-items/actions/sign-content-urls", Handler: h.SignContentURLs, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
 		{Method: "POST", Path: "/api/v1/content-items/actions/export-docx", Handler: h.ExportDocx, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
 		{Method: "GET", Path: "/api/v1/content-items/actions/export-docx", Handler: h.ExportDocxGet, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
 		{Method: "GET", Path: "/api/v1/content-items/actions/export-images-zip", Handler: h.ExportImagesZipGet, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},

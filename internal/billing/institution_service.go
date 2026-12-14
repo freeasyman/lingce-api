@@ -317,6 +317,11 @@ func buildInstitutionProducts(rows []entitlementRow, mode string) map[string]map
 			if productCode == "" || unit == "" {
 				continue
 			}
+			// 已删除的单位（round / prompt）只存在于历史额度行里，不再参与任何展示：
+			// 机构详情只返回当前模型内的单位（hour 仍在 Units 里，客户总监照常展示）。
+			if !IsValidUnit(unit) {
+				continue
+			}
 			if products[productCode] == nil {
 				products[productCode] = make(map[string]InstitutionQuota, 4)
 			}

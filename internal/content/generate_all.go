@@ -28,6 +28,9 @@ type GenerateAllRequest struct {
 	QRURL          string `json:"qr_url,omitempty"`
 	// SkipImages：只写文案不出图（文章默认如此：配图由用户手动规划后再点出图）
 	SkipImages bool `json:"skip_images,omitempty"`
+	// RequestID：本次点击的幂等键（前端每次点击生成一个）。
+	// 同一 RequestID 的重试不会重复扣费；新一次点击会得到新 ID → 正常再扣。
+	RequestID string `json:"request_id,omitempty"`
 }
 
 // GenerateAll 一步完成：内容层 → 样式层 → 出图层，全异步。
@@ -37,8 +40,10 @@ func (s *Service) GenerateAll(ctx context.Context, tenantID int64, req GenerateA
 	if req.TopicID <= 0 {
 		return 0, NewBizError("topic_id_required", "topic_id 必填")
 	}
-	// 交付前预检：文稿 1 份 + N 张图，额度不足直接拒绝，不进后台。
-	if err := s.ensureContentQuota(ctx, tenantID, contentBillingUnitRecord, 1); err != nil {
+	// 交付前预检：文稿按 form 对应的单位 1 份（article→record、script→video_script；
+	// 图类 form 保存不扣费，跳过文稿预检）+ N 张图（skip_images 时只预检文稿），
+	// 额度不足直接拒绝，不进后台。
+	if err := s.ensureContentFormGate(ctx, tenantID, form, 1); err != nil {
 		return 0, err
 	}
 	imgCount := req.Count
@@ -69,12 +74,17 @@ func (s *Service) GenerateAll(ctx context.Context, tenantID int64, req GenerateA
 
 // runGenerateAll 后台执行：写文案 → 定样式 → 落库 → 出图。
 func (s *Service) runGenerateAll(ctx context.Context, tenantID, contentID int64, req GenerateAllRequest, form string) {
+	// 整篇任务（写文案最长 2×180s + 逐张出图）期间每分钟刷新一次 updated_at，
+	// 避免被"残留状态清理"的时间窗误伤。
+	stopHeartbeat := s.startGenerationHeartbeat(ctx, tenantID, contentID, "writing", -1)
+	defer stopHeartbeat()
+
 	fail := func(stage string, err error) {
 		slog.Error("generate-all failed", "stage", stage, "error", err, "content_id", contentID)
 		_ = s.store.setContentGenerationStatus(ctx, tenantID, contentID, "", -1)
 	}
 
-	// 1) 内容层（record 计费已在入口预检；生成后按既有逻辑扣量）
+	// 1) 内容层（文稿计费已在入口按 form 预检；落库成功后按 form 扣 1）
 	draft, err := s.GenerateContentV2(ctx, tenantID, req.TopicID, form, req.Count, req.WhoPosts, req.Length)
 	if err != nil {
 		fail("content", err)
@@ -97,7 +107,8 @@ func (s *Service) runGenerateAll(ctx context.Context, tenantID, contentID int64,
 			plan = rec.Candidates[0]
 		}
 	}
-	// 只写文案：跳过样式提示词构建与出图，直接把文案 + 样式信息落库
+	// 只写文案（文章默认）：跳过样式提示词构建与出图，文案 + 样式信息直接落库并扣费。
+	// 配图仍走「设计并生成封面」「配图规划 → 出图」入口（生图成功时按张扣 shot）。
 	if req.SkipImages {
 		if plan.StyleCode != "" {
 			draft["style_plan"] = map[string]any{
@@ -106,17 +117,21 @@ func (s *Service) runGenerateAll(ctx context.Context, tenantID, contentID int64,
 				"layout_code": plan.LayoutCode, "layout_name": plan.LayoutName,
 			}
 		}
-		copyRaw, _ = json.Marshal(draft)
-		pp, _ := json.Marshal(draft["publish_package"])
-		if err := s.store.updateContentItemV2(ctx, tenantID, contentID, form, draftTitle(draft), string(copyRaw), pp, []byte("[]")); err != nil {
+		// 只重写文案：保留已有封面/内图（之前这里传空数组，会把用户已生成的图清掉）
+		keepImages := []string{}
+		if rec, rerr := s.store.getContentItemV2(ctx, tenantID, contentID); rerr == nil && rec != nil {
+			if raw := strings.TrimSpace(string(rec.Images)); raw != "" && raw != "null" {
+				_ = json.Unmarshal(rec.Images, &keepImages)
+			}
+		}
+		if err := s.persistGeneratedDraft(ctx, tenantID, contentID, form, draft, keepImages, generationKeyOrDefault(req.RequestID)); err != nil {
 			fail("persist", err)
 			return
 		}
-		slog.Info("generate-all text-only finished (images skipped)", "tenant_id", tenantID, "content_id", contentID)
 		_ = s.store.setContentGenerationStatus(ctx, tenantID, contentID, "", -1)
+		slog.Info("generate-all text-only finished (images skipped)", "tenant_id", tenantID, "content_id", contentID)
 		return
 	}
-
 	if plan.StyleCode != "" {
 		promptCount := req.Count
 		if form == "article" {
@@ -154,12 +169,12 @@ func (s *Service) runGenerateAll(ctx context.Context, tenantID, contentID int64,
 			"layout_code": plan.LayoutCode, "layout_name": plan.LayoutName,
 		}
 	}
-	copyRaw, _ = json.Marshal(draft)
-	title := draftTitle(draft)
-	pp, _ := json.Marshal(draft["publish_package"])
 	imgs := make([]string, len(prompts))
-	imgRaw, _ := json.Marshal(imgs)
-	if err := s.store.updateContentItemV2(ctx, tenantID, contentID, form, title, string(copyRaw), pp, imgRaw); err != nil {
+	// 落库成功后按 form 扣文稿费（article→record 1、script/storyboard→video_script 1；
+	// 图类 form 不扣，唯一扣点是生图成功按张扣 shot）。幂等键按每次生成计：
+	// content:article:<id>:<genKey>:deliver（genKey 取请求级 request_id，无键时退化时间戳），
+	// 同一 genKey 重放不重复扣、重新生成再扣。
+	if err := s.persistGeneratedDraft(ctx, tenantID, contentID, form, draft, imgs, generationKeyOrDefault(req.RequestID)); err != nil {
 		fail("persist", err)
 		return
 	}
@@ -181,6 +196,22 @@ func (s *Service) runGenerateAll(ctx context.Context, tenantID, contentID int64,
 	}
 	slog.Info("generate-all images started", "tenant_id", tenantID, "content_id", contentID, "count", len(prompts), "style", plan.StyleCode)
 	s.generateImagesAsyncWithSizes(ctx, tenantID, contentID, prompts, refURL, req.LogoURL, req.QRURL, size, sizes, "running")
+}
+
+// persistGeneratedDraft 是 generate-all 的唯一交付出口：先把最终文案/样式/图位落库，
+// 落库成功后再按 form 扣文稿费（chargeArticle：article→record、script/storyboard→
+// video_script、图类 form 不扣）。落库失败不扣费；幂等键按 genKey 计
+// （content:article:<id>:<genKey>:deliver）：同一 genKey 重试由计费层去重，
+// 新一次生成（新 genKey）必须再扣。
+func (s *Service) persistGeneratedDraft(ctx context.Context, tenantID, contentID int64, form string, draft map[string]any, images []string, genKey string) error {
+	copyRaw, _ := json.Marshal(draft)
+	pp, _ := json.Marshal(draft["publish_package"])
+	imgRaw, _ := json.Marshal(images)
+	if err := s.store.updateContentItemV2(ctx, tenantID, contentID, form, draftTitle(draft), string(copyRaw), pp, imgRaw); err != nil {
+		return err
+	}
+	s.chargeArticle(ctx, tenantID, contentID, form, genKey)
+	return nil
 }
 
 func draftTitle(d map[string]any) string {

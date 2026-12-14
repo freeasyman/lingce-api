@@ -12,25 +12,26 @@ import (
 	"github.com/freeasyman/lingce-api/internal/billing"
 )
 
-// 服务暂停/到期必须阻断生成入口，不能 fail-open。
-func TestEnsureContentQuotaBlocksPausedAndExpired(t *testing.T) {
+// 服务暂停/到期/未开通必须阻断生成入口，不能 fail-open。
+func TestEnsureContentFormGateBlocksPausedExpiredNotOpened(t *testing.T) {
 	cases := []struct {
-		name string
-		err  error
-		want error
+		name   string
+		reason billing.GateRejectReason
+		want   error
 	}{
-		{name: "paused", err: billing.ErrSubscriptionPaused, want: billing.ErrSubscriptionPaused},
-		{name: "expired", err: billing.ErrSubscriptionExpired, want: billing.ErrSubscriptionExpired},
+		{name: "paused", reason: billing.GateReasonPaused, want: billing.ErrSubscriptionPaused},
+		{name: "expired", reason: billing.GateReasonExpired, want: billing.ErrSubscriptionExpired},
+		{name: "not opened", reason: billing.GateReasonNotOpened, want: billing.ErrProductNotOpened},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			fake := newFakeContentBilling()
-			fake.quotaErr = tc.err
-			svc := newContentTestService(fake, 0, nil)
+			fake.gateDecision = billing.GateDecision{State: billing.GateRejected, Reason: tc.reason}
+			svc := newContentTestService(fake)
 
-			err := svc.ensureContentQuota(context.Background(), 7, contentBillingUnitRecord, 1)
+			err := svc.ensureContentFormGate(context.Background(), 7, "article", 1)
 			if !errors.Is(err, tc.want) {
-				t.Fatalf("ensureContentQuota = %v, want %v", err, tc.want)
+				t.Fatalf("ensureContentFormGate = %v, want %v", err, tc.want)
 			}
 		})
 	}
@@ -52,6 +53,10 @@ func TestWriteContentErrorUsesCustomerGate(t *testing.T) {
 		{
 			name: "paused", err: billing.ErrSubscriptionPaused,
 			status: http.StatusConflict, code: billing.CodeSubscriptionPaused, message: billing.MessageSubscriptionPaused,
+		},
+		{
+			name: "not opened", err: billing.ErrProductNotOpened,
+			status: http.StatusForbidden, code: billing.CodeProductNotOpened, message: billing.MessageProductNotOpened,
 		},
 		{
 			name:   "insufficient",
@@ -97,7 +102,7 @@ func TestCardImageBilling(t *testing.T) {
 	}
 
 	fake := newFakeContentBilling()
-	svc := newContentTestService(fake, 0, nil)
+	svc := newContentTestService(fake)
 
 	// 生图唯一出口：每次成功扣 shot=张数；同一请求头键重放不重复扣；空交付不扣。
 	svc.chargeGeneratedImages(context.Background(), 7, "req-1", []string{"a.png", "b.png"})

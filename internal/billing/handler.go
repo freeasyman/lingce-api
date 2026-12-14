@@ -17,9 +17,6 @@ import (
 	"github.com/freeasyman/lingce-api/pkg/httputil"
 )
 
-// maxCatalogBodyBytes 限制价目表请求体大小：一条价目最多几 KB，1MB 足够且不会放大异常请求。
-const maxCatalogBodyBytes = 1 << 20
-
 // maxDeductBodyBytes 限制扣量请求体大小：一次交付最多几十个单位，1MB 足够。
 const maxDeductBodyBytes = 1 << 20
 
@@ -41,13 +38,14 @@ func NewHandler(service *Service) *Handler { return &Handler{service: service} }
 func (h *Handler) RegisterRoutes(mux *http.ServeMux, jwtSecret, internalToken string) {
 	routes := []router.Route{
 		{Method: "GET", Path: "/api/v1/ops/billing/catalog", Handler: h.ListCatalog, Auth: true, AllowedUserTypes: []string{"admin"}},
-		{Method: "POST", Path: "/api/v1/ops/billing/catalog", Handler: h.CreateCatalogVersion, Auth: true, AllowedUserTypes: []string{"admin"}},
 		{Method: "GET", Path: "/api/v1/tenants/{id}/entitlements", Handler: h.ListEntitlements, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
 		{Method: "GET", Path: "/api/v1/tenants/{id}/entitlement-ledger", Handler: h.ListLedger, Auth: true, AllowedUserTypes: []string{"admin", "employee"}},
 		// 流水导出是运营对账用途（可跨租户、一次最多 10 万行），只给 admin。
 		{Method: "GET", Path: "/api/v1/ops/entitlement-ledger/export", Handler: h.ExportLedger, Auth: true, AllowedUserTypes: []string{"admin"}},
 	}
 	routes = append(routes, h.orderRoutes()...)
+	// 赠量审批流：不是机构子资源（单据要跨机构查列表），单独挂在 /ops/billing/gift-requests。
+	routes = append(routes, h.giftRequestRoutes()...)
 	if h.institutions != nil {
 		routes = append(routes, h.institutionRoutes()...)
 	}
@@ -69,21 +67,6 @@ func (h *Handler) ListCatalog(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httputil.WriteSuccess(w, CatalogListResponse{Items: items})
-}
-
-// CreateCatalogVersion 新增一个价目版本（不改历史版本）。
-func (h *Handler) CreateCatalogVersion(w http.ResponseWriter, r *http.Request) {
-	var req CreateCatalogRequest
-	if err := json.NewDecoder(io.LimitReader(r.Body, maxCatalogBodyBytes)).Decode(&req); err != nil {
-		httputil.WriteBadRequest(w, "invalid request body")
-		return
-	}
-	item, err := h.service.CreateCatalogVersion(r.Context(), req)
-	if err != nil {
-		writeBillingError(w, err)
-		return
-	}
-	httputil.WriteJSON(w, http.StatusCreated, item)
 }
 
 // ListEntitlements 查询租户额度余额与服务期。
@@ -263,8 +246,6 @@ func writeBillingError(w http.ResponseWriter, err error) {
 		httputil.WriteError(w, http.StatusConflict, "ORDER_ALREADY_ACTIVATED", "订单已开通，不能重复开通", nil)
 	case errors.Is(err, ErrOrderStatusInvalid):
 		httputil.WriteError(w, http.StatusConflict, "ORDER_STATUS_INVALID", "订单当前状态不允许该操作", nil)
-	case errors.Is(err, ErrGiftApprovalRequired):
-		httputil.WriteError(w, http.StatusBadRequest, "GIFT_APPROVAL_REQUIRED", "赠送超过 1 个增量包，需要老板审批", nil)
 	case errors.Is(err, ErrNoSubscription):
 		httputil.WriteError(w, http.StatusConflict, "NO_SUBSCRIPTION", "租户尚未开通服务期，请先开通后再续费", nil)
 	case errors.Is(err, ErrCatalogVersionExists):
@@ -280,6 +261,7 @@ func (h *Handler) internalRoutes() []router.Route {
 	return []router.Route{
 		{Method: "POST", Path: "/api/v1/internal/billing/deduct", Handler: h.InternalDeduct, AuthMode: "internal"},
 		{Method: "POST", Path: "/api/v1/internal/billing/check-quota", Handler: h.InternalCheckQuota, AuthMode: "internal"},
+		{Method: "POST", Path: "/api/v1/internal/billing/gate", Handler: h.InternalGate, AuthMode: "internal"},
 	}
 }
 
@@ -315,6 +297,29 @@ func (h *Handler) InternalCheckQuota(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httputil.WriteSuccess(w, CheckQuotaResponse{OK: true})
+}
+
+// InternalGate 是六产品统一的交付闸门（内部接口，供 API 同进程/worker 跨进程调用）。
+//
+// 契约（第 2 批与第 3 批的约定）：
+//   - 入参错误 → 400 INVALID_REQUEST（调用方 bug，不是业务拒绝）；
+//   - 业务结论（OPENED / REJECTED / UNKNOWN）一律 200，body 是完整 GateDecision，
+//     因为 gate 的 REJECTED 不是 HTTP 错误而是「决策」，调用方按 decision.allow 行事；
+//   - UNKNOWN 已按 fail-open 置 allow=true，并写了审计（response 里 audit_logged 标明是否落库）。
+//
+// 产品端点转发给客户时用 decision.http_status / decision.code / decision.message。
+func (h *Handler) InternalGate(w http.ResponseWriter, r *http.Request) {
+	var input GateRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, maxDeductBodyBytes)).Decode(&input); err != nil {
+		writeInternalBillingError(w, invalidf("invalid request body"))
+		return
+	}
+	decision, err := h.service.CheckGate(r.Context(), input)
+	if err != nil {
+		writeInternalBillingError(w, err)
+		return
+	}
+	httputil.WriteSuccess(w, decision)
 }
 
 // writeInternalBillingError 是内部扣量接口的错误映射：

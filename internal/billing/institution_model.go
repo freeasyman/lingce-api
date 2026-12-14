@@ -456,12 +456,44 @@ type FormalActivationRequest struct {
 	GiftNewcomer bool              `json:"giftNewcomer"`
 	Payment      ActivationPayment `json:"payment"`
 
-	SnakeProductCodes []string `json:"product_codes"`
-	SnakeBundleKey    string   `json:"bundle_key"`
-	SnakeEndDate      string   `json:"end_date"`
-	SnakeFromTrial    *bool    `json:"from_trial"`
-	SnakeGiftNewcomer *bool    `json:"gift_newcomer"`
+	// Selections 是「选产品 + 选订阅」的一步入口（P07）：
+	// 每个产品显式选一个订阅（当前每个产品只有一个 standard 订阅，空值按 standard）。
+	// 不传时按 ProductCodes 兼容旧调用方。
+	Selections []ProductSelection `json:"selections"`
+
+	// 销售政策（定价文 §1 ⑩「门市价不折，促销/折扣/赠量走销售政策」）：
+	// discountAmount > 0 时 policyNo 必填且必须命中有效政策；门市价不动，应收 = 门市价 - 折扣。
+	PolicyNo       string  `json:"policyNo"`
+	DiscountAmount Decimal `json:"discountAmount"`
+	PolicyReason   string  `json:"policyReason"`
+	// AllowNoConsultant 允许在没有咨询师岗位的机构开通赢客（D8/P12：默认拒绝，超管可显式放行）。
+	AllowNoConsultant bool `json:"allowNoConsultant"`
+
+	SnakeProductCodes      []string `json:"product_codes"`
+	SnakeBundleKey         string   `json:"bundle_key"`
+	SnakeEndDate           string   `json:"end_date"`
+	SnakeFromTrial         *bool    `json:"from_trial"`
+	SnakeGiftNewcomer      *bool    `json:"gift_newcomer"`
+	SnakePolicyNo          string   `json:"policy_no"`
+	SnakeDiscountAmount    Decimal  `json:"discount_amount"`
+	SnakePolicyReason      string   `json:"policy_reason"`
+	SnakeAllowNoConsultant *bool    `json:"allow_no_consultant"`
+
+	// subscriptions 是归一化后的「产品 → 订阅代码」，不参与 JSON 回显。
+	subscriptions map[string]string
 }
+
+// ProductSelection 是开通时的「选产品 + 选订阅」一项。
+type ProductSelection struct {
+	ProductCode  string `json:"product_code"`
+	Subscription string `json:"subscription,omitempty"`
+	// CamelProductCode 兼容运营端 camelCase 入参。
+	CamelProductCode  string `json:"productCode,omitempty"`
+	SnakeSubscription string `json:"subscription_code,omitempty"`
+}
+
+// StandardSubscriptionCode 是当前每个产品唯一的标准订阅代码（无档位，D4「无能力费名目」）。
+const StandardSubscriptionCode = "standard"
 
 // normalize 合并 camelCase / snake_case 入参并做基础校验。
 func (r FormalActivationRequest) normalize() (FormalActivationRequest, error) {
@@ -480,6 +512,18 @@ func (r FormalActivationRequest) normalize() (FormalActivationRequest, error) {
 	if r.SnakeGiftNewcomer != nil {
 		r.GiftNewcomer = *r.SnakeGiftNewcomer
 	}
+	if strings.TrimSpace(r.PolicyNo) == "" {
+		r.PolicyNo = r.SnakePolicyNo
+	}
+	if strings.TrimSpace(string(r.DiscountAmount)) == "" {
+		r.DiscountAmount = r.SnakeDiscountAmount
+	}
+	if strings.TrimSpace(r.PolicyReason) == "" {
+		r.PolicyReason = r.SnakePolicyReason
+	}
+	if r.SnakeAllowNoConsultant != nil {
+		r.AllowNoConsultant = *r.SnakeAllowNoConsultant
+	}
 	r.BundleKey = normalizeEnum(r.BundleKey)
 	r.EndDate = strings.TrimSpace(r.EndDate)
 
@@ -496,12 +540,77 @@ func (r FormalActivationRequest) normalize() (FormalActivationRequest, error) {
 		seen[code] = struct{}{}
 		codes = append(codes, code)
 	}
+	// 「选产品 + 选订阅」：selections 是 2027 的一步入口，productCodes 保留给旧调用方。
+	if len(codes) == 0 && len(r.Selections) > 0 {
+		for _, selection := range r.Selections {
+			code := normalizeEnum(firstNonEmpty(selection.ProductCode, selection.CamelProductCode))
+			if code == "" {
+				return FormalActivationRequest{}, invalidf("selections 里的产品代码不能为空")
+			}
+			if _, exists := seen[code]; exists {
+				continue
+			}
+			seen[code] = struct{}{}
+			codes = append(codes, code)
+		}
+	}
 	r.ProductCodes = codes
 	if len(codes) == 0 {
 		return FormalActivationRequest{}, invalidf("至少选一个产品")
 	}
 	if len(codes) > maxActiveProducts {
 		return FormalActivationRequest{}, invalidf("产品数量过多")
+	}
+	// 「选产品 + 选订阅」一步完成：selections 与 productCodes 二选一，
+	// 同时出现时以 selections 为准并校验两者一致，避免前端一半新一半旧导致漏开通。
+	subscriptions := make(map[string]string, len(codes))
+	if len(r.Selections) > 0 {
+		selectionCodes := make([]string, 0, len(r.Selections))
+		for _, selection := range r.Selections {
+			code := normalizeEnum(firstNonEmpty(selection.ProductCode, selection.CamelProductCode))
+			if code == "" {
+				return FormalActivationRequest{}, invalidf("selections 里的产品代码不能为空")
+			}
+			if _, exists := subscriptions[code]; exists {
+				return FormalActivationRequest{}, invalidf("产品 %s 重复选择", code)
+			}
+			subscription := strings.TrimSpace(firstNonEmpty(selection.Subscription, selection.SnakeSubscription))
+			if subscription == "" {
+				subscription = StandardSubscriptionCode
+			}
+			if subscription != StandardSubscriptionCode {
+				return FormalActivationRequest{}, invalidf("产品 %s 没有订阅 %s（当前每个产品只有一个 standard 订阅）", code, subscription)
+			}
+			subscriptions[code] = subscription
+			selectionCodes = append(selectionCodes, code)
+		}
+		if len(r.ProductCodes) > 0 && !sameStringSet(selectionCodes, r.ProductCodes) {
+			return FormalActivationRequest{}, invalidf("selections 与 productCodes 不一致，请只传其中一种")
+		}
+		r.ProductCodes = selectionCodes
+		codes = selectionCodes
+	} else {
+		for _, code := range codes {
+			subscriptions[code] = StandardSubscriptionCode
+		}
+	}
+	r.subscriptions = subscriptions
+	r.PolicyNo = strings.TrimSpace(r.PolicyNo)
+	r.PolicyReason = strings.TrimSpace(r.PolicyReason)
+	if _, err := normalizeAmount("discount_amount", r.DiscountAmount, maxCatalogAmount); err != nil {
+		return FormalActivationRequest{}, err
+	}
+	if strings.TrimSpace(string(r.DiscountAmount)) != "" {
+		cents, err := parseAmountCents(r.DiscountAmount)
+		if err != nil {
+			return FormalActivationRequest{}, invalidf("折扣金额 %s", err)
+		}
+		if cents > 0 && r.PolicyNo == "" {
+			return FormalActivationRequest{}, invalidf("有折扣时必须填销售政策号")
+		}
+	}
+	if len([]rune(r.PolicyReason)) > 500 {
+		return FormalActivationRequest{}, invalidf("折扣/赠量说明过长")
 	}
 	if r.EndDate == "" {
 		return FormalActivationRequest{}, invalidf("请填到期日")
@@ -529,14 +638,20 @@ func (r FormalActivationRequest) normalize() (FormalActivationRequest, error) {
 type TrialActivationRequest struct {
 	ProductCodes []string `json:"productCodes"`
 	Days         int      `json:"days"`
+	// AllowNoConsultant 允许在没有咨询师岗位的机构试用赢客（默认拒绝，见 P12）。
+	AllowNoConsultant bool `json:"allowNoConsultant"`
 
-	SnakeProductCodes []string `json:"product_codes"`
+	SnakeProductCodes      []string `json:"product_codes"`
+	SnakeAllowNoConsultant *bool    `json:"allow_no_consultant"`
 }
 
 // normalize 合并入参并校验试用天数。
 func (r TrialActivationRequest) normalize() (TrialActivationRequest, error) {
 	if len(r.ProductCodes) == 0 {
 		r.ProductCodes = r.SnakeProductCodes
+	}
+	if r.SnakeAllowNoConsultant != nil {
+		r.AllowNoConsultant = *r.SnakeAllowNoConsultant
 	}
 	codes := make([]string, 0, len(r.ProductCodes))
 	seen := make(map[string]struct{}, len(r.ProductCodes))
@@ -571,9 +686,12 @@ func (r TrialActivationRequest) normalize() (TrialActivationRequest, error) {
 type IncrementRequest struct {
 	Code  string `json:"code"`
 	Packs int    `json:"packs"`
+	// Unit 是增量单位：多单位产品（获客三件套）必填，单单位产品可省略。
+	Unit string `json:"unit"`
 
 	CamelProductCode string `json:"productCode"`
 	SnakeProductCode string `json:"product_code"`
+	SnakeUnit        string `json:"unit_code"`
 }
 
 // normalize 合并产品代码别名并校验包数（1..maxGiftPacks）。
@@ -585,57 +703,18 @@ func (r IncrementRequest) normalize() (IncrementRequest, error) {
 		r.Code = r.SnakeProductCode
 	}
 	r.Code = normalizeEnum(r.Code)
+	r.Unit = normalizeEnum(firstNonEmpty(r.Unit, r.SnakeUnit))
 	if r.Code == "" {
 		return IncrementRequest{}, invalidf("请选择产品")
+	}
+	if r.Unit != "" && !IsValidUnit(r.Unit) {
+		return IncrementRequest{}, invalidf("增量单位不合法")
 	}
 	if r.Packs < 1 {
 		return IncrementRequest{}, invalidf("包数至少 1")
 	}
 	if r.Packs > maxGiftPacks {
 		return IncrementRequest{}, invalidf("单次最多 %d 个增量包", maxGiftPacks)
-	}
-	return r, nil
-}
-
-// GiftIncrementRequest 是赠送增量包的请求体。
-type GiftIncrementRequest struct {
-	Code     string `json:"code"`
-	Packs    int    `json:"packs"`
-	Reason   string `json:"reason"`
-	Approver string `json:"approver"`
-
-	CamelProductCode string `json:"productCode"`
-	SnakeProductCode string `json:"product_code"`
-}
-
-// normalize 合并产品代码别名并校验赠送规则：原因必填，>1 包必须有审批人。
-func (r GiftIncrementRequest) normalize() (GiftIncrementRequest, error) {
-	if r.Code == "" {
-		r.Code = r.CamelProductCode
-	}
-	if r.Code == "" {
-		r.Code = r.SnakeProductCode
-	}
-	r.Code = normalizeEnum(r.Code)
-	r.Reason = strings.TrimSpace(r.Reason)
-	r.Approver = strings.TrimSpace(r.Approver)
-	if r.Code == "" {
-		return GiftIncrementRequest{}, invalidf("请选择产品")
-	}
-	if r.Packs < 1 {
-		return GiftIncrementRequest{}, invalidf("包数至少 1")
-	}
-	if r.Packs > maxGiftPacks {
-		return GiftIncrementRequest{}, invalidf("单次最多 %d 个增量包", maxGiftPacks)
-	}
-	if r.Reason == "" {
-		return GiftIncrementRequest{}, invalidf("请填赠送原因")
-	}
-	if len([]rune(r.Reason)) > 500 {
-		return GiftIncrementRequest{}, invalidf("赠送原因过长")
-	}
-	if r.Packs > 1 && r.Approver == "" {
-		return GiftIncrementRequest{}, invalidf("超过 1 个增量包需要审批人")
 	}
 	return r, nil
 }
@@ -878,6 +957,25 @@ type ProductDefinition struct {
 	Units    map[string]Decimal `json:"units"`
 	Inc      map[string]Decimal `json:"inc"`
 	IncPrice Decimal            `json:"incPrice"`
+	// IncPrices 是按单位的增量包价（获客三包三价）；IncPrice 保留为兼容字段（多单位时取最小值）。
+	IncPrices map[string]Decimal `json:"incPrices"`
+	// UnitPrices 是按单位的订阅均摊单价（元/单位），用于展示「订阅含 6,000 人次 = 6,000 元」。
+	UnitPrices map[string]Decimal `json:"unitPrices"`
+	// GateMode 是产品计量口径：per_action / per_output（G02 读这个字段）。
+	GateMode string `json:"gateMode"`
+	// PricingModel 是价目模型：legacy / per_unit。
+	PricingModel string `json:"pricingModel"`
+	// Subscriptions 是可选订阅（当前每个产品只有一个 standard）。
+	Subscriptions []SubscriptionOption `json:"subscriptions"`
+}
+
+// SubscriptionOption 是开通页「选订阅」的一项（每个产品一个标准订阅，无档位）。
+type SubscriptionOption struct {
+	Code         string             `json:"code"`
+	Name         string             `json:"name"`
+	Price        Decimal            `json:"price"`
+	Quotas       map[string]Decimal `json:"quotas"`
+	PriceVersion string             `json:"priceVersion"`
 }
 
 // BundleDefinition 是套餐（billingMock.ts 的 BundleDefinition + singlePrice）。

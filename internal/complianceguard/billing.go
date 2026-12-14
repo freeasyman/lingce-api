@@ -3,13 +3,12 @@ package complianceguard
 // 合规卫士（产品编码 hegui）的计费接入。
 //
 // 唯一交付点：一次沟通合规检查完成并落库（run 置 completed + 发现写入
-// compliance_findings），按录音时长扣 hour（recordings.duration 秒 / 3600，
-// 四舍五入到 2 位小数）；时长未知或不足 0.01 小时时跳过整笔。
+// compliance_findings）之后，扣 person 1 人次（一次检查 run）。
 //
 // 扣量在 completeCommunicationRun 的事务提交成功之后执行：ErrAlreadyDeducted
 // 视为幂等成功，其他错误只告警、不回滚已经落库的检查结果（MVP 允许欠扣）。
-// 用户主动触发的"开始检查"入口在真正调用模型之前做 CheckQuota 预检；额度不足
-// 返回 402 COMPLIANCE_QUOTA_EXHAUSTED，计费未接入或预检自身报错时放行（fail-open）。
+// 用户主动触发的"开始检查"入口在真正调用模型之前过统一 gate（compliance.check，
+// 校验开通 + 有效期 + 额度）；额度不足返回 402，计费未接入时放行。
 // 列表、详情、状态轮询、报告导出、员工改字均不扣量。
 
 import (
@@ -17,7 +16,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"math"
 	"net/http"
 	"strings"
 
@@ -28,8 +26,8 @@ import (
 const (
 	// complianceBillingProductCode 是合规卫士的产品编码。
 	complianceBillingProductCode = "hegui"
-	// complianceBillingUnitHour 是按录音时长计量的单位。
-	complianceBillingUnitHour = "hour"
+	// complianceGateAction 是 gate 映射表里的动作码（一次合规检查 = 1 人次）。
+	complianceGateAction = "compliance.check"
 	// complianceBillingReason 是写进额度流水的原因，便于运营对账。
 	complianceBillingReason = "合规卫士-沟通合规检查"
 )
@@ -64,7 +62,7 @@ func (e *complianceQuotaExhaustedError) Unwrap() []error {
 // 单元测试注入 fake，避免依赖真实数据库与计费事务。
 type billingService interface {
 	Deduct(ctx context.Context, input billing.DeductInput) (*billing.DeductResult, error)
-	CheckQuota(ctx context.Context, tenantID int64, productCode string, items []billing.DeductItem) error
+	CheckGate(ctx context.Context, req billing.GateRequest) (billing.GateDecision, error)
 }
 
 // UseBilling 给合规卫士模块接入计费：下游统一由 Service 持有计费能力，
@@ -92,96 +90,62 @@ func wrapBillingService(svc *billing.Service) billingService {
 	return svc
 }
 
-// recordingSeconds 读取录音时长（recordings.duration 单位为秒）。
-//
-// lookupRecordingDuration 是单测注入点；生产环境走数据库。查不到时返回错误，
-// 调用方按"时长未知"处理：跳过本次 hour 扣量/预检。
-func (s *Service) recordingSeconds(ctx context.Context, tenantID, recordingID int64) (int64, error) {
-	if s.lookupRecordingDuration != nil {
-		return s.lookupRecordingDuration(ctx, tenantID, recordingID)
-	}
-	if s.pool == nil {
-		return 0, fmt.Errorf("database pool is not configured")
-	}
-	var seconds int64
-	if err := s.pool.QueryRow(ctx, `
-		SELECT COALESCE(duration, 0)
-		FROM recordings
-		WHERE id=$1 AND tenant_id=$2 AND deleted_at IS NULL
-	`, recordingID, tenantID).Scan(&seconds); err != nil {
-		return 0, fmt.Errorf("load recording duration: %w", err)
-	}
-	return seconds, nil
-}
-
-// communicationCheckHours 把秒换算成小时，四舍五入到 2 位小数。
-func communicationCheckHours(seconds int64) float64 {
-	if seconds <= 0 {
-		return 0
-	}
-	return math.Round(float64(seconds)/3600*100) / 100
-}
-
-// communicationCheckDeductionInput 组装沟通合规检查的扣量请求：hour = 录音时长
-// （保留 2 位小数），幂等键固定为 compliance:run:<runID>:check。
-// 时长未知或四舍五入后为 0 时返回 ok=false，调用方跳过整笔扣量。
-func communicationCheckDeductionInput(tenantID int64, runID string, seconds int64) (billing.DeductInput, bool) {
+// communicationCheckDeductionInput 组装沟通合规检查的扣量请求：person 1 人次，
+// 幂等键固定为 compliance:run:<runID>:check（切单位不改键）。
+// runID 缺失时返回 ok=false，调用方跳过整笔扣量。
+func communicationCheckDeductionInput(tenantID int64, runID string) (billing.DeductInput, bool) {
 	runID = strings.TrimSpace(runID)
-	hours := communicationCheckHours(seconds)
-	if runID == "" || hours <= 0 {
+	if runID == "" {
 		return billing.DeductInput{}, false
 	}
 	return billing.DeductInput{
 		TenantID:       tenantID,
 		ProductCode:    complianceBillingProductCode,
-		Items:          []billing.DeductItem{{Unit: complianceBillingUnitHour, Amount: hours}},
+		Items:          []billing.DeductItem{{Unit: billing.UnitPerson, Amount: 1}},
 		IdempotencyKey: fmt.Sprintf("compliance:run:%s:check", runID),
 		Reason:         complianceBillingReason,
 	}, true
 }
 
-// ensureCommunicationQuota 是"开始检查"入口的交付前只读预检：hour = 本次录音时长。
+// ensureCommunicationQuota 是"开始检查"入口的交付前 gate：动作 compliance.check，
+// 一次动作 = 1 人次。
 //
-// 额度不足返回 ErrComplianceQuotaExhausted（入口拒绝开始检查）；时长未知时无法
-// 计量，放行；计费未接入或预检本身报错时放行并告警（fail-open），不能因计费故障
-// 拖垮合规检查。
-func (s *Service) ensureCommunicationQuota(ctx context.Context, tenantID, recordingID int64) error {
+// 额度不足返回 ErrComplianceQuotaExhausted（入口拒绝开始检查）；未开通/暂停/到期
+// 返回计费层错误，由 writeComplianceQuotaExhausted 映射成统一客户口径；计费未接入
+// 时放行。入参错误（动作未登记等）是调用方 bug，直接返回错误而不是 fail-open。
+func (s *Service) ensureCommunicationQuota(ctx context.Context, tenantID int64) error {
 	if s == nil || s.billing == nil {
 		return nil
 	}
-	seconds, err := s.recordingSeconds(ctx, tenantID, recordingID)
+	decision, err := s.billing.CheckGate(ctx, billing.GateRequest{
+		TenantID:   tenantID,
+		ActionCode: complianceGateAction,
+	})
 	if err != nil {
-		slog.Warn("compliance quota precheck skipped: recording duration unavailable",
-			"tenant_id", tenantID, "recording_id", recordingID, "error", err)
-		return nil
-	}
-	hours := communicationCheckHours(seconds)
-	if hours <= 0 {
-		slog.Warn("compliance quota precheck skipped: recording duration unknown",
-			"tenant_id", tenantID, "recording_id", recordingID, "seconds", seconds)
-		return nil
-	}
-	err = s.billing.CheckQuota(ctx, tenantID, complianceBillingProductCode,
-		[]billing.DeductItem{{Unit: complianceBillingUnitHour, Amount: hours}})
-	if err == nil {
-		return nil
-	}
-	gate, ok := billing.GateRejection(err)
-	if !ok {
-		// 计费自身故障仍 fail-open，不能因计费故障拖垮合规检查。
-		slog.Warn("compliance quota precheck failed, allowing check",
-			"tenant_id", tenantID, "recording_id", recordingID, "error", err)
-		return nil
-	}
-	if gate.Insufficient == nil {
-		if gate.Code == billing.CodeInsufficientEntitlement {
-			// 裸 ErrInsufficientEntitlement（无缺口明细）也要映射成本产品的拒绝错误。
-			return fmt.Errorf("%w: %w", ErrComplianceQuotaExhausted, billing.ErrInsufficientEntitlement)
-		}
-		// 服务暂停/到期：不能 fail-open，按统一客户口径阻断本次检查。
+		slog.Error("compliance gate request is invalid", "tenant_id", tenantID, "action", complianceGateAction, "error", err)
 		return err
 	}
-	return &complianceQuotaExhaustedError{insufficient: gate.Insufficient}
+	if decision.Allow {
+		return nil
+	}
+	// 防御：REJECTED 必须带可识别的 reason；没有就按计费故障 fail-closed，
+	// 不能因为返回 nil 被产品端当成放行。
+	if decision.Err() == nil {
+		slog.Error("billing gate rejected without a reason", "state", decision.State)
+		return fmt.Errorf("billing gate rejected without a reason: state=%s", decision.State)
+	}
+	gate, ok := billing.GateRejection(decision.Err())
+	if !ok {
+		return decision.Err()
+	}
+	if decision.Reason == billing.GateReasonInsufficient {
+		if gate.Insufficient != nil {
+			return &complianceQuotaExhaustedError{insufficient: gate.Insufficient}
+		}
+		return fmt.Errorf("%w: %w", ErrComplianceQuotaExhausted, billing.ErrInsufficientEntitlement)
+	}
+	// 未开通 / 暂停 / 到期：不能 fail-open，按统一客户口径阻断本次检查。
+	return decision.Err()
 }
 
 // releaseCommunicationRunClaim 在预检拒绝时撤销刚抢占的 processing 记录，
@@ -201,20 +165,14 @@ func (s *Service) releaseCommunicationRunClaim(ctx context.Context, runID, execu
 	return nil
 }
 
-// chargeCommunicationCheck 在沟通合规检查成功落库（事务已提交）后扣 hour。
+// chargeCommunicationCheck 在沟通合规检查成功落库（事务已提交）后扣 person 1 人次。
 //
-// 时长未知时跳过扣量（无法计量小时数）；扣量失败只告警，不回滚已经完成的检查结果。
-func (s *Service) chargeCommunicationCheck(ctx context.Context, tenantID, recordingID int64, runID string) {
+// 扣量失败只告警，不回滚已经完成的检查结果。
+func (s *Service) chargeCommunicationCheck(ctx context.Context, tenantID int64, runID string) {
 	if s == nil || s.billing == nil {
 		return
 	}
-	seconds, err := s.recordingSeconds(ctx, tenantID, recordingID)
-	if err != nil {
-		slog.Warn("compliance deduction skipped: recording duration unavailable",
-			"tenant_id", tenantID, "recording_id", recordingID, "run_id", runID, "error", err)
-		return
-	}
-	input, ok := communicationCheckDeductionInput(tenantID, runID, seconds)
+	input, ok := communicationCheckDeductionInput(tenantID, runID)
 	if !ok {
 		return
 	}
@@ -236,7 +194,7 @@ func deductOrWarn(ctx context.Context, svc billingService, input billing.DeductI
 }
 
 // writeComplianceQuotaExhausted 用本模块既有的错误响应格式返回额度不足：
-// 402 Payment Required + COMPLIANCE_QUOTA_EXHAUSTED，details 带产品与缺口明细。
+// 402 Payment Required + INSUFFICIENT_ENTITLEMENT，details 带产品与缺口明细。
 func writeComplianceQuotaExhausted(w http.ResponseWriter, cause error) {
 	details := map[string]any{"product_code": complianceBillingProductCode}
 	gate, ok := billing.GateRejection(cause)

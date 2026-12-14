@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/freeasyman/lingce-api/internal/contract"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -52,11 +53,11 @@ ORDER BY product_code, unit, edition, quota_type
 FOR UPDATE`
 
 // upsertRenewedEntitlementSQL 续费时整行覆盖额度状态（granted/used/rollover/balance 都是新周期的值），
-// 租户之前没有的行则新插一条。
+// 租户之前没有的行则新插一条。period_id 只补空，不覆盖运营已手工归属的合同行。
 const upsertRenewedEntitlementSQL = `
 INSERT INTO product_entitlements (tenant_id, product_code, unit, edition, quota_type,
-       granted, used, rollover_bal, balance, period_end, status)
-VALUES ($1, $2, $3, $4, $5, $6::numeric, $7::numeric, $8::numeric, $9::numeric, $10::date, $11)
+       granted, used, rollover_bal, balance, period_end, status, period_id)
+VALUES ($1, $2, $3, $4, $5, $6::numeric, $7::numeric, $8::numeric, $9::numeric, $10::date, $11, $12)
 ON CONFLICT (tenant_id, product_code, unit, edition, quota_type)
 DO UPDATE SET granted = EXCLUDED.granted,
               used = EXCLUDED.used,
@@ -64,6 +65,7 @@ DO UPDATE SET granted = EXCLUDED.granted,
               balance = EXCLUDED.balance,
               period_end = EXCLUDED.period_end,
               status = EXCLUDED.status,
+              period_id = COALESCE(product_entitlements.period_id, EXCLUDED.period_id),
               updated_at = NOW()`
 
 // insertRenewLedgerSQL 写续费流水：grant（新授予 / 上期结转）与 usage（清零）共用一条 SQL。
@@ -76,8 +78,13 @@ VALUES ($1, $2, $3, $4, $5::numeric, $6, $7, $8, $9)`
 //  1. 抢占订单行（activated_at IS NULL），影响 0 行直接返回冲突；
 //  2. 锁租户行 + 最新订阅行：没有订阅返回 ErrNoSubscription；
 //  3. 锁住租户全部额度行，用 planRenewal 算出新服务期、逐行结转与新授予；
-//  4. 写回服务期（延长/重算）→ 覆盖额度行 → 写流水；
+//  4. 写回服务期（延长/重算）→ 建/复用合同行（periodID）→ 覆盖额度行（带 periodID）
+//     → 同事务把历史 NULL 行 attach 到合同行 → 写流水；
 //  5. 读回订单并提交。
+//
+// 第 4 步的 periodID 是发布阻断缺陷修复：旧链路不写 period_id，续费新增的行
+// （以及订单里新加的产品行）会成为 active + NULL period，contract.ProductActive
+// 判「未开通」→ 门户 token 访问产品 API 一律 403。
 //
 // 结转公式本身是纯函数（见 renew.go），这里只负责"同一事务内取数 → 落库"。
 func (s *Store) RenewOrder(ctx context.Context, input RenewOrderInput) (Order, ServicePeriod, error) {
@@ -144,6 +151,12 @@ func (s *Store) RenewOrder(ctx context.Context, input RenewOrderInput) (Order, S
 		return Order{}, ServicePeriod{}, fmt.Errorf("extend tenant subscription: %w", err)
 	}
 
+	// 续费产生的额度行必须挂到本次续费复用/新建的合同行上（同事务，提交后不存在 NULL period）。
+	periodID, err := ensureRenewalPeriodTx(ctx, tx, tenantID, plan.Period, PeriodSourceRenewal, string(contract.Formal))
+	if err != nil {
+		return Order{}, ServicePeriod{}, err
+	}
+
 	for _, update := range plan.Updates {
 		if _, err := tx.Exec(ctx, upsertRenewedEntitlementSQL,
 			tenantID,
@@ -157,10 +170,16 @@ func (s *Store) RenewOrder(ctx context.Context, input RenewOrderInput) (Order, S
 			update.Balance.String(),
 			update.PeriodEnd,
 			update.Status,
+			periodID,
 		); err != nil {
 			return Order{}, ServicePeriod{}, fmt.Errorf("apply renewed entitlement %s/%s/%s/%s: %w",
 				update.ProductCode, update.Unit, update.Edition, update.QuotaType, err)
 		}
+	}
+
+	// 历史遗留的 NULL 行在同一事务内补齐（只填空值，不动运营手工归属）。
+	if err := s.AttachEntitlementsTx(ctx, tx, tenantID, periodID); err != nil {
+		return Order{}, ServicePeriod{}, err
 	}
 
 	for _, entry := range plan.Ledger {

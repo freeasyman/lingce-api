@@ -142,7 +142,6 @@ func (h *Handler) ExportDocx(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(data)
 }
 
-
 // exportFileName 导出文件名：口播三态、分镜、图文各自可区分，
 // 否则三个按钮下下来全叫"内容.docx"，浏览器还会自动改名（（1）（2））。
 func exportFileName(title, mode string, hasChapters, hasSegments bool) string {

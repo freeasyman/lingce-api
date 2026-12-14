@@ -69,7 +69,7 @@ func TestBatch3HTTPInvoiceExportAndCatalog(t *testing.T) {
 	orderID := env.firstOrderID(institution.ID)
 
 	// 1. 新建开票记录（真实 JSON 请求体：数字金额 + camelCase）。
-	createBody := fmt.Sprintf(`{"tenantId":%d,"orderId":%d,"amount":12600,"invoiceType":"增值税专用","title":"HTTP测试门诊部有限公司","taxNo":"91310000HTTPTEST","note":"HTTP 联调"}`,
+	createBody := fmt.Sprintf(`{"tenantId":%d,"orderId":%d,"amount":6000,"invoiceType":"增值税专用","title":"HTTP测试门诊部有限公司","taxNo":"91310000HTTPTEST","note":"HTTP 联调"}`,
 		institution.ID, orderID)
 	created := batch3Request(t, mux, http.MethodPost, "/api/v1/ops/billing/invoices", token, createBody)
 	if created.Code != http.StatusOK {
@@ -77,7 +77,7 @@ func TestBatch3HTTPInvoiceExportAndCatalog(t *testing.T) {
 	}
 	var invoice billing.Invoice
 	batch3Decode(t, created, &invoice)
-	if invoice.ID <= 0 || invoice.Status != billing.InvoiceStatusApplied || invoice.Amount.String() != "12600.00" {
+	if invoice.ID <= 0 || invoice.Status != billing.InvoiceStatusApplied || invoice.Amount.String() != "6000.00" {
 		t.Fatalf("创建发票返回不对: %+v", invoice)
 	}
 
@@ -158,7 +158,7 @@ INSERT INTO product_catalog (product_code, product_name, edition, price_version,
 VALUES ($1, 'HTTP 改价测试', 'standard', '2026', 1000, '{"hour":10}'::jsonb, 100, '{"hour":5}'::jsonb)`, productCode); err != nil {
 		t.Fatalf("插入 HTTP 测试产品失败: %v", err)
 	}
-	versionBody := fmt.Sprintf(`{"productCode":%q,"unit":"hour","annualPrice":1200,"incrementPrice":150,"incrementSize":7,"effectiveFrom":%q,"approver":"王院长","reason":"HTTP 改价联调"}`,
+	versionBody := fmt.Sprintf(`{"productCode":%q,"unit":"hour","annualPrice":1200,"incrementPrice":900,"incrementSize":7,"effectiveFrom":%q,"approver":"王院长","reason":"HTTP 改价联调"}`,
 		productCode, time.Now().Format("2006-01-02"))
 	version := batch3Request(t, mux, http.MethodPost, "/api/v1/ops/billing/catalog/versions", token, versionBody)
 	if version.Code != http.StatusCreated {

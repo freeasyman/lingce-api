@@ -19,7 +19,8 @@ type Repository interface {
 	// LoadReplay 读某幂等键对应扣量的流水金额与当前余额，用于幂等命中时回放结果。
 	LoadReplay(ctx context.Context, tenantID int64, productCode, idempotencyKey string, units []string) (*DeductResult, error)
 	ListCatalog(ctx context.Context, filter CatalogFilter) ([]CatalogItem, error)
-	InsertCatalogVersion(ctx context.Context, input CatalogVersionInput) (CatalogItem, error)
+	// ListCatalogUnits 读取按单位的价目（product_catalog_units）；旧价目无按单位行时返回空。
+	ListCatalogUnits(ctx context.Context, filter CatalogUnitFilter) ([]CatalogUnit, error)
 	ListEntitlements(ctx context.Context, tenantID int64, product string, includeZero bool) ([]Entitlement, error)
 	GetServicePeriod(ctx context.Context, tenantID int64) (*ServicePeriod, error)
 	ListLedger(ctx context.Context, query LedgerQuery) ([]LedgerEntry, int64, error)
@@ -43,6 +44,10 @@ type Repository interface {
 	// GetSubscriptionState 返回机构的服务闸门状态："" / "paused"。
 	// 扣量与预检在进入额度计算前先过这道闸门（暂停的机构一律拒绝）。
 	GetSubscriptionState(ctx context.Context, tenantID int64) (string, error)
+	// GetGateProductState 读产品开通/暂停状态（gate 只读，不开事务、不加锁）。
+	GetGateProductState(ctx context.Context, tenantID int64, productCode string) (GateProductState, error)
+	// InsertGateAudit 写 gate UNKNOWN（fail-open）的审计日志，best-effort。
+	InsertGateAudit(ctx context.Context, input GateAuditInput) error
 
 	// 阶段 E：续费结转（activate mode=renew）与每日到期处理。
 	RenewOrder(ctx context.Context, input RenewOrderInput) (Order, ServicePeriod, error)
@@ -74,7 +79,8 @@ var _ Repository = (*Store)(nil)
 const catalogColumns = `product_code, product_name, edition, price_version,
        annual_price::text, COALESCE(quotas, '{}'::jsonb)::text,
        increment_price::text, COALESCE(increments, '{}'::jsonb)::text, is_active,
-       COALESCE(to_char(effective_from, 'YYYY-MM-DD'), ''), approver, reason`
+       COALESCE(to_char(effective_from, 'YYYY-MM-DD'), ''), approver, reason,
+       gate_mode, pricing_model`
 
 // listCatalogSQL 返回过滤后的全部版本，由 service 层按 product+edition 选最新版本。
 // 这样"版本过滤"是可单测的纯逻辑，不依赖 SQL 方言。
@@ -114,8 +120,10 @@ func (s *Store) ListCatalog(ctx context.Context, filter CatalogFilter) ([]Catalo
 // 两种上下文里被 PostgreSQL 推断成冲突类型（SQLSTATE 42P08）。
 const insertCatalogVersionSQL = `
 INSERT INTO product_catalog (product_code, product_name, edition, price_version, annual_price, quotas,
-                             increment_price, increments, effective_from, approver, reason)
-VALUES ($1, $2, $3, $4, $5::numeric, $6::jsonb, $7::numeric, $8::jsonb, $9::date, $10, $11)
+                             increment_price, increments, effective_from, approver, reason,
+                             gate_mode, pricing_model)
+VALUES ($1, $2, $3, $4, $5::numeric, $6::jsonb, $7::numeric, $8::jsonb, $9::date, $10, $11,
+        $12, $13)
 RETURNING ` + catalogColumns
 
 // lookupProductNameSQL 取同产品任意一条非空产品名，用于新版本继承名字。
@@ -128,13 +136,9 @@ ORDER BY price_version DESC, id DESC
 LIMIT 1
 `
 
-// InsertCatalogVersion 新增一个价目版本；唯一键冲突返回 ErrCatalogVersionExists。
-func (s *Store) InsertCatalogVersion(ctx context.Context, input CatalogVersionInput) (CatalogItem, error) {
-	productName, err := s.resolveProductName(ctx, input)
-	if err != nil {
-		return CatalogItem{}, err
-	}
-	row := s.pool.QueryRow(ctx, insertCatalogVersionSQL,
+// catalogVersionArgs 组装新增价目版本的 SQL 参数（列顺序见 insertCatalogVersionSQL）。
+func catalogVersionArgs(input CatalogVersionInput, productName string) []any {
+	return []any{
 		input.ProductCode,
 		productName,
 		input.Edition,
@@ -146,7 +150,25 @@ func (s *Store) InsertCatalogVersion(ctx context.Context, input CatalogVersionIn
 		effectiveFromParam(input.EffectiveFrom),
 		input.Approver,
 		input.Reason,
-	)
+		gateModeOrDefault(input.GateMode),
+		pricingModelOrDefault(input.PricingModel),
+	}
+}
+
+// InsertCatalogVersionWithUnits 在同一事务里写入价目版本与按单位价格。
+// 唯一键冲突返回 ErrCatalogVersionExists（整个事务回滚，不会留下没有单位价格的版本）。
+func (s *Store) InsertCatalogVersionWithUnits(ctx context.Context, input CatalogVersionInput, units []CatalogUnit) (CatalogItem, error) {
+	productName, err := s.resolveProductName(ctx, input)
+	if err != nil {
+		return CatalogItem{}, err
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return CatalogItem{}, fmt.Errorf("begin catalog version transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	row := tx.QueryRow(ctx, insertCatalogVersionSQL, catalogVersionArgs(input, productName)...)
 	item, err := scanCatalogItem(row.Scan)
 	if err != nil {
 		if isUniqueViolation(err) {
@@ -154,7 +176,27 @@ func (s *Store) InsertCatalogVersion(ctx context.Context, input CatalogVersionIn
 		}
 		return CatalogItem{}, fmt.Errorf("insert product catalog version: %w", err)
 	}
+	if err := insertCatalogUnitsTx(ctx, tx, units); err != nil {
+		return CatalogItem{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return CatalogItem{}, fmt.Errorf("commit catalog version transaction: %w", err)
+	}
 	return item, nil
+}
+
+// insertCatalogUnitsTx 在事务内批量写入按单位价格。
+func insertCatalogUnitsTx(ctx context.Context, tx pgx.Tx, items []CatalogUnit) error {
+	for _, item := range items {
+		if _, err := tx.Exec(ctx, insertCatalogUnitSQL,
+			item.ProductCode, item.Edition, item.PriceVersion, normalizeEnum(item.Unit), item.PriceModel,
+			item.BaseQuota.String(), item.UnitPrice.String(),
+			item.IncrementSize.String(), item.IncrementPrice.String()); err != nil {
+			return fmt.Errorf("insert product catalog unit %s/%s/%s/%s: %w",
+				item.ProductCode, item.Edition, item.PriceVersion, item.Unit, err)
+		}
+	}
+	return nil
 }
 
 // resolveProductName 返回新版本应写入的产品名：请求显式给了就用请求值，
@@ -445,6 +487,8 @@ func scanCatalogItem(scan func(dest ...any) error) (CatalogItem, error) {
 		&item.EffectiveFrom,
 		&item.Approver,
 		&item.Reason,
+		&item.GateMode,
+		&item.PricingModel,
 	); err != nil {
 		return CatalogItem{}, err
 	}

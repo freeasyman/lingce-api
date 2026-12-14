@@ -274,14 +274,14 @@ Authorization: Bearer <admin|employee token>
 | 参数 | 位置 | 必填 | 说明 |
 |------|------|------|------|
 | id | path | 是 | 租户 id |
-| product / unit | query | 否 | 按产品、计量单位过滤（unit 需为 `hour`/`record`/`round`/`shot`/`prompt`/`person`） |
+| product / unit | query | 否 | 按产品、计量单位过滤（unit 需为 `person`/`shot`/`record`/`video_script`；`hour`/`round`/`prompt` 为历史只读单位，仅双代期可查） |
 | from / to | query | 否 | 时间范围，from 不能晚于 to |
 | page / page_size | query | 否 | 默认 1 / 50，page_size 上限 200 |
 
 请求示例：
 
 ```http
-GET /api/v1/tenants/9/entitlement-ledger?product=yingke&unit=hour&from=2026-11-01&to=2026-11-30&page=1&page_size=50
+GET /api/v1/tenants/9/entitlement-ledger?product=yingke&unit=person&from=2026-11-01&to=2026-11-30&page=1&page_size=50
 Authorization: Bearer <admin|employee token>
 ```
 

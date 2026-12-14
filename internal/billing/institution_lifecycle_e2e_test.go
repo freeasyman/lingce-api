@@ -43,8 +43,9 @@ func activateLifecycleInstitution(t *testing.T, env *billingTestEnv, products ..
 	institution := createLifecycleInstitution(t, env, "生命周期测试机构")
 	endDate := time.Now().AddDate(1, 0, 0).Format("2006-01-02")
 	activated, err := env.svc.ActivateFormal(env.ctx, institution.ID, billing.FormalActivationRequest{
-		ProductCodes: products,
-		EndDate:      endDate,
+		ProductCodes:      products,
+		EndDate:           endDate,
+		AllowNoConsultant: true,
 	}, env.adminID)
 	if err != nil {
 		t.Fatalf("正式开通失败: %v", err)
@@ -72,11 +73,11 @@ func lifecycleDeductService(env *billingTestEnv) *billing.Service {
 	return billing.NewService(billing.NewStore(env.pool))
 }
 
-func lifecycleDeduct(env *billingTestEnv, tenantID int64, key string, hours float64) error {
+func lifecycleDeduct(env *billingTestEnv, tenantID int64, key string, people float64) error {
 	_, err := lifecycleDeductService(env).Deduct(env.ctx, billing.DeductInput{
 		TenantID:       tenantID,
 		ProductCode:    "yingke",
-		Items:          []billing.DeductItem{{Unit: "hour", Amount: hours}},
+		Items:          []billing.DeductItem{{Unit: "person", Amount: people}},
 		IdempotencyKey: key,
 		Reason:         "第2批生命周期联调",
 	})
@@ -158,7 +159,7 @@ SELECT paused_at, paused_reason FROM tenants WHERE id = $1`, tenantID).Scan(&dbP
 	}
 	var checkErr error
 	if checkErr = lifecycleDeductService(env).CheckQuota(env.ctx, tenantID, "yingke",
-		[]billing.DeductItem{{Unit: "hour", Amount: 1}}); !errors.Is(checkErr, billing.ErrSubscriptionPaused) {
+		[]billing.DeductItem{{Unit: "person", Amount: 1}}); !errors.Is(checkErr, billing.ErrSubscriptionPaused) {
 		t.Fatalf("暂停期间预检应返回 ErrSubscriptionPaused，实际 %v", checkErr)
 	}
 	if after := ledgerCount(t, env, tenantID); after != ledgerBefore {
@@ -319,19 +320,19 @@ func TestInstitutionEntitlementCorrection(t *testing.T) {
 	institution := activateLifecycleInstitution(t, env)
 	tenantID := institution.ID
 
-	beforeGranted, _, beforeBalance, _ := entitlementSnapshot(t, env, tenantID, "yingke", "hour")
-	if beforeGranted != "400.00" || beforeBalance != "400.00" {
+	beforeGranted, _, beforeBalance, _ := entitlementSnapshot(t, env, tenantID, "yingke", "person")
+	if beforeGranted != "2000.00" || beforeBalance != "2000.00" {
 		t.Fatalf("开通后额度不对: granted=%s balance=%s", beforeGranted, beforeBalance)
 	}
 
-	// 正向 +10：不需要审批人（< 1 包 80 小时）。
+	// 正向 +10：不需要审批人（< 1 包 1,000 人次）。
 	afterAdd, err := env.svc.CorrectEntitlement(env.ctx, tenantID, billing.EntitlementCorrectionRequest{
-		ProductCode: "yingke", Unit: "hour", Amount: "10", Reason: "补录交付差异",
+		ProductCode: "yingke", Unit: "person", Amount: "10", Reason: "补录交付差异",
 	}, env.adminID)
 	if err != nil {
 		t.Fatalf("正向调额度失败: %v", err)
 	}
-	if got := afterAdd.Products["yingke"]["hour"]; got.Granted != "410.00" || got.Balance != "410.00" || got.Used != "0.00" {
+	if got := afterAdd.Products["yingke"]["person"]; got.Granted != "2010.00" || got.Balance != "2010.00" || got.Used != "0.00" {
 		t.Fatalf("正向调额度后额度不对: %+v", got)
 	}
 	var grantType, grantSource, grantReason, grantAmount string
@@ -350,12 +351,12 @@ ORDER BY id DESC LIMIT 1`, tenantID).Scan(&grantType, &grantSource, &grantReason
 
 	// 负向 -5：改 granted/balance，used 不变。
 	afterSub, err := env.svc.CorrectEntitlement(env.ctx, tenantID, billing.EntitlementCorrectionRequest{
-		ProductCode: "yingke", Unit: "hour", Amount: "-5", Reason: "录错回退",
+		ProductCode: "yingke", Unit: "person", Amount: "-5", Reason: "录错回退",
 	}, env.adminID)
 	if err != nil {
 		t.Fatalf("负向调额度失败: %v", err)
 	}
-	if got := afterSub.Products["yingke"]["hour"]; got.Granted != "405.00" || got.Balance != "405.00" || got.Used != "0.00" {
+	if got := afterSub.Products["yingke"]["person"]; got.Granted != "2005.00" || got.Balance != "2005.00" || got.Used != "0.00" {
 		t.Fatalf("负向调额度后额度不对: %+v", got)
 	}
 	var subType, subAmount string
@@ -371,31 +372,31 @@ ORDER BY id DESC LIMIT 1`, tenantID).Scan(&subType, &subAmount); err != nil {
 
 	// 负数不能把余额减成负数。
 	if _, err := env.svc.CorrectEntitlement(env.ctx, tenantID, billing.EntitlementCorrectionRequest{
-		ProductCode: "yingke", Unit: "hour", Amount: "-1000", Reason: "超额回退",
+		ProductCode: "yingke", Unit: "person", Amount: "-3000", Reason: "超额回退",
 	}, env.adminID); err == nil {
 		t.Fatal("减少超过余额应被拒绝")
 	} else if _, ok := err.(*billing.ValidationError); !ok {
 		t.Fatalf("减少超过余额应返回 ValidationError，实际 %T %v", err, err)
 	}
-	_, _, balanceAfterReject, _ := entitlementSnapshot(t, env, tenantID, "yingke", "hour")
-	if balanceAfterReject != "405.00" {
+	_, _, balanceAfterReject, _ := entitlementSnapshot(t, env, tenantID, "yingke", "person")
+	if balanceAfterReject != "2005.00" {
 		t.Fatalf("被拒绝的负向调整不应改余额，实际 %s", balanceAfterReject)
 	}
 
-	// 达到 1 个增量包（80 小时）需要审批人。
+	// 达到 1 个增量包（1,000 人次）需要审批人。
 	if _, err := env.svc.CorrectEntitlement(env.ctx, tenantID, billing.EntitlementCorrectionRequest{
-		ProductCode: "yingke", Unit: "hour", Amount: "80", Reason: "补一年包",
+		ProductCode: "yingke", Unit: "person", Amount: "1000", Reason: "补一年包",
 	}, env.adminID); err == nil || !strings.Contains(err.Error(), "审批人") {
 		t.Fatalf("达到 1 包且无审批人应被拒绝，实际 %v", err)
 	}
 	withApprover, err := env.svc.CorrectEntitlement(env.ctx, tenantID, billing.EntitlementCorrectionRequest{
-		ProductCode: "yingke", Unit: "hour", Amount: "80", Reason: "补一年包", Approver: "胡晓敏",
+		ProductCode: "yingke", Unit: "person", Amount: "1000", Reason: "补一年包", Approver: "胡晓敏",
 	}, env.adminID)
 	if err != nil {
 		t.Fatalf("带审批人的大额调额度失败: %v", err)
 	}
-	if got := withApprover.Products["yingke"]["hour"]; got.Balance != "485.00" {
-		t.Fatalf("大额调整后余额应为 485，实际 %s", got.Balance)
+	if got := withApprover.Products["yingke"]["person"]; got.Balance != "3005.00" {
+		t.Fatalf("大额调整后余额应为 3005，实际 %s", got.Balance)
 	}
 	var approverReason string
 	if err := env.pool.QueryRow(env.ctx, `
@@ -425,14 +426,14 @@ ORDER BY id DESC LIMIT 1`, tenantID).Scan(&approverReason); err != nil {
 	if corrections[0].Deliverable != "人工调额度" {
 		t.Fatalf("更正明细的 deliverable 应为「人工调额度」，实际 %q", corrections[0].Deliverable)
 	}
-	// 最新一条是 +80，上一条是 -5，再上一条是 +10；金额保留符号，前端按符号展示。
-	if corrections[0].Amount != "80.00" || corrections[1].Amount != "-5.00" || corrections[2].Amount != "10.00" {
+	// 最新一条是 +1000，上一条是 -5，再上一条是 +10；金额保留符号，前端按符号展示。
+	if corrections[0].Amount != "1000.00" || corrections[1].Amount != "-5.00" || corrections[2].Amount != "10.00" {
 		t.Fatalf("更正明细金额不对：%+v", corrections)
 	}
 
 	// 不存在的产品/单位 → 409。
 	if _, err := env.svc.CorrectEntitlement(env.ctx, tenantID, billing.EntitlementCorrectionRequest{
-		ProductCode: "tingxie", Unit: "hour", Amount: "1", Reason: "补录",
+		ProductCode: "tingxie", Unit: "person", Amount: "1", Reason: "补录",
 	}, env.adminID); !errors.Is(err, billing.ErrProductNotActive) {
 		t.Fatalf("未开通产品调额度应返回 ErrProductNotActive，实际 %v", err)
 	}

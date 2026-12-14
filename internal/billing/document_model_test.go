@@ -88,13 +88,14 @@ func trialInstitution() *Institution {
 		Mode:    AccountModeTrial,
 		Open:    true,
 		Products: map[string]map[string]InstitutionQuota{
-			"tingxie": {
-				"record": {Granted: "48", Used: "0"},
-				"round":  {Granted: "96", Used: "0"},
-				"hour":   {Granted: "8", Used: "0"},
+			"tingxie": {"person": {Granted: "96", Used: "0"}},
+			"hegui":   {"person": {Granted: "115", Used: "0"}},
+			"huoke": {
+				"shot":         {Granted: "96", Used: "0"},
+				"record":       {Granted: "10", Used: "0"},
+				"video_script": {Granted: "10", Used: "0"},
 			},
-			"hegui":   {"hour": {Granted: "8", Used: "0"}},
-			"suifang": {"hour": {Granted: "8", Used: "0"}},
+			"suifang": {"person": {Granted: "115", Used: "0"}},
 		},
 		Admins: []InstitutionAdmin{{ID: 1, Name: "李强", Phone: "13900002002", Role: "主管理员"}},
 	}
@@ -132,15 +133,20 @@ func TestBuildDocumentLetterTrial(t *testing.T) {
 	if !strings.Contains(letter.InfoRows[0].Value, "共 14 天") || !strings.Contains(letter.InfoRows[0].Value, "2026 年 11 月 25 日") {
 		t.Fatalf("试用期限行不对: %+v", letter.InfoRows[0])
 	}
-	if len(letter.Products) != 3 {
-		t.Fatalf("产品行数 = %d, want 3: %+v", len(letter.Products), letter.Products)
+	if len(letter.Products) != 4 {
+		t.Fatalf("产品行数 = %d, want 4: %+v", len(letter.Products), letter.Products)
 	}
-	// 产品按价目表顺序（赢客/客户/随访/听写/合规/获客），单位按 record/round/hour 说人话。
-	if letter.Products[0].Name != "随访顾问" || letter.Products[2].Name != "合规卫士" {
+	// 产品按价目表顺序（赢客/客户/随访/听写/合规/获客）；单位按 2027 口径说人话，
+	// 2027 已退休的 round/prompt 不再出现在任何通知函里。
+	if letter.Products[0].Name != "随访顾问" || letter.Products[1].Name != "听写病历" ||
+		letter.Products[2].Name != "合规卫士" || letter.Products[3].Name != "获客先锋" {
 		t.Fatalf("产品顺序不对: %+v", letter.Products)
 	}
-	if got := letter.Products[1].Quota; got != "48 份病历　/　96 轮质控　/　8 小时接诊录音" {
+	if got := letter.Products[1].Quota; got != "96 人次接诊" {
 		t.Fatalf("听写病历额度 = %q", got)
+	}
+	if got := letter.Products[3].Quota; got != "96 张图片　/　10 篇文章　/　10 条视频脚本" {
+		t.Fatalf("获客额度 = %q", got)
 	}
 	if !strings.Contains(strings.Join(letter.StartItems, "|"), "139 0000 2002") {
 		t.Fatalf("开始使用应带管理员手机号: %+v", letter.StartItems)

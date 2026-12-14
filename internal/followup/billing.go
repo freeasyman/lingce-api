@@ -3,15 +3,13 @@ package followup
 // 随访顾问（产品编码 suifang）的计费接入。
 //
 // 唯一交付点：processRun 中随访任务成功持久化（saveGeneratedTasks 写入
-// recording_tasks）且至少生成 1 条任务之后，按录音时长扣 hour
-// （recordings.duration 秒 / 3600，保留 2 位小数）；时长未知或为 0 时跳过整笔。
+// recording_tasks）且至少生成 1 条任务之后，扣 person 1 人次（一次随访分析）。
 // 模型返回空任务列表属于空交付，不扣量，并由 settleGeneratedTasks 把 run
 // 收敛为 failed（EMPTY_DELIVERY）。
 //
 // 该产品由 worker 异步触发、没有用户点击入口，因此在调用模型之前做一次只读
-// CheckQuota 软闸门：额度不足时不调模型、不扣量，把本次 run 标记为 failed
-// （last_error_code=QUOTA_EXHAUSTED）并写明原因；计费未接入或预检报非
-// ErrInsufficientEntitlement 错误时放行（fail-open）。
+// gate（动作 followup.analysis）：gate 校验「开通 + 有效期 + 额度」，拒绝时不调
+// 模型、不扣量，把本次 run 标记为 failed 并写明原因；计费未接入时放行。
 //
 // 扣量一律发生在业务成功落库之后：ErrAlreadyDeducted 视为幂等成功，其他错误
 // 只告警、不回滚已经落库的随访任务（MVP 允许欠扣）。
@@ -21,7 +19,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"math"
 
 	"github.com/freeasyman/lingce-api/internal/billing"
 	"github.com/freeasyman/lingce-api/pkg/llmgateway"
@@ -30,22 +27,24 @@ import (
 const (
 	// followupBillingProductCode 是随访顾问的产品编码。
 	followupBillingProductCode = "suifang"
-	// followupBillingUnitHour 是按录音时长计量的单位。
-	followupBillingUnitHour = "hour"
+	// followupGateAction 是 gate 映射表里的动作码（一次随访分析 = 1 人次）。
+	followupGateAction = "followup.analysis"
 	// followupBillingReason 是写进额度流水的原因，便于运营对账。
 	followupBillingReason = "随访顾问-随访分析"
-	// followupQuotaExhaustedCode 是软闸门拒绝时写进 run 的失败码。
+	// followupQuotaExhaustedCode 是 gate 拒绝时写进 run 的失败码。
 	followupQuotaExhaustedCode = "QUOTA_EXHAUSTED"
 	// followupSubscriptionPausedCode / followupSubscriptionExpiredCode 是服务闸门
 	// 拒绝时写进 run 的失败码，与客户侧错误码保持一致。
 	followupSubscriptionPausedCode  = billing.CodeSubscriptionPaused
 	followupSubscriptionExpiredCode = billing.CodeSubscriptionExpired
+	// followupProductNotOpenedCode 是产品未开通时写进 run 的失败码（与额度不足区分）。
+	followupProductNotOpenedCode = billing.CodeProductNotOpened
 )
 
 // ErrFollowupQuotaExhausted 表示预检发现随访顾问额度不足，异步 run 据此终止。
 var ErrFollowupQuotaExhausted = errors.New(billing.MessageInsufficientEntitlement)
 
-// followupGateError 让服务暂停/到期的客户文案原样写进 run，同时保留对计费层
+// followupGateError 让服务暂停/到期/未开通的客户文案原样写进 run，同时保留对计费层
 // 错误链的 errors.Is/As 能力，便于调用方区分具体拒绝原因。
 type followupGateError struct {
 	message string
@@ -81,7 +80,7 @@ func (e *followupQuotaExhaustedError) Unwrap() []error {
 // 单元测试注入 fake，避免依赖真实数据库与计费事务。
 type billingService interface {
 	Deduct(ctx context.Context, input billing.DeductInput) (*billing.DeductResult, error)
-	CheckQuota(ctx context.Context, tenantID int64, productCode string, items []billing.DeductItem) error
+	CheckGate(ctx context.Context, req billing.GateRequest) (billing.GateDecision, error)
 }
 
 // UseBilling 给随访顾问模块接入计费：下游统一由 Service 持有计费能力。
@@ -109,99 +108,63 @@ func wrapBillingService(svc *billing.Service) billingService {
 	return svc
 }
 
-// recordingSeconds 读取录音时长（recordings.duration 单位为秒）。
-//
-// lookupRecordingDuration 是单测注入点；生产环境走数据库。查不到时返回错误，
-// 调用方按"时长未知"处理：跳过本次 hour 预检/扣量。
-func (s *Service) recordingSeconds(ctx context.Context, tenantID, recordingID int64) (int64, error) {
-	if s.lookupRecordingDuration != nil {
-		return s.lookupRecordingDuration(ctx, tenantID, recordingID)
-	}
-	if s.pool == nil {
-		return 0, fmt.Errorf("database pool is not configured")
-	}
-	var seconds int64
-	if err := s.pool.QueryRow(ctx, `
-		SELECT COALESCE(duration, 0)
-		FROM recordings
-		WHERE id=$1 AND tenant_id=$2 AND deleted_at IS NULL
-	`, recordingID, tenantID).Scan(&seconds); err != nil {
-		return 0, fmt.Errorf("load recording duration: %w", err)
-	}
-	return seconds, nil
-}
-
-// recordingHours 把秒换算成小时，四舍五入到 2 位小数。
-func recordingHours(seconds int64) float64 {
-	if seconds <= 0 {
-		return 0
-	}
-	return math.Round(float64(seconds)/3600*100) / 100
-}
-
-// analysisDeductionInput 组装随访分析的扣量请求：hour = 录音时长（保留 2 位），
-// 幂等键固定为 followup:recording:<recordingID>:analysis。
-// 时长未知（<= 0）或四舍五入后为 0 时返回 ok=false，调用方跳过整笔扣量。
-func analysisDeductionInput(tenantID, recordingID, seconds int64) (billing.DeductInput, bool) {
-	hours := recordingHours(seconds)
-	if recordingID <= 0 || hours <= 0 {
+// analysisDeductionInput 组装随访分析的扣量请求：person 1 人次，
+// 幂等键固定为 followup:recording:<recordingID>:analysis（切单位不改键）。
+// recordingID 缺失时返回 ok=false，调用方跳过整笔扣量。
+func analysisDeductionInput(tenantID, recordingID int64) (billing.DeductInput, bool) {
+	if recordingID <= 0 {
 		return billing.DeductInput{}, false
 	}
 	return billing.DeductInput{
 		TenantID:       tenantID,
 		ProductCode:    followupBillingProductCode,
-		Items:          []billing.DeductItem{{Unit: followupBillingUnitHour, Amount: hours}},
+		Items:          []billing.DeductItem{{Unit: billing.UnitPerson, Amount: 1}},
 		IdempotencyKey: fmt.Sprintf("followup:recording:%d:analysis", recordingID),
 		Reason:         followupBillingReason,
 	}, true
 }
 
-// ensureFollowupQuota 是异步 run 调模型前的只读软闸门：hour = 本次录音时长。
+// ensureFollowupQuota 是异步 run 调模型前的只读 gate：动作 followup.analysis，
+// 一次动作 = 1 人次。gate 校验「开通 + 有效期 + 额度」，拒绝时不调模型、不扣量；
+// 计费未接入时放行（旧部署/测试）。
 //
-// 额度不足返回 ErrFollowupQuotaExhausted（调用方不调模型、不扣量，并把 run 置为
-// failed）；时长未知时无法计量，放行；计费未接入或预检本身报错时放行并告警
-// （fail-open），不能因计费故障拖垮随访生成。
-func (s *Service) ensureFollowupQuota(ctx context.Context, tenantID, recordingID int64) error {
+// 入参错误（动作未登记等）是调用方 bug，直接返回错误而不是 fail-open；计费系统
+// 自身异常由 gate 折成 UNKNOWN（fail-open + 审计），不会走到这里。
+func (s *Service) ensureFollowupQuota(ctx context.Context, tenantID int64) error {
 	if s == nil || s.billing == nil {
 		return nil
 	}
-	seconds, err := s.recordingSeconds(ctx, tenantID, recordingID)
+	decision, err := s.billing.CheckGate(ctx, billing.GateRequest{
+		TenantID:   tenantID,
+		ActionCode: followupGateAction,
+	})
 	if err != nil {
-		slog.Warn("followup quota precheck skipped: recording duration unavailable",
-			"tenant_id", tenantID, "recording_id", recordingID, "error", err)
+		slog.Error("followup gate request is invalid", "tenant_id", tenantID, "action", followupGateAction, "error", err)
+		return err
+	}
+	if decision.Allow {
 		return nil
 	}
-	hours := recordingHours(seconds)
-	if hours <= 0 {
-		slog.Warn("followup quota precheck skipped: recording duration unknown",
-			"tenant_id", tenantID, "recording_id", recordingID, "seconds", seconds)
-		return nil
+	gate, ok := billing.GateRejection(decision.Err())
+	if !ok {
+		return decision.Err()
 	}
-	err = s.billing.CheckQuota(ctx, tenantID, followupBillingProductCode,
-		[]billing.DeductItem{{Unit: followupBillingUnitHour, Amount: hours}})
-	if err == nil {
-		return nil
+	switch decision.Reason {
+	case billing.GateReasonPaused:
+		return &followupGateError{message: billing.MessageSubscriptionPaused, cause: billing.ErrSubscriptionPaused}
+	case billing.GateReasonExpired:
+		return &followupGateError{message: billing.MessageSubscriptionExpired, cause: billing.ErrSubscriptionExpired}
+	case billing.GateReasonNotOpened:
+		return &followupGateError{message: billing.MessageProductNotOpened, cause: billing.ErrProductNotOpened}
+	default:
+		if gate.Insufficient != nil {
+			return &followupQuotaExhaustedError{insufficient: gate.Insufficient}
+		}
+		return ErrFollowupQuotaExhausted
 	}
-	if _, ok := billing.GateRejection(err); !ok {
-		// 计费自身故障仍 fail-open，不能因计费故障拖垮随访生成。
-		slog.Warn("followup quota precheck failed, allowing generation",
-			"tenant_id", tenantID, "recording_id", recordingID, "error", err)
-		return nil
-	}
-	switch {
-	case errors.Is(err, billing.ErrSubscriptionPaused):
-		return &followupGateError{message: billing.MessageSubscriptionPaused, cause: err}
-	case errors.Is(err, billing.ErrSubscriptionExpired):
-		return &followupGateError{message: billing.MessageSubscriptionExpired, cause: err}
-	}
-	var insufficient *billing.InsufficientEntitlementError
-	if errors.As(err, &insufficient) {
-		return &followupQuotaExhaustedError{insufficient: insufficient}
-	}
-	return ErrFollowupQuotaExhausted
 }
 
-// callLLMWithQuotaGate 在调用模型之前先过额度软闸门：额度不足时直接返回错误，
+// callLLMWithQuotaGate 在调用模型之前先过 gate：拒绝时直接返回错误，
 // call 不会被调用，因此不会产生模型成本，也不会进入扣量路径。
 // 抽象出 call 既是生产上的最小改动，也让单测能直接验证"闸门拒绝时不调模型"。
 func (s *Service) callLLMWithQuotaGate(
@@ -209,8 +172,8 @@ func (s *Service) callLLMWithQuotaGate(
 	req GenerateRequest,
 	call func() (*llmgateway.TextInferenceResponse, error),
 ) (*llmgateway.TextInferenceResponse, error) {
-	if err := s.ensureFollowupQuota(ctx, req.TenantID, req.RecordingID); err != nil {
-		slog.Warn("followup analysis rejected: quota exhausted",
+	if err := s.ensureFollowupQuota(ctx, req.TenantID); err != nil {
+		slog.Warn("followup analysis rejected: quota gate",
 			"tenant_id", req.TenantID, "recording_id", req.RecordingID, "error", err)
 		return nil, err
 	}
@@ -220,22 +183,15 @@ func (s *Service) callLLMWithQuotaGate(
 	return call()
 }
 
-// chargeFollowupAnalysis 在随访任务成功持久化后扣 hour。
+// chargeFollowupAnalysis 在随访任务成功持久化后扣 person 1 人次。
 //
 // 调用方必须先确认本次至少生成 1 条任务（见 settleGeneratedTasks）：空交付
-// 不应进入本函数。时长未知时跳过扣量（无法计量小时数）；扣量失败只告警，
-// 不回滚已经落库的任务。
+// 不应进入本函数。扣量失败只告警，不回滚已经落库的任务。
 func (s *Service) chargeFollowupAnalysis(ctx context.Context, tenantID, recordingID int64) {
 	if s == nil || s.billing == nil {
 		return
 	}
-	seconds, err := s.recordingSeconds(ctx, tenantID, recordingID)
-	if err != nil {
-		slog.Warn("followup deduction skipped: recording duration unavailable",
-			"tenant_id", tenantID, "recording_id", recordingID, "error", err)
-		return
-	}
-	input, ok := analysisDeductionInput(tenantID, recordingID, seconds)
+	input, ok := analysisDeductionInput(tenantID, recordingID)
 	if !ok {
 		return
 	}

@@ -18,9 +18,38 @@ import (
 	"time"
 
 	"github.com/freeasyman/lingce-api/internal/billing"
+	billingpdf "github.com/freeasyman/lingce-api/internal/billing/pdf"
 )
 
 var e2ePagePattern = regexp.MustCompile(`/Type\s*/Page\b`)
+
+// assertLetterInfo 断言通知函信息盒里某标签的值（期限/费用两行）。
+func assertLetterInfo(t *testing.T, letter *billingpdf.Letter, label, want string) {
+	t.Helper()
+	for _, row := range letter.InfoRows {
+		if row.Label == label {
+			if !strings.Contains(row.Value, want) {
+				t.Fatalf("信息盒 %q 应为 %q，实际 %q", label, want, row.Value)
+			}
+			return
+		}
+	}
+	t.Fatalf("信息盒缺少标签 %q: %+v", label, letter.InfoRows)
+}
+
+// assertLetterProduct 断言通知函产品表里某产品的额度文案。
+func assertLetterProduct(t *testing.T, letter *billingpdf.Letter, productName, wantQuota string) {
+	t.Helper()
+	for _, row := range letter.Products {
+		if row.Name == productName {
+			if !strings.Contains(row.Quota, wantQuota) {
+				t.Fatalf("产品 %q 额度应为 %q，实际 %q", productName, wantQuota, row.Quota)
+			}
+			return
+		}
+	}
+	t.Fatalf("产品表缺少 %q: %+v", productName, letter.Products)
+}
 
 func TestInstitutionDocumentFlow(t *testing.T) {
 	env := newBillingTestEnv(t)
@@ -74,7 +103,7 @@ INSERT INTO ops_organizations (name, type, status) VALUES ($1, 'agency', 'active
 		t.Fatalf("试用开通后机构应为已开通")
 	}
 
-	// 生成第一份试用通知函。
+	// 试用期内生成 → 试用开通通知函（函类型由机构当前状态决定，D-6）。
 	first, err := documents.Generate(ctx, institution.ID, env.adminID, billing.GenerateDocumentRequest{Kind: "trial"})
 	if err != nil {
 		t.Fatalf("生成试用通知函失败: %v", err)
@@ -92,6 +121,16 @@ INSERT INTO ops_organizations (name, type, status) VALUES ($1, 'agency', 'active
 	if first.GeneratedBy == "" {
 		t.Fatalf("操作人不应为空")
 	}
+	// 试用函内容口径：标题/信息盒/费用/产品行都是试用口径（14 天 → 230 人次）。
+	trialPreview, err := documents.Preview(ctx, first.ID, env.adminID)
+	if err != nil {
+		t.Fatalf("预览试用函失败: %v", err)
+	}
+	if trialPreview.Title != "试用开通通知函" || trialPreview.InfoSection != "试用信息" {
+		t.Fatalf("试用函标题/信息盒不对: %+v", trialPreview)
+	}
+	assertLetterInfo(t, trialPreview, "试用费用", "¥ 0（试用期内不产生任何费用）")
+	assertLetterProduct(t, trialPreview, "听写病历", "230 人次接诊")
 
 	// 再生成一次：同机构同类型幂等返回同一份（一次开通只对应一份函，重排走 regenerate）。
 	second, err := documents.Generate(ctx, institution.ID, env.adminID, billing.GenerateDocumentRequest{Kind: "trial"})
@@ -102,13 +141,64 @@ INSERT INTO ops_organizations (name, type, status) VALUES ($1, 'agency', 'active
 		t.Fatalf("同类型重复生成应返回同一份函: first=%+v second=%+v", first, second)
 	}
 
-	// 正式确认函：同一机构也能生成，编号走 LC-SV 前缀。
-	formal, err := documents.Generate(ctx, institution.ID, env.adminID, billing.GenerateDocumentRequest{Kind: "formal"})
+	// 试用期内即使请求 kind=formal，函类型也由机构状态决定：仍返回试用函，不凭空出正式函。
+	stillTrial, err := documents.Generate(ctx, institution.ID, env.adminID, billing.GenerateDocumentRequest{Kind: "formal"})
 	if err != nil {
-		t.Fatalf("生成服务开通确认函失败: %v", err)
+		t.Fatalf("试用期内请求正式函失败: %v", err)
+	}
+	if stillTrial.ID != first.ID {
+		t.Fatalf("试用期内不应生成正式开通函: %+v", stillTrial)
+	}
+
+	// 转正（试用转正式，付清 16,800 + 12,000 = 28,800）。
+	endDate := time.Now().AddDate(1, 0, -1).Format("2006-01-02")
+	today := time.Now().Format("2006-01-02")
+	if _, err := env.svc.ActivateFormal(ctx, institution.ID, billing.FormalActivationRequest{
+		ProductCodes: []string{"tingxie", "hegui"},
+		EndDate:      endDate,
+		FromTrial:    true,
+		Payment: billing.ActivationPayment{Mode: "paid", Amount: "28800", Date: today, Method: "对公转账"},
+	}, env.adminID); err != nil {
+		t.Fatalf("试用转正式失败: %v", err)
+	}
+	converted, err := env.svc.GetInstitution(ctx, institution.ID)
+	if err != nil {
+		t.Fatalf("读取转正后机构失败: %v", err)
+	}
+	if converted.Mode != billing.AccountModeFormal {
+		t.Fatalf("转正后机构模式应为 formal，实际 %q", converted.Mode)
+	}
+
+	// D-6 回归场景：转正后再点「生成通知函」（前端还带着 trial 的旧请求），
+	// 必须得到正式开通函，且金额/产品行按正式口径——绝不能再生成试用函。
+	formal, err := documents.Generate(ctx, institution.ID, env.adminID, billing.GenerateDocumentRequest{Kind: "trial"})
+	if err != nil {
+		t.Fatalf("转正后生成通知函失败: %v", err)
 	}
 	if formal.DocType != billing.DocTypeServiceConfirm || !strings.HasPrefix(formal.DocNo, fmt.Sprintf("LC-SV-%d-", year)) {
-		t.Fatalf("正式文档类型/编号不对: %+v", formal)
+		t.Fatalf("转正后应生成正式开通函（LC-SV），实际 %+v", formal)
+	}
+	if formal.ID == first.ID {
+		t.Fatalf("转正后的正式开通函不应复用试用函记录: %+v", formal)
+	}
+	formalPreview, err := documents.Preview(ctx, formal.ID, env.adminID)
+	if err != nil {
+		t.Fatalf("预览正式函失败: %v", err)
+	}
+	if formalPreview.Title != "服务开通确认函" || formalPreview.InfoSection != "服务信息" {
+		t.Fatalf("正式函标题/信息盒不对: %+v", formalPreview)
+	}
+	assertLetterInfo(t, formalPreview, "服务费用", "¥ 28,800（已收讫）")
+	assertLetterProduct(t, formalPreview, "听写病历", "6,000 人次接诊")
+	assertLetterProduct(t, formalPreview, "合规卫士", "6,000 人次合规检查")
+
+	// 转正后请求 kind=formal：同类型幂等返回同一份正式函。
+	againFormal, err := documents.Generate(ctx, institution.ID, env.adminID, billing.GenerateDocumentRequest{Kind: "formal"})
+	if err != nil {
+		t.Fatalf("再次生成正式函失败: %v", err)
+	}
+	if againFormal.ID != formal.ID {
+		t.Fatalf("正式函重复生成应返回同一份: %+v", againFormal)
 	}
 
 	// 列表：新→旧，试用一份 + 正式一份（同类型重复生成不新增记录）。

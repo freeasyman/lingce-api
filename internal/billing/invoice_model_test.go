@@ -69,12 +69,12 @@ func TestNormalizeCreateInvoiceRequest(t *testing.T) {
 
 func TestNormalizeInvoiceType(t *testing.T) {
 	cases := map[string]string{
-		"":          InvoiceTypeNormal,
-		"增值税普通":    InvoiceTypeNormal,
-		"普通":        InvoiceTypeNormal,
-		"normal":    InvoiceTypeNormal,
-		"增值税专用":    InvoiceTypeSpecial,
-		"专用":        InvoiceTypeSpecial,
+		"":            InvoiceTypeNormal,
+		"增值税普通":       InvoiceTypeNormal,
+		"普通":          InvoiceTypeNormal,
+		"normal":      InvoiceTypeNormal,
+		"增值税专用":       InvoiceTypeSpecial,
+		"专用":          InvoiceTypeSpecial,
 		"vat_special": InvoiceTypeSpecial,
 	}
 	for input, want := range cases {
@@ -123,9 +123,9 @@ func TestNormalizeIssueInvoiceRequest(t *testing.T) {
 func TestEffectiveCatalogVersionsSkipsFutureVersion(t *testing.T) {
 	today := time.Date(2026, 11, 13, 0, 0, 0, 0, time.UTC)
 	items := []CatalogItem{
-		{ProductCode: "yingke", Edition: EditionStandard, PriceVersion: "20261113", EffectiveFrom: "2026-11-13", AnnualPrice: "13000"},
-		{ProductCode: "yingke", Edition: EditionStandard, PriceVersion: "20261114", EffectiveFrom: "2026-11-14", AnnualPrice: "14000"},
-		{ProductCode: "yingke", Edition: EditionTrial, PriceVersion: "2026", EffectiveFrom: "", AnnualPrice: "0"},
+		{ProductCode: "yingke", Edition: EditionStandard, PriceVersion: "20261113", EffectiveFrom: "2026-11-13", AnnualPrice: "13000", IsActive: true},
+		{ProductCode: "yingke", Edition: EditionStandard, PriceVersion: "20261114", EffectiveFrom: "2026-11-14", AnnualPrice: "14000", IsActive: true},
+		{ProductCode: "yingke", Edition: EditionTrial, PriceVersion: "2026", EffectiveFrom: "", AnnualPrice: "0", IsActive: true},
 	}
 	got := effectiveCatalogVersions(items, today)
 	if len(got) != 2 {

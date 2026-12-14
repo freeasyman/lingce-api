@@ -68,8 +68,9 @@ func TestWriteInstitutionErrorMapping(t *testing.T) {
 func TestInstitutionRouteRegistration(t *testing.T) {
 	h := &Handler{}
 	routes := h.institutionRoutes()
-	if len(routes) != 59 {
-		t.Fatalf("institutionRoutes 数量 = %d, want 59", len(routes))
+	// 58 = 59 - 1：直接赠送入口（POST /institutions/{id}/gifts）已删除，改走赠量审批流。
+	if len(routes) != 58 {
+		t.Fatalf("institutionRoutes 数量 = %d, want 58", len(routes))
 	}
 	seen := make(map[string]struct{}, len(routes))
 	for _, route := range routes {
@@ -103,7 +104,6 @@ func TestInstitutionRouteRegistration(t *testing.T) {
 		"POST /api/v1/ops/billing/institutions/{id}/migrate-trial",
 		"POST /api/v1/ops/billing/institutions/{id}/trial-products",
 		"POST /api/v1/ops/billing/institutions/{id}/increments",
-		"POST /api/v1/ops/billing/institutions/{id}/gifts",
 		"POST /api/v1/ops/billing/institutions/{id}/renew",
 		"POST /api/v1/ops/billing/institutions/{id}/products",
 		"POST /api/v1/ops/billing/institutions/{id}/extend-trial",

@@ -54,7 +54,6 @@ func (h *Handler) institutionRoutes() []router.Route {
 		ops("POST", institution+"/{id}/migrate-trial", h.MigrateTrialInstitution),
 		ops("POST", institution+"/{id}/trial-products", h.SetTrialProducts),
 		ops("POST", institution+"/{id}/increments", h.AddInstitutionIncrement),
-		ops("POST", institution+"/{id}/gifts", h.GiftInstitutionIncrement),
 		ops("POST", institution+"/{id}/renew", h.RenewInstitution),
 		ops("POST", institution+"/{id}/products", h.AddInstitutionProduct),
 		ops("POST", institution+"/{id}/extend-trial", h.ExtendInstitutionTrial),
@@ -425,29 +424,6 @@ func (h *Handler) AddInstitutionIncrement(w http.ResponseWriter, r *http.Request
 		return
 	}
 	item, err := h.institutions.AddIncrement(r.Context(), tenantID, req, adminID)
-	if err != nil {
-		writeInstitutionError(w, err)
-		return
-	}
-	httputil.WriteSuccess(w, item)
-}
-
-// GiftInstitutionIncrement 赠送增量包。
-func (h *Handler) GiftInstitutionIncrement(w http.ResponseWriter, r *http.Request) {
-	tenantID, ok := requireInstitutionID(w, r)
-	if !ok {
-		return
-	}
-	adminID, ok := requireAdminActor(w, r)
-	if !ok {
-		return
-	}
-	var req GiftIncrementRequest
-	if err := decodeInstitutionBody(r, &req); err != nil {
-		httputil.WriteBadRequest(w, "invalid request body")
-		return
-	}
-	item, err := h.institutions.GiftIncrement(r.Context(), tenantID, req, adminID)
 	if err != nil {
 		writeInstitutionError(w, err)
 		return

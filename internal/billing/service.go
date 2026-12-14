@@ -2,7 +2,6 @@ package billing
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"math/rand/v2"
 	"strconv"
@@ -60,22 +59,6 @@ func (s *Service) ListCatalog(ctx context.Context, filter CatalogFilter) ([]Cata
 	return latest, nil
 }
 
-// CreateCatalogVersion 新增一个价目版本。价目表只允许加新版本，不提供修改旧版本的入口。
-func (s *Service) CreateCatalogVersion(ctx context.Context, req CreateCatalogRequest) (CatalogItem, error) {
-	input, err := req.Normalize()
-	if err != nil {
-		return CatalogItem{}, err
-	}
-	item, err := s.repo.InsertCatalogVersion(ctx, input)
-	if err != nil {
-		if errors.Is(err, ErrCatalogVersionExists) {
-			return CatalogItem{}, ErrCatalogVersionExists
-		}
-		return CatalogItem{}, fmt.Errorf("insert catalog version: %w", err)
-	}
-	return item, nil
-}
-
 // ListEntitlements 查询租户额度。
 //
 // 该方法是 D 阶段"扣量前查余额"的同进程入口，签名保持稳定：
@@ -92,10 +75,18 @@ func (s *Service) ListEntitlements(ctx context.Context, tenantID int64, product 
 	if err != nil {
 		return nil, fmt.Errorf("list entitlements: %w", err)
 	}
-	if items == nil {
-		items = []Entitlement{}
+	// 已删除的单位（round / prompt）只留在库里作归档事实，不参与额度展示、结转与后续计算。
+	filtered := make([]Entitlement, 0, len(items))
+	for _, item := range items {
+		if !IsValidUnit(normalizeEnum(item.Unit)) {
+			continue
+		}
+		filtered = append(filtered, item)
 	}
-	return items, nil
+	if filtered == nil {
+		filtered = []Entitlement{}
+	}
+	return filtered, nil
 }
 
 // GetServicePeriod 返回租户服务期；没有订阅记录时返回 (nil, nil)，接口输出 service_period: null。
@@ -190,6 +181,11 @@ func effectiveCatalogVersions(items []CatalogItem, today time.Time) []CatalogIte
 	selected := make(map[string]CatalogItem, len(items))
 	order := make([]string, 0, len(items))
 	for _, item := range items {
+		// is_active=false 的版本（例如价目回滚/停售）不参与选版：
+		// 旧实现只看 effective_from + 版本号，会让停用版本继续生效（P03 缺口 ③）。
+		if !item.IsActive {
+			continue
+		}
 		if effectiveFrom, err := time.Parse("2006-01-02", strings.TrimSpace(item.EffectiveFrom)); err == nil && effectiveFrom.After(today) {
 			continue
 		}

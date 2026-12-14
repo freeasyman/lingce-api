@@ -64,13 +64,13 @@ func (s *Service) EnsureFormStructure(ctx context.Context, tenantID, topicID int
 
 	// 简报核心信息喂给模型，保证骨架有依据
 	core, _ := json.Marshal(map[string]any{
-		"title":       brief["title"],
-		"core_claim":  brief["core_claim"],
-		"angle":       brief["angle"],
-		"audience":    brief["audience"],
-		"facts":       brief["facts"],
-		"key_points":  brief["key_points"],
-		"golden_quote": brief["golden_quote"],
+		"title":            brief["title"],
+		"core_claim":       brief["core_claim"],
+		"angle":            brief["angle"],
+		"audience":         brief["audience"],
+		"facts":            brief["facts"],
+		"key_points":       brief["key_points"],
+		"golden_quote":     brief["golden_quote"],
 		"forbidden_claims": brief["forbidden_claims"],
 	})
 	user := fmt.Sprintf("要补的形式：%s\n选题简报：%s", zh, string(core))

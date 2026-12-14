@@ -78,6 +78,7 @@ func main() {
 
 	configPath := flag.String("config", "./configs/dev.toml", "path to TOML config file")
 	migrateOnly := flag.Bool("migrate-only", false, "apply historical database migrations and exit")
+	migrationVersions := flag.String("migration-versions", "", "comma-separated exact migration versions to apply (release allowlist)")
 	convergeOnly := flag.Bool("converge-only", false, "apply the audited target-state convergence script and exit")
 	verifyConvergence := flag.Bool("verify-convergence", false, "verify the audited target-state convergence and exit")
 	flag.Parse()
@@ -169,7 +170,17 @@ func main() {
 
 	if *migrateOnly {
 		slog.Info("applying schema migrations")
-		if err := store.ApplySchemaMigrations(ctx, pool, cfg.Schema.MaxMigrationVersion); err != nil {
+		if strings.TrimSpace(*migrationVersions) != "" {
+			if err := store.ApplySchemaMigrationsForVersions(ctx, pool, *migrationVersions, cfg.Schema.MaxMigrationVersion); err != nil {
+				slog.Error("failed to apply schema migration allowlist", "error", err)
+				os.Exit(1)
+			}
+		} else if strings.EqualFold(cfg.Schema.Mode, "baseline") {
+			if err := store.ApplySchemaMigrationsAfter(ctx, pool, cfg.Schema.BaselineVersion, cfg.Schema.MaxMigrationVersion); err != nil {
+				slog.Error("failed to apply schema migrations after baseline", "error", err)
+				os.Exit(1)
+			}
+		} else if err := store.ApplySchemaMigrations(ctx, pool, cfg.Schema.MaxMigrationVersion); err != nil {
 			slog.Error("failed to apply schema migrations", "error", err)
 			os.Exit(1)
 		}
@@ -540,8 +551,9 @@ func main() {
 	contentService.SetStyleDisabledTenants(os.Getenv("CONTENT_STYLE_DISABLED_TENANTS"))
 	contentHandler := content.NewHandler(contentService)
 	contentHandler.RegisterRoutes(mux, cfg.JWT.Secret)
-	// 启动自愈：进程被杀会让后台出图任务中断，残留 writing/running/redoing 状态，
-	// 导致前端一直显示"生成中"。启动时统一清掉。
+	// 残留生成状态清理：只清"超过 5 分钟没有任何更新"的记录，
+	// 避免多实例/临时进程启动时误伤正在生成的任务（2026-12-14 事故）。
+	// 启动时清一次，之后每分钟清一次。
 	go func() {
 		if n, err := contentService.RecoverStaleGeneration(context.Background()); err != nil {
 			slog.Warn("recover stale generation failed", "error", err)
@@ -549,6 +561,7 @@ func main() {
 			slog.Info("recovered stale generation status", "rows", n)
 		}
 	}()
+	contentService.StartGenerationReaper(context.Background())
 
 	// Content-center external analysis contract. The Worker (or another
 	// external producer) pushes analysis here; this module never reads or

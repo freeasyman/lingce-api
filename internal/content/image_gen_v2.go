@@ -83,7 +83,8 @@ func (s *Service) GenerateCardImageWithMeta(ctx context.Context, tenantID int64,
 		return urls, err
 	}
 	// 计费在生图唯一出口：只要产出了图（上游模型已产生成本）就向客户计费。
-	// 所有生图路径（同步、单图异步、多图异步、分镜）都经过这里。
+	// 所有生图路径（同步、单图异步、多图异步、分镜）都经过这里；图文笔记的卡片图
+	// 也走这里按张扣 shot（第三轮口径：唯一扣点是生图成功）。
 	key := ""
 	if len(billingKey) > 0 {
 		key = billingKey[0]

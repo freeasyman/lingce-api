@@ -1,7 +1,7 @@
 package followup
 
-// 随访顾问计费接入的单元测试：用内存 fake 计费替身验证任务落库后的 hour 扣量、
-// 幂等、时长未知跳过，以及调模型前软闸门的拒绝/fail-open 行为。
+// 随访顾问计费接入的单元测试：用内存 fake 计费替身验证任务落库后的 person 扣量、
+// 幂等、空交付不扣，以及调模型前 gate 的拒绝/放行行为。
 // 不依赖 PostgreSQL、计费事务或模型网关。
 
 import (
@@ -14,17 +14,17 @@ import (
 	"github.com/freeasyman/lingce-api/pkg/llmgateway"
 )
 
-// fakeFollowupBilling 是计费层的内存替身：记录预检/扣量入参，并按幂等键去重。
+// fakeFollowupBilling 是计费层的内存替身：记录 gate/扣量入参，并按幂等键去重。
 type fakeFollowupBilling struct {
 	mu sync.Mutex
 
-	quotaErr  error
+	gateDecision billing.GateDecision
+	gateErr      error
+
 	deductErr error
 
-	quotaChecks  []billing.DeductItem
-	quotaCalls   int
-	quotaTenant  int64
-	quotaProduct string
+	gateCalls    int
+	gateRequests []billing.GateRequest
 	deducts      []billing.DeductInput
 	charged      map[string]int
 }
@@ -47,14 +47,18 @@ func (f *fakeFollowupBilling) Deduct(_ context.Context, input billing.DeductInpu
 	return &billing.DeductResult{}, nil
 }
 
-func (f *fakeFollowupBilling) CheckQuota(_ context.Context, tenantID int64, productCode string, items []billing.DeductItem) error {
+func (f *fakeFollowupBilling) CheckGate(_ context.Context, req billing.GateRequest) (billing.GateDecision, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.quotaCalls++
-	f.quotaTenant = tenantID
-	f.quotaProduct = productCode
-	f.quotaChecks = append(f.quotaChecks, items...)
-	return f.quotaErr
+	f.gateCalls++
+	f.gateRequests = append(f.gateRequests, req)
+	if f.gateErr != nil {
+		return billing.GateDecision{}, f.gateErr
+	}
+	if f.gateDecision.State == "" {
+		return billing.GateDecision{State: billing.GateOpened, Allow: true}, nil
+	}
+	return f.gateDecision, nil
 }
 
 func (f *fakeFollowupBilling) deductCount() int {
@@ -79,39 +83,29 @@ func (f *fakeFollowupBilling) lastDeduct(t *testing.T) billing.DeductInput {
 	return f.deducts[len(f.deducts)-1]
 }
 
-func newFollowupTestService(bill billingService, seconds int64, durationErr error) *Service {
-	return &Service{
-		billing: bill,
-		lookupRecordingDuration: func(context.Context, int64, int64) (int64, error) {
-			return seconds, durationErr
-		},
+func (f *fakeFollowupBilling) lastGate(t *testing.T) billing.GateRequest {
+	t.Helper()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.gateRequests) == 0 {
+		t.Fatal("expected a gate call")
 	}
+	return f.gateRequests[len(f.gateRequests)-1]
 }
 
-func TestRecordingHours(t *testing.T) {
-	cases := map[int64]float64{
-		0:    0,
-		1:    0, // 四舍五入到 2 位后为 0，调用方跳过 hour 扣量
-		60:   0.02,
-		5400: 1.5,
-		7200: 2,
-	}
-	for seconds, want := range cases {
-		if got := recordingHours(seconds); got != want {
-			t.Fatalf("recordingHours(%d) = %v, want %v", seconds, got, want)
-		}
-	}
+func newFollowupTestService(bill billingService) *Service {
+	return &Service{billing: bill}
 }
 
-func TestAnalysisDeductionInput(t *testing.T) {
-	input, ok := analysisDeductionInput(7, 42, 5400)
+func TestAnalysisDeductionInputUsesPerson(t *testing.T) {
+	input, ok := analysisDeductionInput(7, 42)
 	if !ok {
-		t.Fatal("expected deduction input for known duration")
+		t.Fatal("expected deduction input for known recording")
 	}
 	if input.TenantID != 7 || input.ProductCode != "suifang" {
 		t.Fatalf("unexpected tenant/product: %+v", input)
 	}
-	if len(input.Items) != 1 || input.Items[0].Unit != "hour" || input.Items[0].Amount != 1.5 {
+	if len(input.Items) != 1 || input.Items[0].Unit != billing.UnitPerson || input.Items[0].Amount != 1 {
 		t.Fatalf("unexpected items: %+v", input.Items)
 	}
 	if input.IdempotencyKey != "followup:recording:42:analysis" {
@@ -120,17 +114,14 @@ func TestAnalysisDeductionInput(t *testing.T) {
 	if input.Reason != "随访顾问-随访分析" {
 		t.Fatalf("unexpected reason: %s", input.Reason)
 	}
-	if _, ok := analysisDeductionInput(7, 42, 0); ok {
-		t.Fatal("unknown duration should skip deduction")
-	}
-	if _, ok := analysisDeductionInput(7, 0, 3600); ok {
+	if _, ok := analysisDeductionInput(7, 0); ok {
 		t.Fatal("missing recording id should skip deduction")
 	}
 }
 
-func TestChargeFollowupAnalysisDeductsHourOnce(t *testing.T) {
+func TestChargeFollowupAnalysisDeductsPersonOnce(t *testing.T) {
 	fake := newFakeFollowupBilling()
-	service := newFollowupTestService(fake, 5400, nil)
+	service := newFollowupTestService(fake)
 	ctx := context.Background()
 
 	service.chargeFollowupAnalysis(ctx, 7, 42)
@@ -144,14 +135,15 @@ func TestChargeFollowupAnalysisDeductsHourOnce(t *testing.T) {
 		t.Fatalf("effective deductions = %d, want 1", got)
 	}
 	last := fake.lastDeduct(t)
-	if last.IdempotencyKey != "followup:recording:42:analysis" || last.Items[0].Amount != 1.5 {
+	if last.IdempotencyKey != "followup:recording:42:analysis" ||
+		len(last.Items) != 1 || last.Items[0].Unit != billing.UnitPerson || last.Items[0].Amount != 1 {
 		t.Fatalf("unexpected deduct input: %+v", last)
 	}
 }
 
 func TestSettleGeneratedTasksChargesOnlyNonEmptyDelivery(t *testing.T) {
 	fake := newFakeFollowupBilling()
-	service := newFollowupTestService(fake, 5400, nil)
+	service := newFollowupTestService(fake)
 	ctx := context.Background()
 	run := &followupGenerationRun{
 		ID:           1,
@@ -167,7 +159,7 @@ func TestSettleGeneratedTasksChargesOnlyNonEmptyDelivery(t *testing.T) {
 		t.Fatalf("empty delivery deduct calls = %d, want 0", got)
 	}
 
-	// 非空结果：至少 1 条任务落库，结算时扣一次 hour。
+	// 非空结果：至少 1 条任务落库，结算时扣一次 person。
 	service.settleGeneratedTasks(ctx, run, "v1", "test-model", response, []byte(`{"tasks":[{"title":"复查提醒"}]}`), 1)
 	if got := fake.deductCount(); got != 1 {
 		t.Fatalf("non-empty delivery deduct calls = %d, want 1", got)
@@ -176,7 +168,8 @@ func TestSettleGeneratedTasksChargesOnlyNonEmptyDelivery(t *testing.T) {
 		t.Fatalf("effective deductions = %d, want 1", got)
 	}
 	last := fake.lastDeduct(t)
-	if last.IdempotencyKey != "followup:recording:42:analysis" || len(last.Items) != 1 || last.Items[0].Amount != 1.5 {
+	if last.IdempotencyKey != "followup:recording:42:analysis" ||
+		len(last.Items) != 1 || last.Items[0].Unit != billing.UnitPerson || last.Items[0].Amount != 1 {
 		t.Fatalf("unexpected deduct input: %+v", last)
 	}
 
@@ -190,32 +183,27 @@ func TestSettleGeneratedTasksChargesOnlyNonEmptyDelivery(t *testing.T) {
 	}
 }
 
-func TestChargeFollowupAnalysisSkipsUnknownDuration(t *testing.T) {
-	t.Run("zero duration", func(t *testing.T) {
-		fake := newFakeFollowupBilling()
-		newFollowupTestService(fake, 0, nil).chargeFollowupAnalysis(context.Background(), 7, 42)
-		if got := fake.deductCount(); got != 0 {
-			t.Fatalf("deduct calls = %d, want 0", got)
-		}
-	})
-	t.Run("duration lookup error", func(t *testing.T) {
-		fake := newFakeFollowupBilling()
-		newFollowupTestService(fake, 0, errors.New("recording not found")).
-			chargeFollowupAnalysis(context.Background(), 7, 42)
-		if got := fake.deductCount(); got != 0 {
-			t.Fatalf("deduct calls = %d, want 0", got)
-		}
-	})
-	t.Run("billing not wired", func(t *testing.T) {
-		// 未接计费时 charge 直接返回，不 panic、不扣量。
-		newFollowupTestService(nil, 5400, nil).chargeFollowupAnalysis(context.Background(), 7, 42)
-	})
+func TestChargeFollowupAnalysisSkipsMissingRecording(t *testing.T) {
+	fake := newFakeFollowupBilling()
+	newFollowupTestService(fake).chargeFollowupAnalysis(context.Background(), 7, 0)
+	if got := fake.deductCount(); got != 0 {
+		t.Fatalf("deduct calls = %d, want 0", got)
+	}
+	// 未接计费时 charge 直接返回，不 panic、不扣量。
+	newFollowupTestService(nil).chargeFollowupAnalysis(context.Background(), 7, 42)
 }
 
 func TestFollowupQuotaGateBlocksLLMAndDeduction(t *testing.T) {
 	fake := newFakeFollowupBilling()
-	fake.quotaErr = &billing.InsufficientEntitlementError{Unit: "hour", Current: 0, Required: 1.5, Shortfall: 1.5}
-	service := newFollowupTestService(fake, 5400, nil)
+	fake.gateDecision = billing.GateDecision{
+		State:  billing.GateRejected,
+		Allow:  false,
+		Reason: billing.GateReasonInsufficient,
+		Insufficient: &billing.GateInsufficient{
+			Unit: billing.UnitPerson, Current: 0, Required: 1, Shortfall: 1,
+		},
+	}
+	service := newFollowupTestService(fake)
 
 	llmCalled := false
 	_, err := service.callLLMWithQuotaGate(context.Background(), GenerateRequest{TenantID: 7, RecordingID: 42},
@@ -236,21 +224,21 @@ func TestFollowupQuotaGateBlocksLLMAndDeduction(t *testing.T) {
 	if got := fake.deductCount(); got != 0 {
 		t.Fatalf("deduction calls = %d, want 0", got)
 	}
-	if fake.quotaCalls != 1 || len(fake.quotaChecks) != 1 {
-		t.Fatalf("unexpected quota checks: calls=%d items=%+v", fake.quotaCalls, fake.quotaChecks)
+	gate := fake.lastGate(t)
+	if gate.TenantID != 7 || gate.ActionCode != "followup.analysis" {
+		t.Fatalf("unexpected gate request: %+v", gate)
 	}
-	if fake.quotaTenant != 7 || fake.quotaProduct != "suifang" {
-		t.Fatalf("unexpected quota tenant/product: %d/%s", fake.quotaTenant, fake.quotaProduct)
-	}
-	if fake.quotaChecks[0].Unit != "hour" || fake.quotaChecks[0].Amount != 1.5 {
-		t.Fatalf("unexpected quota check item: %+v", fake.quotaChecks[0])
+	// 人次型不再传 items：一次动作 = 1 人次，由动作映射表决定。
+	if len(gate.Items) != 0 {
+		t.Fatalf("per-action gate must not pass items: %+v", gate.Items)
 	}
 }
 
-func TestFollowupQuotaGateFailOpen(t *testing.T) {
+func TestFollowupQuotaGateAllowsUnknown(t *testing.T) {
 	fake := newFakeFollowupBilling()
-	fake.quotaErr = errors.New("billing service unavailable")
-	service := newFollowupTestService(fake, 5400, nil)
+	// UNKNOWN 由 CheckGate 置 Allow=true（fail-open + 审计），产品端照常放行。
+	fake.gateDecision = billing.GateDecision{State: billing.GateUnknown, Allow: true}
+	service := newFollowupTestService(fake)
 
 	llmCalled := false
 	resp, err := service.callLLMWithQuotaGate(context.Background(), GenerateRequest{TenantID: 7, RecordingID: 42},
@@ -258,42 +246,37 @@ func TestFollowupQuotaGateFailOpen(t *testing.T) {
 			llmCalled = true
 			return &llmgateway.TextInferenceResponse{RequestID: "req-1"}, nil
 		})
-
 	if err != nil {
-		t.Fatalf("fail-open should allow generation, got %v", err)
+		t.Fatalf("UNKNOWN should fail open, got %v", err)
 	}
 	if !llmCalled || resp == nil || resp.RequestID != "req-1" {
 		t.Fatalf("expected LLM to be called, got called=%v resp=%+v", llmCalled, resp)
 	}
-	if got := fake.deductCount(); got != 0 {
-		t.Fatalf("deduction calls = %d, want 0", got)
-	}
 }
 
-func TestFollowupQuotaGateSkipsUnknownDuration(t *testing.T) {
+func TestFollowupQuotaGateFailsClosedOnInvalidRequest(t *testing.T) {
 	fake := newFakeFollowupBilling()
-	service := newFollowupTestService(fake, 0, errors.New("recording not found"))
+	fake.gateErr = errors.New("未登记的动作")
+	service := newFollowupTestService(fake)
 
 	llmCalled := false
-	if _, err := service.callLLMWithQuotaGate(context.Background(), GenerateRequest{TenantID: 7, RecordingID: 42},
+	_, err := service.callLLMWithQuotaGate(context.Background(), GenerateRequest{TenantID: 7, RecordingID: 42},
 		func() (*llmgateway.TextInferenceResponse, error) {
 			llmCalled = true
 			return &llmgateway.TextInferenceResponse{}, nil
-		}); err != nil {
-		t.Fatalf("unknown duration should fail-open, got %v", err)
+		})
+	if err == nil {
+		t.Fatal("programmer error from gate must not fail open")
 	}
-	if !llmCalled {
-		t.Fatal("expected LLM to be called when duration is unknown")
-	}
-	if fake.quotaCalls != 0 {
-		t.Fatalf("quota checks = %d, want 0", fake.quotaCalls)
+	if llmCalled {
+		t.Fatal("LLM must not be called when gate request is invalid")
 	}
 }
 
 func TestChargeFollowupDeductionFailureKeepsBusinessResult(t *testing.T) {
 	fake := newFakeFollowupBilling()
 	fake.deductErr = errors.New("billing ledger unavailable")
-	service := newFollowupTestService(fake, 5400, nil)
+	service := newFollowupTestService(fake)
 
 	// 任务已经落库；扣量失败只能告警，不能阻断/回滚业务结果。
 	delivered := true
