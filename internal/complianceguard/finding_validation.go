@@ -72,7 +72,10 @@ func unifyQuotePunct(r rune) rune {
 }
 
 // normalizeQuoteText 把转写原文与模型引用统一到可比较的形态：
-// 去掉全部空白、全角标点转半角、再去掉所有标点符号。
+// 只去掉空白、并把全角标点统一为半角；**保留全部标点**。
+//
+// 不能删除标点：标点会改变语义（“不，要手术”≠“不要手术”），
+// 删除标点会把否定/停顿结构误判为逐字命中。
 func normalizeQuoteText(text string) string {
 	var builder strings.Builder
 	builder.Grow(len(text))
@@ -80,11 +83,7 @@ func normalizeQuoteText(text string) string {
 		if unicode.IsSpace(r) {
 			continue
 		}
-		r = unifyQuotePunct(r)
-		if unicode.IsPunct(r) || unicode.IsSymbol(r) {
-			continue
-		}
-		builder.WriteRune(r)
+		builder.WriteRune(unifyQuotePunct(r))
 	}
 	return builder.String()
 }

@@ -1,6 +1,7 @@
 package complianceguard
 
 import (
+	"strings"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -267,5 +268,65 @@ func TestSelectCommunicationOutputSchema(t *testing.T) {
 	}
 	if got := selectCommunicationOutputSchema(global, nil); string(got) != string(global) {
 		t.Fatalf("global schema not retained: %s", got)
+	}
+}
+
+// TestQuoteNormalizationPreservesNegationSemantics 评审要求：
+// 标点会影响语义，规范化不能把“不，要手术”变成“不要手术”。
+func TestQuoteNormalizationPreservesNegationSemantics(t *testing.T) {
+	transcript := "不，要手术。可以，不。全飞秒，效果很好。"
+	normalized := normalizeQuoteText(transcript)
+	if strings.Contains(normalized, "不要手术") {
+		t.Fatalf("否定语义被破坏：规范化后 %q 误含 %q", normalized, "不要手术")
+	}
+	if strings.Contains(normalized, "可以不") {
+		t.Fatalf("否定语义被破坏：规范化后 %q 误含 %q", normalized, "可以不")
+	}
+	if !strings.Contains(normalized, "不,要手术") {
+		t.Fatalf("标点应保留：%q 应含 %q", normalized, "不,要手术")
+	}
+	if !strings.Contains(normalized, "全飞秒,效果很好") {
+		t.Fatalf("标点应保留：%q 应含 %q", normalized, "全飞秒,效果很好")
+	}
+}
+
+func TestQuoteMatchesTranscriptNegationBoundary(t *testing.T) {
+	transcript := "不，要手术"
+	if quoteMatchesTranscript(transcript, "不要手术") {
+		t.Fatalf("“不要手术”不应命中“不，要手术”")
+	}
+	if !quoteMatchesTranscript(transcript, "不，要手术") {
+		t.Fatalf("原文引用应命中")
+	}
+	if quoteMatchesTranscript("可以，不", "可以不") {
+		t.Fatalf("“可以不”不应命中“可以，不”")
+	}
+}
+
+func TestQuoteMatchesTranscriptWhitespaceAndWidth(t *testing.T) {
+	transcript := "全飞秒，效果很好。"
+	if !quoteMatchesTranscript(transcript, "全飞秒,效果很好") {
+		t.Fatalf("半角逗号应与全角逗号一致")
+	}
+	if !quoteMatchesTranscript(transcript, "全飞秒， 效果很好") {
+		t.Fatalf("多余空白应被容忍")
+	}
+	if !quoteMatchesTranscript("Yes.No", "Yes. No") {
+		t.Fatalf("英文句点+空白应被容忍")
+	}
+	if quoteMatchesTranscript("Yes.No", "YesNo") {
+		t.Fatalf("删除句点后不应命中")
+	}
+}
+
+func TestQuoteMatchesTranscriptEllipsisCompression(t *testing.T) {
+	transcript := "保妥适是结晶工艺。但是存在抗药性问题。所以保妥适渐渐地就没有优势了。"
+	quote := "保妥适是结晶工艺。……所以保妥适渐渐地就没有优势了。"
+	if !quoteMatchesTranscript(transcript, quote) {
+		t.Fatalf("省略号压缩引用（两段均逐字）应命中")
+	}
+	quoteBad := "保妥适是结晶工艺。……保妥适没有优势了。"
+	if quoteMatchesTranscript(transcript, quoteBad) {
+		t.Fatalf("压缩段内改写（渐渐地就）不应命中")
 	}
 }
