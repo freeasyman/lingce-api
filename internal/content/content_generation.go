@@ -962,8 +962,8 @@ func articleLengthBlock(form, code string) string {
 		return ""
 	}
 	type spec struct {
-		label  string
-		words  string
+		label    string
+		words    string
 		sections string
 	}
 	specs := map[string]spec{

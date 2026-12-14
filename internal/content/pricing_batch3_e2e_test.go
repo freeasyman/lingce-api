@@ -27,8 +27,8 @@ func TestContentPricingSwitchE2E(t *testing.T) {
 	if err := svc.ensureContentFormGate(ctx, env.TenantID, "article", 1); err != nil {
 		t.Fatalf("article gate should allow: %v", err)
 	}
-	svc.chargeArticle(ctx, env.TenantID, 101, "article")
-	svc.chargeArticle(ctx, env.TenantID, 101, "article")
+	svc.chargeArticle(ctx, env.TenantID, 101, "article", "gen1")
+	svc.chargeArticle(ctx, env.TenantID, 101, "article", "gen1")
 	if got := env.UsageCount("huoke", billing.UnitRecord); got != 1 {
 		t.Fatalf("record usage rows = %d, want 1 (idempotent)", got)
 	}
@@ -40,7 +40,7 @@ func TestContentPricingSwitchE2E(t *testing.T) {
 	if err := svc.ensureContentFormGate(ctx, env.TenantID, "script", 1); err != nil {
 		t.Fatalf("script gate should allow: %v", err)
 	}
-	svc.chargeArticle(ctx, env.TenantID, 102, "script")
+	svc.chargeArticle(ctx, env.TenantID, 102, "script", "gen1")
 	if got := env.UsageCount("huoke", billing.UnitVideoScript); got != 1 {
 		t.Fatalf("video_script usage rows = %d, want 1", got)
 	}
@@ -52,7 +52,7 @@ func TestContentPricingSwitchE2E(t *testing.T) {
 	if err := svc.ensureContentFormGate(ctx, env.TenantID, "graphic", 1); err != nil {
 		t.Fatalf("graphic save must not precheck shot: %v", err)
 	}
-	svc.chargeArticle(ctx, env.TenantID, 103, "graphic")
+	svc.chargeArticle(ctx, env.TenantID, 103, "graphic", "gen1")
 	if got := env.UsageCount("huoke", billing.UnitShot); got != 0 {
 		t.Fatalf("saving graphic note must not deduct, shot usage rows = %d", got)
 	}
@@ -93,7 +93,7 @@ func TestContentPricingSwitchE2E(t *testing.T) {
 		t.Fatalf("rejected delivery changed ledger: before=%d after=%d", before, after)
 	}
 	// record 余额 0 时新的文章保存（不同 id）也不会把余额扣成负数。
-	svc.chargeArticle(ctx, env.TenantID, 104, "article")
+	svc.chargeArticle(ctx, env.TenantID, 104, "article", "gen1")
 	if got := env.Balance("huoke", billing.UnitRecord); got != "0.00" {
 		t.Fatalf("record balance after over-quota save = %s, want 0.00 (strict)", got)
 	}
@@ -150,7 +150,7 @@ func TestImageFormsSaveFreeAndScriptUnitsE2E(t *testing.T) {
 	if err := svc.ensureContentFormGate(ctx, env.TenantID, "article", 1); err != nil {
 		t.Fatalf("article gate should allow: %v", err)
 	}
-	svc.chargeArticle(ctx, env.TenantID, 301, "article")
+	svc.chargeArticle(ctx, env.TenantID, 301, "article", "gen1")
 	if got := env.UsageCount("huoke", billing.UnitRecord); got != 1 {
 		t.Fatalf("record usage rows = %d, want 1", got)
 	}
@@ -164,7 +164,7 @@ func TestImageFormsSaveFreeAndScriptUnitsE2E(t *testing.T) {
 		if err := svc.ensureContentFormGate(ctx, env.TenantID, form, 1); err != nil {
 			t.Fatalf("%s save must not gate: %v", form, err)
 		}
-		svc.chargeArticle(ctx, env.TenantID, 302, form)
+		svc.chargeArticle(ctx, env.TenantID, 302, form, "gen1")
 	}
 	if got := env.UsageCount("huoke", ""); got != usageBefore {
 		t.Fatalf("image form saves changed ledger: before=%d after=%d", usageBefore, got)
@@ -182,7 +182,7 @@ func TestImageFormsSaveFreeAndScriptUnitsE2E(t *testing.T) {
 		if err := svc.ensureContentFormGate(ctx, env.TenantID, form, 1); err != nil {
 			t.Fatalf("%s gate should allow: %v", form, err)
 		}
-		svc.chargeArticle(ctx, env.TenantID, int64(303+i), form)
+		svc.chargeArticle(ctx, env.TenantID, int64(303+i), form, "gen1")
 	}
 	if got := env.UsageCount("huoke", billing.UnitVideoScript); got != 2 {
 		t.Fatalf("video_script usage rows = %d, want 2", got)
@@ -239,7 +239,7 @@ func TestGraphicNoteChargedOnImageGenerationE2E(t *testing.T) {
 	if err := svc.ensureContentFormGate(ctx, env.TenantID, "graphic", 1); err != nil {
 		t.Fatalf("graphic save must not precheck shot: %v", err)
 	}
-	svc.chargeArticle(ctx, env.TenantID, 201, "graphic")
+	svc.chargeArticle(ctx, env.TenantID, 201, "graphic", "gen1")
 	if got := env.UsageCount("huoke", billing.UnitShot); got != 0 {
 		t.Fatalf("save must not deduct: shot usage rows = %d", got)
 	}
@@ -269,8 +269,8 @@ func TestGraphicNoteChargedOnImageGenerationE2E(t *testing.T) {
 	}
 
 	// 4) 保存/重复保存不改流水（不双扣）。
-	svc.chargeArticle(ctx, env.TenantID, 201, "graphic")
-	svc.chargeArticle(ctx, env.TenantID, 202, "graphic")
+	svc.chargeArticle(ctx, env.TenantID, 201, "graphic", "gen1")
+	svc.chargeArticle(ctx, env.TenantID, 202, "graphic", "gen1")
 	if got := env.UsageCount("huoke", billing.UnitShot); got != 1 {
 		t.Fatalf("save double-charged: usage rows = %d, want 1", got)
 	}

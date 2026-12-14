@@ -68,26 +68,25 @@ func nullIfZero(v int64) any {
 
 // ImageAssetView 前端展示用：附带"是否当前在用"。
 type ImageAssetView struct {
-	ID         int64  `json:"id"`
-	ContentID  int64  `json:"content_id"`
-	ContentTitle string `json:"content_title,omitempty"`
-	Form       string `json:"form"`
-	Kind       string `json:"kind"`
-	URL        string `json:"url"`
-	Prompt     string `json:"prompt"`
-	StyleCode  string `json:"style_code"`
-	ColorCode  string `json:"color_code"`
-	LayoutCode string `json:"layout_code"`
-	ImageSize  string `json:"image_size"`
-	BatchID    string `json:"batch_id"`
-	SlotIndex  int    `json:"slot_index"`
-	CostQty    float64 `json:"cost_qty"`
-	CreatedAt  string `json:"created_at"`
-	ExpiresAt  string `json:"expires_at,omitempty"`
-	InUse      bool   `json:"in_use"`
-	Deleted    bool   `json:"deleted"`
+	ID           int64   `json:"id"`
+	ContentID    int64   `json:"content_id"`
+	ContentTitle string  `json:"content_title,omitempty"`
+	Form         string  `json:"form"`
+	Kind         string  `json:"kind"`
+	URL          string  `json:"url"`
+	Prompt       string  `json:"prompt"`
+	StyleCode    string  `json:"style_code"`
+	ColorCode    string  `json:"color_code"`
+	LayoutCode   string  `json:"layout_code"`
+	ImageSize    string  `json:"image_size"`
+	BatchID      string  `json:"batch_id"`
+	SlotIndex    int     `json:"slot_index"`
+	CostQty      float64 `json:"cost_qty"`
+	CreatedAt    string  `json:"created_at"`
+	ExpiresAt    string  `json:"expires_at,omitempty"`
+	InUse        bool    `json:"in_use"`
+	Deleted      bool    `json:"deleted"`
 }
-
 
 // registerExistingImages 台账上线前生成的图没有记录：把内容当前在用的图补登记，
 // 这样"把历史图设为当前"时，被替下去的那张仍然留在历史里（客户花过钱的图不能凭空消失）。

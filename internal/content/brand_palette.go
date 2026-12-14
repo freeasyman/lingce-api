@@ -30,8 +30,8 @@ type BrandColor struct {
 
 // BrandPalette 提取结果（含来源 logo，用于判断是否过期）。
 type BrandPalette struct {
-	Source  string       `json:"source"`
-	Colors  []BrandColor `json:"colors"`
+	Source string       `json:"source"`
+	Colors []BrandColor `json:"colors"`
 }
 
 func (s *Service) orgBrandPalette(ctx context.Context, tenantID int64) *BrandPalette {
@@ -261,7 +261,7 @@ func hexToRGB(h string) (float64, float64, float64) {
 	if err != nil {
 		return 0, 0, 0
 	}
-	return float64((v>>16)&0xFF), float64((v>>8)&0xFF), float64(v & 0xFF)
+	return float64((v >> 16) & 0xFF), float64((v >> 8) & 0xFF), float64(v & 0xFF)
 }
 
 // resolveBrandColorCode 解析 "brand:<idx>:<shift>"，返回展示名/色值/描述。

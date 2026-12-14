@@ -220,7 +220,7 @@ func (s *Service) ensureFreeContentAction(ctx context.Context, tenantID int64, a
 // video_script），数量 1；幂等键固定为 content:article:<articleID>:deliver
 // （切换单位绝不改键，否则历史交付会被重扣）。
 // 图类 form（xhs_note/moments/poster/graphic）保存不扣费，返回 ok=false。
-func articleDeductionInput(tenantID, articleID int64, form string) (billing.DeductInput, bool) {
+func articleDeductionInput(tenantID, articleID int64, form, genKey string) (billing.DeductInput, bool) {
 	if articleID <= 0 {
 		return billing.DeductInput{}, false
 	}
@@ -233,10 +233,11 @@ func articleDeductionInput(tenantID, articleID int64, form string) (billing.Dedu
 		return billing.DeductInput{}, false
 	}
 	return billing.DeductInput{
-		TenantID:       tenantID,
-		ProductCode:    contentBillingProductCode,
-		Items:          []billing.DeductItem{{Unit: unit, Amount: 1}},
-		IdempotencyKey: fmt.Sprintf("content:article:%d:deliver", articleID),
+		TenantID:    tenantID,
+		ProductCode: contentBillingProductCode,
+		Items:       []billing.DeductItem{{Unit: unit, Amount: 1}},
+		// 幂等键按"这次生成"而不是"这条内容"：同一篇重新生成必须再扣一次
+		IdempotencyKey: fmt.Sprintf("content:article:%d:%s:deliver", articleID, genKey),
 		Reason:         contentBillingReasonArticle,
 	}, true
 }
@@ -244,14 +245,14 @@ func articleDeductionInput(tenantID, articleID int64, form string) (billing.Dedu
 // chargeArticle 在文稿保存成功（content_items 落库）后按 form 对应的单位扣 1：
 // article → record 1；script/storyboard → video_script 1；
 // 图类 form（xhs_note/moments/poster/graphic）保存不扣费（唯一扣点 = 生图按张扣 shot）。
-func (s *Service) chargeArticle(ctx context.Context, tenantID, articleID int64, form string) {
+func (s *Service) chargeArticle(ctx context.Context, tenantID, articleID int64, form, genKey string) {
 	if s == nil || s.billing == nil {
 		return
 	}
 	if contentImageForm(normalizeFormCode(form)) {
 		return
 	}
-	input, ok := articleDeductionInput(tenantID, articleID, form)
+	input, ok := articleDeductionInput(tenantID, articleID, form, genKey)
 	if !ok {
 		slog.Error("content article deduction skipped: unknown form",
 			"tenant_id", tenantID, "article_id", articleID, "form", normalizeFormCode(form))
