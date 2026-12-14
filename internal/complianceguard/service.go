@@ -787,11 +787,19 @@ func (s *Service) getOverview(ctx context.Context, tenantID int64, period *overv
 // 只取摘要字段，error_message 截断为 200 字，不把模型错误全文推到前端。
 func (s *Service) loadRecentFailedRuns(ctx context.Context, tenantID int64) ([]ComplianceCheckRunSummary, error) {
 	rows, err := s.pool.Query(ctx, `
+		WITH latest AS (
+			SELECT DISTINCT ON (source_id) id, source_id, status, finding_count,
+			       discarded_count, degraded, LEFT(error_message, 200),
+			       prompt_version, model_code, created_at
+			FROM compliance_check_runs
+			WHERE tenant_id = $1
+			ORDER BY source_id, created_at DESC, id DESC
+		)
 		SELECT id::text, source_id, status, finding_count, discarded_count, degraded,
-		       LEFT(error_message, 200), prompt_version, model_code, created_at
-		FROM compliance_check_runs
-		WHERE tenant_id = $1
-		  AND (status = 'failed' OR degraded = true)
+		       error_message, prompt_version, model_code, created_at
+		FROM latest
+		WHERE (status = 'failed' OR degraded = true)
+		  AND prompt_version = (SELECT version FROM recording_analysis_prompts WHERE code = 'compliance_check_v1')
 		ORDER BY created_at DESC
 		LIMIT 10
 	`, tenantID)
