@@ -8,7 +8,6 @@ import (
 	"strings"
 
 	"github.com/freeasyman/lingce-api/pkg/llmgateway"
-	"time"
 )
 
 // 文稿生成引擎：选题 → 结构化文稿（按形式）。
@@ -81,7 +80,7 @@ func (s *Service) SaveContentV2(ctx context.Context, tenantID int64, topicID *in
 		return 0, err
 	}
 	// 文稿已保存为正式内容：按 form 对应单位扣 1（同一篇重复保存不会重复扣）。
-	s.chargeArticle(ctx, tenantID, id, form, fmt.Sprintf("%d", time.Now().UnixNano()))
+	s.chargeArticle(ctx, tenantID, id, form, generationKeyOrDefault(generationKeyFrom(ctx)))
 	return id, nil
 }
 

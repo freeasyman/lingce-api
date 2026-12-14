@@ -236,7 +236,7 @@ func toInt(value interface{}) (int, bool) {
 //	都会刷新 updated_at，正常任务不会被误清；真正被杀死的残留仍能自愈。
 //
 // 由 main 在启动时调用一次，并由定时器每分钟调用一次（见 StartGenerationReaper）。
-const staleGenerationWindow = 5 * time.Minute
+const staleGenerationWindow = 10 * time.Minute
 
 func (s *Service) RecoverStaleGeneration(ctx context.Context) (int64, error) {
 	if s.store == nil || s.store.pool == nil {

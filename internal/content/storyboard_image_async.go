@@ -155,6 +155,8 @@ func (s *Service) generateStoryboardImagesAsync(ctx context.Context, tenantID, c
 	}
 
 	_ = s.store.setContentGenerationStatus(ctx, tenantID, contentID, "running", int(regenerateIndex))
+	stopHeartbeat := s.startGenerationHeartbeat(ctx, tenantID, contentID, "running", int(regenerateIndex))
+	defer stopHeartbeat()
 	defer func() { _ = s.store.setContentGenerationStatus(ctx, tenantID, contentID, "", -1) }()
 
 	for _, slot := range slots {
