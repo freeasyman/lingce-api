@@ -37,7 +37,7 @@ func TestGenerateAllDeliverChargeE2E(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create article content: %v", err)
 	}
-	if err := svc.persistGeneratedDraft(ctx, env.TenantID, articleID, "article", newDraft("e2e 文章"), nil); err != nil {
+	if err := svc.persistGeneratedDraft(ctx, env.TenantID, articleID, "article", newDraft("e2e 文章"), []string{}, "gen-article"); err != nil {
 		t.Fatalf("persist generated article: %v", err)
 	}
 	if got := env.Balance("huoke", billing.UnitRecord); got != "599.00" {
@@ -54,7 +54,7 @@ func TestGenerateAllDeliverChargeE2E(t *testing.T) {
 	}
 
 	// 2) 重复生成同一 content：幂等键相同，不重复扣。
-	if err := svc.persistGeneratedDraft(ctx, env.TenantID, articleID, "article", newDraft("e2e 文章（重生成）"), nil); err != nil {
+	if err := svc.persistGeneratedDraft(ctx, env.TenantID, articleID, "article", newDraft("e2e 文章（重生成）"), nil, "gen-legacy"); err != nil {
 		t.Fatalf("persist regenerated article: %v", err)
 	}
 	if got := env.Balance("huoke", billing.UnitRecord); got != "599.00" {
@@ -69,7 +69,7 @@ func TestGenerateAllDeliverChargeE2E(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create graphic content: %v", err)
 	}
-	if err := svc.persistGeneratedDraft(ctx, env.TenantID, graphicID, "graphic", newDraft("e2e 图文笔记"), nil); err != nil {
+	if err := svc.persistGeneratedDraft(ctx, env.TenantID, graphicID, "graphic", newDraft("e2e 图文笔记"), nil, "gen-legacy"); err != nil {
 		t.Fatalf("persist generated graphic: %v", err)
 	}
 	if got := env.Balance("huoke", billing.UnitRecord); got != "599.00" {
@@ -84,7 +84,7 @@ func TestGenerateAllDeliverChargeE2E(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create script content: %v", err)
 	}
-	if err := svc.persistGeneratedDraft(ctx, env.TenantID, scriptID, "script", newDraft("e2e 口播稿"), nil); err != nil {
+	if err := svc.persistGeneratedDraft(ctx, env.TenantID, scriptID, "script", newDraft("e2e 口播稿"), nil, "gen-legacy"); err != nil {
 		t.Fatalf("persist generated script: %v", err)
 	}
 	if got := env.Balance("huoke", billing.UnitVideoScript); got != "9.00" {

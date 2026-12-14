@@ -110,23 +110,23 @@ func TestArticleDeductionInputFollowsFormUnit(t *testing.T) {
 		{form: "storyboard", unit: billing.UnitVideoScript},
 	}
 	for _, tc := range cases {
-		input, ok := articleDeductionInput(7, 11, tc.form)
+		input, ok := articleDeductionInput(7, 11, tc.form, "gen1")
 		if !ok {
 			t.Fatalf("form %q: expected deduction input", tc.form)
 		}
-		assertDeduction(t, input, contentBillingProductCode, tc.unit, 1, "content:article:11:deliver")
+		assertDeduction(t, input, contentBillingProductCode, tc.unit, 1, "content:article:11:gen1:deliver")
 	}
 
-	if _, ok := articleDeductionInput(7, 0, "article"); ok {
+	if _, ok := articleDeductionInput(7, 0, "article", "gen1"); ok {
 		t.Fatal("missing article id should skip article deduction")
 	}
 	// 图类 form 保存不扣费（唯一扣点 = 图片生成成功时按张扣 shot）。
 	for _, form := range []string{"xhs_note", "moments", "poster", "graphic"} {
-		if _, ok := articleDeductionInput(7, 11, form); ok {
+		if _, ok := articleDeductionInput(7, 11, form, "gen1"); ok {
 			t.Fatalf("saving %s must not deduct", form)
 		}
 	}
-	if _, ok := articleDeductionInput(7, 11, "unknown_form"); ok {
+	if _, ok := articleDeductionInput(7, 11, "unknown_form", "gen1"); ok {
 		t.Fatal("unknown form must not silently deduct another unit")
 	}
 }
@@ -136,16 +136,16 @@ func TestChargeArticleUsesFormUnitOnce(t *testing.T) {
 	svc := newContentTestService(fake)
 
 	// 同一篇脚本重复保存（重试/覆盖）必须命中同一个幂等键，只生效一次。
-	svc.chargeArticle(context.Background(), 7, 11, "script")
-	svc.chargeArticle(context.Background(), 7, 11, "script")
+	svc.chargeArticle(context.Background(), 7, 11, "script", "gen1")
+	svc.chargeArticle(context.Background(), 7, 11, "script", "gen1")
 
 	if fake.deductCount() != 2 {
 		t.Fatalf("deduct attempts = %d, want 2", fake.deductCount())
 	}
-	if got := fake.chargedCount("content:article:11:deliver"); got != 1 {
+	if got := fake.chargedCount("content:article:11:gen1:deliver"); got != 1 {
 		t.Fatalf("successful deductions = %d, want 1 (idempotent)", got)
 	}
-	assertDeduction(t, fake.deducts[0], contentBillingProductCode, billing.UnitVideoScript, 1, "content:article:11:deliver")
+	assertDeduction(t, fake.deducts[0], contentBillingProductCode, billing.UnitVideoScript, 1, "content:article:11:gen1:deliver")
 }
 
 func TestEnsureContentFormGate(t *testing.T) {
@@ -306,7 +306,7 @@ func TestChargeContentFailureDoesNotPanic(t *testing.T) {
 	svc := newContentTestService(fake)
 
 	// 扣量失败只告警，不返回错误、不影响已经落库的业务结果。
-	svc.chargeArticle(context.Background(), 7, 11, "article")
+	svc.chargeArticle(context.Background(), 7, 11, "article", "gen1")
 	svc.chargeGeneratedImages(context.Background(), 7, "", []string{"https://cdn.example.com/a.png"})
 
 	if fake.deductCount() != 2 {
@@ -357,7 +357,7 @@ func TestGraphicNoteChargedOnImageGenerationOnly(t *testing.T) {
 		if err := svc.ensureContentFormGate(ctx, 7, form, 1); err != nil {
 			t.Fatalf("%s save must not precheck: %v", form, err)
 		}
-		svc.chargeArticle(ctx, 7, 11, form)
+		svc.chargeArticle(ctx, 7, 11, form, "gen1")
 		if fake.deductCount() != 0 {
 			t.Fatalf("saving %s must not deduct: %d", form, fake.deductCount())
 		}
@@ -380,8 +380,8 @@ func TestGraphicNoteChargedOnImageGenerationOnly(t *testing.T) {
 	}
 
 	// 保存（再次）/空 form 保存（store 默认归一到 graphic）都不改流水：没有双扣。
-	svc.chargeArticle(ctx, 7, 11, "graphic")
-	svc.chargeArticle(ctx, 7, 12, "")
+	svc.chargeArticle(ctx, 7, 11, "graphic", "gen1")
+	svc.chargeArticle(ctx, 7, 12, "", "gen1")
 	if fake.deductCount() != 1 {
 		t.Fatalf("re-saving graphic note double-charged: %d", fake.deductCount())
 	}

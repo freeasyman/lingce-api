@@ -5,8 +5,8 @@ import (
 	"net/http"
 	"strconv"
 
-	"github.com/freeasyman/lingce-api/pkg/httputil"
 	"github.com/freeasyman/lingce-api/internal/router"
+	"github.com/freeasyman/lingce-api/pkg/httputil"
 )
 
 func (h *Handler) registerImageAssetRoutes(mux *http.ServeMux, deps router.RouteDeps) {

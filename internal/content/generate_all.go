@@ -7,7 +7,9 @@ import (
 	"net/http"
 	"strings"
 
+	"fmt"
 	"github.com/freeasyman/lingce-api/pkg/httputil"
+	"time"
 )
 
 // GenerateAllRequest 一键生成：内容层 → 样式层 → 出图层。
@@ -109,7 +111,14 @@ func (s *Service) runGenerateAll(ctx context.Context, tenantID, contentID int64,
 				"layout_code": plan.LayoutCode, "layout_name": plan.LayoutName,
 			}
 		}
-		if err := s.persistGeneratedDraft(ctx, tenantID, contentID, form, draft, []string{}); err != nil {
+		// 只重写文案：保留已有封面/内图（之前这里传空数组，会把用户已生成的图清掉）
+		keepImages := []string{}
+		if rec, rerr := s.store.getContentItemV2(ctx, tenantID, contentID); rerr == nil && rec != nil {
+			if raw := strings.TrimSpace(string(rec.Images)); raw != "" && raw != "null" {
+				_ = json.Unmarshal(rec.Images, &keepImages)
+			}
+		}
+		if err := s.persistGeneratedDraft(ctx, tenantID, contentID, form, draft, keepImages, fmt.Sprintf("%d", time.Now().UnixNano())); err != nil {
 			fail("persist", err)
 			return
 		}
@@ -158,7 +167,7 @@ func (s *Service) runGenerateAll(ctx context.Context, tenantID, contentID int64,
 	// 落库成功后按 form 扣文稿费（article→record 1、script/storyboard→video_script 1；
 	// 图类 form 不扣，唯一扣点是生图成功按张扣 shot）。幂等键 content:article:<id>:deliver
 	// 与 SaveContentV2 共用，重复生成同一 content 不会重复扣。
-	if err := s.persistGeneratedDraft(ctx, tenantID, contentID, form, draft, imgs); err != nil {
+	if err := s.persistGeneratedDraft(ctx, tenantID, contentID, form, draft, imgs, fmt.Sprintf("%d", time.Now().UnixNano())); err != nil {
 		fail("persist", err)
 		return
 	}
@@ -186,14 +195,14 @@ func (s *Service) runGenerateAll(ctx context.Context, tenantID, contentID int64,
 // 落库成功后再按 form 扣文稿费（chargeArticle：article→record、script/storyboard→
 // video_script、图类 form 不扣）。落库失败不扣费；重复生成同一 content 时幂等键
 // content:article:<id>:deliver 相同，由计费层去重，不会重复扣。
-func (s *Service) persistGeneratedDraft(ctx context.Context, tenantID, contentID int64, form string, draft map[string]any, images []string) error {
+func (s *Service) persistGeneratedDraft(ctx context.Context, tenantID, contentID int64, form string, draft map[string]any, images []string, genKey string) error {
 	copyRaw, _ := json.Marshal(draft)
 	pp, _ := json.Marshal(draft["publish_package"])
 	imgRaw, _ := json.Marshal(images)
 	if err := s.store.updateContentItemV2(ctx, tenantID, contentID, form, draftTitle(draft), string(copyRaw), pp, imgRaw); err != nil {
 		return err
 	}
-	s.chargeArticle(ctx, tenantID, contentID, form)
+	s.chargeArticle(ctx, tenantID, contentID, form, genKey)
 	return nil
 }
 

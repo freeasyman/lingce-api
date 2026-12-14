@@ -62,20 +62,20 @@ const articleInsertPlanFallbackUser = `【文章结构】
 
 // ArticleCoverRequest 生成公众号封面（§5）。
 type ArticleCoverRequest struct {
-	Form     string          `json:"form"`
-	Copy     json.RawMessage `json:"copy"`
-	StyleCode string         `json:"style_code,omitempty"`
-	ColorCode string         `json:"color_code,omitempty"`
+	Form      string          `json:"form"`
+	Copy      json.RawMessage `json:"copy"`
+	StyleCode string          `json:"style_code,omitempty"`
+	ColorCode string          `json:"color_code,omitempty"`
 }
 
 // ArticleCoverResult 封面结果：摘要、受众、隐喻、提示词、尺寸。
 type ArticleCoverResult struct {
-	Summary  string    `json:"summary"`
-	Audience string    `json:"audience"`
-	Metaphor string    `json:"metaphor"`
-	Prompt   string    `json:"prompt"`
-	ImageSize string   `json:"image_size"`
-	Plan     StylePlan `json:"style_plan"`
+	Summary   string    `json:"summary"`
+	Audience  string    `json:"audience"`
+	Metaphor  string    `json:"metaphor"`
+	Prompt    string    `json:"prompt"`
+	ImageSize string    `json:"image_size"`
+	Plan      StylePlan `json:"style_plan"`
 }
 
 // ArticleCover 按 §5 生成封面提示词：系统自动匹配一套风格+配色（可用入参覆盖），
@@ -128,12 +128,12 @@ func (s *Service) ArticleCover(ctx context.Context, tenantID int64, req ArticleC
 		return nil, err
 	}
 	res := &ArticleCoverResult{
-		Summary:  strings.TrimSpace(str(obj["summary"])),
-		Audience: strings.TrimSpace(str(obj["audience"])),
-		Metaphor: strings.TrimSpace(str(obj["metaphor"])),
-		Prompt:   strings.TrimSpace(str(obj["prompt"])),
+		Summary:   strings.TrimSpace(str(obj["summary"])),
+		Audience:  strings.TrimSpace(str(obj["audience"])),
+		Metaphor:  strings.TrimSpace(str(obj["metaphor"])),
+		Prompt:    strings.TrimSpace(str(obj["prompt"])),
 		ImageSize: articleCoverSize,
-		Plan:     StylePlan{StyleCode: style.Code, StyleName: style.Name, ColorCode: "", ColorName: "自动配色"},
+		Plan:      StylePlan{StyleCode: style.Code, StyleName: style.Name, ColorCode: "", ColorName: "自动配色"},
 	}
 	if color != nil {
 		res.Plan.ColorCode, res.Plan.ColorName = color.Code, color.Name

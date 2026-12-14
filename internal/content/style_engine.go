@@ -1191,8 +1191,9 @@ func brandFlatColorBlock(area int) string {
 // styleSupportsSolidBg 判断这套画风能不能撑住"大面积实色底"（品牌色主色档）。
 //
 // 依据画风名与特征里的关键词：
-//   平涂/扁平/平面色块/海报/版画/色块 → 能（这类画风本来就是硬边色块）
-//   水彩/粉彩/留白/线稿/白底/水墨/绘本 → 不能（美学依赖浅底与呼吸感）
+//
+//	平涂/扁平/平面色块/海报/版画/色块 → 能（这类画风本来就是硬边色块）
+//	水彩/粉彩/留白/线稿/白底/水墨/绘本 → 不能（美学依赖浅底与呼吸感）
 func styleSupportsSolidBg(name, traits string) bool {
 	text := name + " " + traits
 	good := []string{"平涂", "扁平", "平面色块", "色块", "海报", "版画", "几何构成", "剪纸"}
