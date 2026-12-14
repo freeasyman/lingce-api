@@ -163,7 +163,7 @@ func (s *Store) fetchRecordingTranscript(ctx context.Context, tenantID, recordin
 }
 
 // errInsightEmptyDelivery 表示模型调用成功但未返回任何有效洞察。
-// 按交付口径，空结果不扣 hour，也不覆盖已有洞察。
+// 按交付口径，空结果不覆盖已有洞察（洞察本身已白送，不涉及扣量）。
 var errInsightEmptyDelivery = errors.New("模型未提取到任何有效洞察（空交付），本次不扣额度")
 
 // insightDeliveryComplete 判断一次洞察提取是否构成有效交付。
@@ -173,6 +173,10 @@ func insightDeliveryComplete(insights []Insight) bool { return len(insights) > 0
 func (s *Service) ExtractInsights(ctx context.Context, tenantID, recordingID int64) ([]Insight, error) {
 	if s.llmClient == nil {
 		return nil, fmt.Errorf("llm gateway is not configured")
+	}
+	// 需求洞察是白送动作（D11/C08）：只查开通 + 有效期，不扣额度。
+	if err := s.ensureFreeContentAction(ctx, tenantID, contentGateActionInsight); err != nil {
+		return nil, err
 	}
 	transcript, err := s.store.fetchRecordingTranscript(ctx, tenantID, recordingID)
 	if err != nil {
@@ -214,8 +218,8 @@ func (s *Service) ExtractInsights(ctx context.Context, tenantID, recordingID int
 	if err != nil {
 		return nil, fmt.Errorf("parse insights: %w", err)
 	}
-	// 交付判定：模型返回 0 条有效洞察属于空交付，不能扣 hour，也不能清掉
-	// 该录音已有的洞察（重跑空结果不应破坏上一次的有效数据）。
+	// 交付判定：模型返回 0 条有效洞察属于空交付，不能清掉该录音已有的洞察
+	// （重跑空结果不应破坏上一次的有效数据；洞察本身已白送，不涉及扣量）。
 	if !insightDeliveryComplete(insights) {
 		return nil, errInsightEmptyDelivery
 	}
@@ -224,8 +228,7 @@ func (s *Service) ExtractInsights(ctx context.Context, tenantID, recordingID int
 	if err != nil {
 		return nil, err
 	}
-	// 需求洞察已成功落库：按录音时长扣 hour（worker 异步交付，无预检闸门）。
-	s.chargeInsight(ctx, tenantID, recordingID)
+	// 需求洞察白送、不扣额度；模型成本由网关照常记账（billing metadata 不动）。
 	return stored, nil
 }
 

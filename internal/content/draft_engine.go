@@ -29,8 +29,8 @@ func (s *Service) GenerateGraphicNoteDraft(ctx context.Context, tenantID int64, 
 	if strings.TrimSpace(req.TopicTitle) == "" {
 		return nil, fmt.Errorf("topic_title is required")
 	}
-	// 文稿生成入口的交付前预检：record 1 份。额度不足拒绝开始生成。
-	if err := s.ensureContentQuota(ctx, tenantID, contentBillingUnitRecord, 1); err != nil {
+	// 图文笔记：保存/草稿不扣费（唯一扣点是卡片图生成成功时按张扣 shot）。
+	if err := s.ensureContentFormGate(ctx, tenantID, "graphic", 1); err != nil {
 		return nil, err
 	}
 	cardCount := req.CardCount
@@ -79,8 +79,8 @@ func (s *Service) SaveContentV2(ctx context.Context, tenantID int64, topicID *in
 	if err != nil {
 		return 0, err
 	}
-	// 文稿已保存为正式内容：按文章 ID 扣 record 1 份（同一篇重复保存不会重复扣）。
-	s.chargeArticle(ctx, tenantID, id)
+	// 文稿已保存为正式内容：按 form 对应单位扣 1（同一篇重复保存不会重复扣）。
+	s.chargeArticle(ctx, tenantID, id, form)
 	return id, nil
 }
 

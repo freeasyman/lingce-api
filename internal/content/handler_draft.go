@@ -88,7 +88,7 @@ func (h *Handler) GenerateCardImage(w http.ResponseWriter, r *http.Request) {
 	count := normalizeCardImageCount(req.N)
 	// 同步生图是会真实调用图片模型的交付接口：生成前按张数预检 shot，
 	// 额度不足直接拒绝，不能像历史上那样绕过计费白调模型。
-	if err := h.service.ensureContentQuota(r.Context(), tenantID, contentBillingUnitShot, float64(count)); err != nil {
+	if err := h.service.ensureAsyncImageQuota(r.Context(), tenantID, count); err != nil {
 		writeContentError(w, err)
 		return
 	}

@@ -701,7 +701,7 @@ func (s *Service) BuildStylePrompts(ctx context.Context, tenantID int64, req Sty
 		return nil, err
 	}
 	styles, layouts, colors := splitCandidates(all)
-	// 风格为空 = "自动"：与 GenerateAll 一致，由系统按内容自动挑一套，
+	// 风格为空 = "自动"：由系统按内容自动挑一套，
 	// 不要求用户手选（排版/配色可选、风格自动是合法组合）。
 	if strings.TrimSpace(req.StyleCode) == "" {
 		rec, recErr := s.RecommendStyleCandidates(ctx, tenantID, StyleRecommendRequest{

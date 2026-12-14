@@ -12,23 +12,19 @@ import (
 	"github.com/freeasyman/lingce-api/internal/billing"
 )
 
-// fakeContentBilling 是计费层的内存替身：记录预检/扣量入参，并按幂等键去重，
+// fakeContentBilling 是计费层的内存替身：记录 gate/扣量入参，并按幂等键去重，
 // 让单测可以在不依赖 PostgreSQL 与计费事务的情况下验证调用契约。
 type fakeContentBilling struct {
 	mu sync.Mutex
 
-	quotaErr  error
-	deductErr error
+	gateDecision billing.GateDecision
+	gateErr      error
+	deductErr    error
 
-	quotaChecks []contentQuotaCheck
-	deducts     []billing.DeductInput
-	charged     map[string]int
-}
-
-type contentQuotaCheck struct {
-	TenantID    int64
-	ProductCode string
-	Items       []billing.DeductItem
+	gateCalls int
+	gates     []billing.GateRequest
+	deducts   []billing.DeductInput
+	charged   map[string]int
 }
 
 func newFakeContentBilling() *fakeContentBilling {
@@ -49,11 +45,18 @@ func (f *fakeContentBilling) Deduct(_ context.Context, input billing.DeductInput
 	return &billing.DeductResult{}, nil
 }
 
-func (f *fakeContentBilling) CheckQuota(_ context.Context, tenantID int64, productCode string, items []billing.DeductItem) error {
+func (f *fakeContentBilling) CheckGate(_ context.Context, req billing.GateRequest) (billing.GateDecision, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.quotaChecks = append(f.quotaChecks, contentQuotaCheck{TenantID: tenantID, ProductCode: productCode, Items: items})
-	return f.quotaErr
+	f.gateCalls++
+	f.gates = append(f.gates, req)
+	if f.gateErr != nil {
+		return billing.GateDecision{}, f.gateErr
+	}
+	if f.gateDecision.State == "" {
+		return billing.GateDecision{State: billing.GateOpened, Allow: true}, nil
+	}
+	return f.gateDecision, nil
 }
 
 func (f *fakeContentBilling) deductCount() int {
@@ -68,66 +71,18 @@ func (f *fakeContentBilling) chargedCount(key string) int {
 	return f.charged[key]
 }
 
-func newContentTestService(bill billingService, seconds int64, durationErr error) *Service {
-	return &Service{
-		billing: bill,
-		lookupRecordingDuration: func(context.Context, int64, int64) (int64, error) {
-			return seconds, durationErr
-		},
+func (f *fakeContentBilling) lastGate(t *testing.T) billing.GateRequest {
+	t.Helper()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.gates) == 0 {
+		t.Fatal("expected a gate call")
 	}
+	return f.gates[len(f.gates)-1]
 }
 
-func TestRecordingHours(t *testing.T) {
-	cases := map[int64]float64{
-		0:    0,
-		1:    0, // 四舍五入到 2 位后为 0，调用方跳过 hour 扣量
-		60:   0.02,
-		5400: 1.5,
-		7200: 2,
-	}
-	for seconds, want := range cases {
-		if got := recordingHours(seconds); got != want {
-			t.Fatalf("recordingHours(%d) = %v, want %v", seconds, got, want)
-		}
-	}
-}
-
-func TestContentDeductionInputs(t *testing.T) {
-	t.Run("insight", func(t *testing.T) {
-		input, ok := insightDeductionInput(7, 42, 5400)
-		if !ok {
-			t.Fatal("expected insight deduction input")
-		}
-		assertDeduction(t, input, contentBillingProductCode, contentBillingUnitHour, 1.5, "content:insight:42:analysis")
-		if _, ok := insightDeductionInput(7, 42, 0); ok {
-			t.Fatal("unknown duration should skip insight deduction")
-		}
-		if _, ok := insightDeductionInput(7, 0, 3600); ok {
-			t.Fatal("missing recording id should skip insight deduction")
-		}
-	})
-
-	t.Run("ai visibility", func(t *testing.T) {
-		input := aiVisibilityDeductionInput(7, 9)
-		assertDeduction(t, input, contentBillingProductCode, contentBillingUnitPrompt, 1, "content:ai-visibility:9:round")
-	})
-
-	t.Run("article", func(t *testing.T) {
-		input, ok := articleDeductionInput(7, 11)
-		if !ok {
-			t.Fatal("expected article deduction input")
-		}
-		assertDeduction(t, input, contentBillingProductCode, contentBillingUnitRecord, 1, "content:article:11:deliver")
-		if _, ok := articleDeductionInput(7, 0); ok {
-			t.Fatal("missing article id should skip article deduction")
-		}
-	})
-
-	t.Run("generated images with header key", func(t *testing.T) {
-		if got := imageGenerationIdempotencyKey("req-9"); got != "content:card-image:req-9" {
-			t.Fatalf("key = %q", got)
-		}
-	})
+func newContentTestService(bill billingService) *Service {
+	return &Service{billing: bill}
 }
 
 func assertDeduction(t *testing.T, input billing.DeductInput, product, unit string, amount float64, key string) {
@@ -143,107 +98,177 @@ func assertDeduction(t *testing.T, input billing.DeductInput, product, unit stri
 	}
 }
 
-func TestEnsureContentQuota(t *testing.T) {
+// form → 单位映射（G08/C06，最终口径 2026-12-14）：同一个文稿扣量入口按 form 分流，
+// 但幂等键不变；图类 form（xhs_note/moments/poster/graphic）文字白送，保存不扣。
+func TestArticleDeductionInputFollowsFormUnit(t *testing.T) {
 	cases := []struct {
-		name string
+		form string
 		unit string
 	}{
-		{name: "ai visibility prompt", unit: contentBillingUnitPrompt},
-		{name: "article record", unit: contentBillingUnitRecord},
-		{name: "image shot", unit: contentBillingUnitShot},
+		{form: "article", unit: billing.UnitRecord},
+		{form: "script", unit: billing.UnitVideoScript},
+		{form: "storyboard", unit: billing.UnitVideoScript},
 	}
 	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			fake := newFakeContentBilling()
-			svc := newContentTestService(fake, 0, nil)
-			if err := svc.ensureContentQuota(context.Background(), 7, tc.unit, 1); err != nil {
-				t.Fatalf("unexpected error: %v", err)
-			}
-			if len(fake.quotaChecks) != 1 {
-				t.Fatalf("quota check calls = %d, want 1", len(fake.quotaChecks))
-			}
-			check := fake.quotaChecks[0]
-			if check.TenantID != 7 || check.ProductCode != contentBillingProductCode {
-				t.Fatalf("unexpected quota check target: %#v", check)
-			}
-			if len(check.Items) != 1 || check.Items[0].Unit != tc.unit || check.Items[0].Amount != 1 {
-				t.Fatalf("unexpected quota check items: %#v", check.Items)
-			}
-		})
+		input, ok := articleDeductionInput(7, 11, tc.form)
+		if !ok {
+			t.Fatalf("form %q: expected deduction input", tc.form)
+		}
+		assertDeduction(t, input, contentBillingProductCode, tc.unit, 1, "content:article:11:deliver")
 	}
 
-	t.Run("insufficient entitlement blocks generation", func(t *testing.T) {
-		fake := newFakeContentBilling()
-		fake.quotaErr = &billing.InsufficientEntitlementError{Unit: contentBillingUnitPrompt, Current: 0, Required: 1, Shortfall: 1}
-		svc := newContentTestService(fake, 0, nil)
-
-		err := svc.ensureContentQuota(context.Background(), 7, contentBillingUnitPrompt, 1)
-		if !errors.Is(err, ErrContentQuotaExhausted) {
-			t.Fatalf("expected ErrContentQuotaExhausted, got %v", err)
+	if _, ok := articleDeductionInput(7, 0, "article"); ok {
+		t.Fatal("missing article id should skip article deduction")
+	}
+	// 图类 form 保存不扣费（唯一扣点 = 图片生成成功时按张扣 shot）。
+	for _, form := range []string{"xhs_note", "moments", "poster", "graphic"} {
+		if _, ok := articleDeductionInput(7, 11, form); ok {
+			t.Fatalf("saving %s must not deduct", form)
 		}
-		var insufficient *billing.InsufficientEntitlementError
-		if !errors.As(err, &insufficient) || insufficient.Unit != contentBillingUnitPrompt {
-			t.Fatalf("quota error should carry insufficient details, got %#v", err)
-		}
-		if fake.deductCount() != 0 {
-			t.Fatalf("precheck must not deduct, got %d deduct calls", fake.deductCount())
-		}
-	})
-
-	t.Run("billing failure fails open", func(t *testing.T) {
-		fake := newFakeContentBilling()
-		fake.quotaErr = errors.New("billing unavailable")
-		svc := newContentTestService(fake, 0, nil)
-
-		if err := svc.ensureContentQuota(context.Background(), 7, contentBillingUnitRecord, 1); err != nil {
-			t.Fatalf("non-entitlement precheck errors must fail open, got %v", err)
-		}
-	})
-
-	t.Run("billing not wired fails open", func(t *testing.T) {
-		svc := newContentTestService(nil, 0, nil)
-		if err := svc.ensureContentQuota(context.Background(), 7, contentBillingUnitRecord, 1); err != nil {
-			t.Fatalf("missing billing must fail open, got %v", err)
-		}
-	})
+	}
+	if _, ok := articleDeductionInput(7, 11, "unknown_form"); ok {
+		t.Fatal("unknown form must not silently deduct another unit")
+	}
 }
 
-func TestChargeInsightDeductsHourOnce(t *testing.T) {
+func TestChargeArticleUsesFormUnitOnce(t *testing.T) {
 	fake := newFakeContentBilling()
-	svc := newContentTestService(fake, 5400, nil)
+	svc := newContentTestService(fake)
 
-	svc.chargeInsight(context.Background(), 7, 42)
-	// 重复触发（worker 重试/手动补齐）应命中幂等键，只扣一次。
-	svc.chargeInsight(context.Background(), 7, 42)
+	// 同一篇脚本重复保存（重试/覆盖）必须命中同一个幂等键，只生效一次。
+	svc.chargeArticle(context.Background(), 7, 11, "script")
+	svc.chargeArticle(context.Background(), 7, 11, "script")
 
 	if fake.deductCount() != 2 {
 		t.Fatalf("deduct attempts = %d, want 2", fake.deductCount())
 	}
-	if got := fake.chargedCount("content:insight:42:analysis"); got != 1 {
+	if got := fake.chargedCount("content:article:11:deliver"); got != 1 {
 		t.Fatalf("successful deductions = %d, want 1 (idempotent)", got)
 	}
-	input := fake.deducts[0]
-	assertDeduction(t, input, contentBillingProductCode, contentBillingUnitHour, 1.5, "content:insight:42:analysis")
+	assertDeduction(t, fake.deducts[0], contentBillingProductCode, billing.UnitVideoScript, 1, "content:article:11:deliver")
 }
 
-func TestChargeInsightSkipsUnknownDuration(t *testing.T) {
-	fake := newFakeContentBilling()
-	svc := newContentTestService(fake, 0, errors.New("recording not found"))
-
-	svc.chargeInsight(context.Background(), 7, 42)
-	if fake.deductCount() != 0 {
-		t.Fatalf("unknown duration should skip deduction, got %d", fake.deductCount())
+func TestEnsureContentFormGate(t *testing.T) {
+	cases := []struct {
+		form string
+		unit string
+	}{
+		{form: "article", unit: billing.UnitRecord},
+		{form: "script", unit: billing.UnitVideoScript},
 	}
+	for _, tc := range cases {
+		fake := newFakeContentBilling()
+		svc := newContentTestService(fake)
+		if err := svc.ensureContentFormGate(context.Background(), 7, tc.form, 1); err != nil {
+			t.Fatalf("form %q: unexpected error: %v", tc.form, err)
+		}
+		gate := fake.lastGate(t)
+		if gate.TenantID != 7 || gate.ActionCode != "content.form.generate" || gate.Form != tc.form {
+			t.Fatalf("unexpected gate request: %+v", gate)
+		}
+		if len(gate.Items) != 1 || gate.Items[0].Unit != tc.unit || gate.Items[0].Amount != 1 {
+			t.Fatalf("gate items = %#v, want %s:1", gate.Items, tc.unit)
+		}
+	}
+
+	t.Run("image forms skip gate on save", func(t *testing.T) {
+		// 最终口径：图类 form（小红书/朋友圈/海报/图文笔记）保存不扣费，
+		// 唯一扣点是图片生成成功时按张扣 shot；保存也不做 record/shot 预检。
+		for _, form := range []string{"xhs_note", "moments", "poster", "graphic"} {
+			fake := newFakeContentBilling()
+			svc := newContentTestService(fake)
+			if err := svc.ensureContentFormGate(context.Background(), 7, form, 1); err != nil {
+				t.Fatalf("%s save must not gate: %v", form, err)
+			}
+			if fake.gateCalls != 0 {
+				t.Fatalf("%s save called gate %d times, want 0", form, fake.gateCalls)
+			}
+		}
+	})
+
+	t.Run("unknown form is rejected before calling gate", func(t *testing.T) {
+		fake := newFakeContentBilling()
+		svc := newContentTestService(fake)
+		if err := svc.ensureContentFormGate(context.Background(), 7, "unknown_form", 1); err == nil {
+			t.Fatal("unknown form must return an error")
+		}
+		if fake.gateCalls != 0 {
+			t.Fatalf("unknown form must not call gate, calls = %d", fake.gateCalls)
+		}
+	})
+
+	t.Run("insufficient entitlement blocks generation", func(t *testing.T) {
+		fake := newFakeContentBilling()
+		fake.gateDecision = billing.GateDecision{
+			State:  billing.GateRejected,
+			Reason: billing.GateReasonInsufficient,
+			Insufficient: &billing.GateInsufficient{
+				Unit: billing.UnitRecord, Current: 0, Required: 1, Shortfall: 1,
+			},
+		}
+		svc := newContentTestService(fake)
+		err := svc.ensureContentFormGate(context.Background(), 7, "article", 1)
+		if !errors.Is(err, ErrContentQuotaExhausted) {
+			t.Fatalf("expected ErrContentQuotaExhausted, got %v", err)
+		}
+		var insufficient *billing.InsufficientEntitlementError
+		if !errors.As(err, &insufficient) || insufficient.Unit != billing.UnitRecord {
+			t.Fatalf("quota error should carry insufficient details, got %#v", err)
+		}
+		if fake.deductCount() != 0 {
+			t.Fatalf("precheck must not deduct")
+		}
+	})
+
+	t.Run("invalid gate request fails closed", func(t *testing.T) {
+		fake := newFakeContentBilling()
+		fake.gateErr = errors.New("未登记的动作")
+		svc := newContentTestService(fake)
+		if err := svc.ensureContentFormGate(context.Background(), 7, "article", 1); err == nil {
+			t.Fatal("invalid gate request must not fail open")
+		}
+	})
+
+	t.Run("billing not wired passes", func(t *testing.T) {
+		svc := newContentTestService(nil)
+		if err := svc.ensureContentFormGate(context.Background(), 7, "article", 1); err != nil {
+			t.Fatalf("missing billing must pass, got %v", err)
+		}
+	})
 }
 
-// imageChargeKeyFor 返回生图唯一出口扣量的幂等键（与实现同源）。
-func imageChargeKeyFor(header string) string {
-	return imageGenerationIdempotencyKey(header)
+// 需求洞察与 AI 回答诊断是白送动作：gate 传 items=[]，永远不扣额度。
+func TestEnsureFreeContentAction(t *testing.T) {
+	for _, action := range []string{"content.insight", "content.ai_visibility"} {
+		fake := newFakeContentBilling()
+		svc := newContentTestService(fake)
+		if err := svc.ensureFreeContentAction(context.Background(), 7, action); err != nil {
+			t.Fatalf("%s: unexpected error: %v", action, err)
+		}
+		gate := fake.lastGate(t)
+		if gate.ActionCode != action {
+			t.Fatalf("gate action = %q, want %q", gate.ActionCode, action)
+		}
+		if len(gate.Items) != 0 {
+			t.Fatalf("%s: free action must not pass items: %+v", action, gate.Items)
+		}
+		if fake.deductCount() != 0 {
+			t.Fatalf("%s: free action must never deduct", action)
+		}
+	}
+
+	// 白送也查开通/有效期：暂停时入口拒绝。
+	fake := newFakeContentBilling()
+	fake.gateDecision = billing.GateDecision{State: billing.GateRejected, Reason: billing.GateReasonPaused}
+	svc := newContentTestService(fake)
+	if err := svc.ensureFreeContentAction(context.Background(), 7, "content.ai_visibility"); !errors.Is(err, billing.ErrSubscriptionPaused) {
+		t.Fatalf("paused free action = %v, want ErrSubscriptionPaused", err)
+	}
 }
 
 func TestChargeGeneratedImagesPerCall(t *testing.T) {
 	fake := newFakeContentBilling()
-	svc := newContentTestService(fake, 0, nil)
+	svc := newContentTestService(fake)
 
 	// 每次生成成功（新调用）都扣 1 张：不带键时每次生成唯一键。
 	svc.chargeGeneratedImages(context.Background(), 7, "", []string{"https://cdn.example.com/1.png"})
@@ -260,6 +285,13 @@ func TestChargeGeneratedImagesPerCall(t *testing.T) {
 		t.Fatalf("header-key deduction = %d, want 1", got)
 	}
 
+	// 多图按张数扣。
+	svc.chargeGeneratedImages(context.Background(), 7, "multi", []string{"a.png", "b.png", "c.png"})
+	last := fake.deducts[len(fake.deducts)-1]
+	if len(last.Items) != 1 || last.Items[0].Unit != billing.UnitShot || last.Items[0].Amount != 3 {
+		t.Fatalf("multi image items = %#v, want shot:3", last.Items)
+	}
+
 	// 空交付不扣。
 	before := fake.deductCount()
 	svc.chargeGeneratedImages(context.Background(), 7, "", nil)
@@ -271,23 +303,21 @@ func TestChargeGeneratedImagesPerCall(t *testing.T) {
 func TestChargeContentFailureDoesNotPanic(t *testing.T) {
 	fake := newFakeContentBilling()
 	fake.deductErr = errors.New("billing transaction failed")
-	svc := newContentTestService(fake, 3600, nil)
+	svc := newContentTestService(fake)
 
 	// 扣量失败只告警，不返回错误、不影响已经落库的业务结果。
-	svc.chargeInsight(context.Background(), 7, 42)
-	svc.chargeAIVisibility(context.Background(), 7, 9)
-	svc.chargeArticle(context.Background(), 7, 11)
+	svc.chargeArticle(context.Background(), 7, 11, "article")
 	svc.chargeGeneratedImages(context.Background(), 7, "", []string{"https://cdn.example.com/a.png"})
 
-	if fake.deductCount() != 4 {
-		t.Fatalf("deduct attempts = %d, want 4", fake.deductCount())
+	if fake.deductCount() != 2 {
+		t.Fatalf("deduct attempts = %d, want 2", fake.deductCount())
 	}
 }
 
 func TestWriteContentErrorMapsQuotaExhausted(t *testing.T) {
 	recorder := httptest.NewRecorder()
 	writeContentError(recorder, &contentQuotaExhaustedError{
-		insufficient: &billing.InsufficientEntitlementError{Unit: contentBillingUnitPrompt, Current: 0, Required: 1, Shortfall: 1},
+		insufficient: &billing.InsufficientEntitlementError{Unit: billing.UnitShot, Current: 0, Required: 1, Shortfall: 1},
 	})
 
 	if recorder.Code != http.StatusPaymentRequired {
@@ -312,5 +342,47 @@ func TestContentUseBillingHandlesNil(t *testing.T) {
 	(*Service)(nil).UseBilling(nil)
 	if got := wrapBillingService(nil); got != nil {
 		t.Fatalf("wrapping nil billing must stay nil, got %#v", got)
+	}
+}
+
+// 最终口径（2026-12-14）：图类 form（小红书/朋友圈/海报/图文笔记）保存不扣费，
+// 唯一扣点是图片「生成成功」时按张扣 shot。与非图类 form 的配图/分镜图同规则。
+func TestGraphicNoteChargedOnImageGenerationOnly(t *testing.T) {
+	fake := newFakeContentBilling()
+	svc := newContentTestService(fake)
+	ctx := context.Background()
+
+	// 保存图类 form（四种）：不扣费，也不做 shot/record 预检（保存不收费）。
+	for _, form := range []string{"xhs_note", "moments", "poster", "graphic"} {
+		if err := svc.ensureContentFormGate(ctx, 7, form, 1); err != nil {
+			t.Fatalf("%s save must not precheck: %v", form, err)
+		}
+		svc.chargeArticle(ctx, 7, 11, form)
+		if fake.deductCount() != 0 {
+			t.Fatalf("saving %s must not deduct: %d", form, fake.deductCount())
+		}
+		if fake.gateCalls != 0 {
+			t.Fatalf("saving %s must not call gate: %d", form, fake.gateCalls)
+		}
+	}
+
+	// 生成 N 张卡片图：按张预检、按张扣 shot。
+	if err := svc.ensureAsyncImageQuota(ctx, 7, 3); err != nil {
+		t.Fatalf("card image precheck: %v", err)
+	}
+	svc.chargeGeneratedImages(ctx, 7, "cards", []string{"1.png", "2.png", "3.png"})
+	if fake.deductCount() != 1 {
+		t.Fatalf("card image deductions = %d, want 1", fake.deductCount())
+	}
+	last := fake.deducts[len(fake.deducts)-1]
+	if len(last.Items) != 1 || last.Items[0].Unit != billing.UnitShot || last.Items[0].Amount != 3 {
+		t.Fatalf("card image items = %#v, want shot:3", last.Items)
+	}
+
+	// 保存（再次）/空 form 保存（store 默认归一到 graphic）都不改流水：没有双扣。
+	svc.chargeArticle(ctx, 7, 11, "graphic")
+	svc.chargeArticle(ctx, 7, 12, "")
+	if fake.deductCount() != 1 {
+		t.Fatalf("re-saving graphic note double-charged: %d", fake.deductCount())
 	}
 }

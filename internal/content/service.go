@@ -24,8 +24,6 @@ type Service struct {
 
 	// billing 是获客先锋（huoke）的计费能力，未接入时为 nil（旧部署/测试）。
 	billing billingService
-	// lookupRecordingDuration 是录音时长查询的单测注入点，生产环境走 DB。
-	lookupRecordingDuration func(ctx context.Context, tenantID, recordingID int64) (int64, error)
 
 	// 出图样式功能开关：按机构白名单 + 全局全开/全关（见 style_engine.go）。
 	styleTenantMu        sync.RWMutex

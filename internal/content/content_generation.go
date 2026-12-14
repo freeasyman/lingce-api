@@ -886,8 +886,8 @@ func (s *Service) GenerateContentV2(ctx context.Context, tenantID, topicID int64
 	if topicID <= 0 {
 		return nil, fmt.Errorf("topic_id is required")
 	}
-	// 文稿生成入口的交付前预检：record 1 份。额度不足拒绝开始生成。
-	if err := s.ensureContentQuota(ctx, tenantID, contentBillingUnitRecord, 1); err != nil {
+	// 文稿生成入口的交付前 gate：按 form 决定计费单位（record / video_script / shot）。
+	if err := s.ensureContentFormGate(ctx, tenantID, form, 1); err != nil {
 		return nil, err
 	}
 
