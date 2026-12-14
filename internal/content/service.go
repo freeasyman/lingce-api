@@ -13,6 +13,8 @@ import (
 	"github.com/freeasyman/lingce-api/pkg/llmgateway"
 	"github.com/freeasyman/lingce-api/pkg/oss"
 	"github.com/jackc/pgx/v5"
+	"os"
+	"time"
 )
 
 // Service 内容获客服务（新模型核心，旧内容中心代码已随 Phase 3 清理）。
@@ -224,16 +226,24 @@ func toInt(value interface{}) (int, bool) {
 	}
 }
 
-// RecoverStaleGeneration 进程启动时清理残留的生成状态（进程被杀导致 goroutine 中断、
+// RecoverStaleGeneration 清理残留的生成状态（进程被杀导致 goroutine 中断、
 // defer 没跑到时，状态会永远停在 writing/running/redoing）。
-// 单实例部署下安全；多实例部署需改成按 owner/心跳判定。
+//
+// 2026-12-14 修复多实例缺陷：
+//
+//	原实现"见到状态非空就清"，任何进程启动都会清空全库正在生成的任务
+//	（实测 09:36 一个临时实例启动，把正在出图的 content 265 状态清了，
+//	 前端据此判失败，而图其实生成成功并已扣费）。
+//	现在：只清"5 分钟没有任何更新"的记录 —— 生成中的任务每出一张图、每次重试
+//	都会刷新 updated_at，正常任务不会被误清；真正被杀死的残留仍能自愈。
+//
+// 由 main 在启动时调用一次，并由定时器每分钟调用一次（见 StartGenerationReaper）。
+const staleGenerationWindow = 5 * time.Minute
+
 func (s *Service) RecoverStaleGeneration(ctx context.Context) (int64, error) {
 	if s.store == nil || s.store.pool == nil {
 		return 0, nil
 	}
-	// 回传被清理的内容 id，启动日志里能看到"重启打断了哪些生成"，便于事后补图
-	// 同时给草稿打一个"上次生成被中断"的标记：前端加载时能明确告诉用户
-	// "这张没生成出来，请重试"，而不是静默停在旧图上。
 	rows, err := s.store.pool.Query(ctx, `
 		UPDATE content_items
 		SET generation_status = '',
@@ -244,7 +254,8 @@ func (s *Service) RecoverStaleGeneration(ctx context.Context) (int64, error) {
 		           END,
 		    updated_at = now()
 		WHERE COALESCE(generation_status, '') <> ''
-		RETURNING id`)
+		  AND updated_at < now() - $1::interval
+		RETURNING id`, staleGenerationWindow.String())
 	if err != nil {
 		return 0, err
 	}
@@ -257,8 +268,34 @@ func (s *Service) RecoverStaleGeneration(ctx context.Context) (int64, error) {
 		}
 	}
 	if len(ids) > 0 {
-		slog.Warn("cleared stale generation status (process restart interrupted these jobs)",
-			"content_ids", ids)
+		slog.Warn("cleared stale generation status (no progress beyond window)",
+			"window", staleGenerationWindow.String(), "content_ids", ids, "instance", instanceID())
 	}
 	return int64(len(ids)), nil
+}
+
+// StartGenerationReaper 每分钟清理一次超窗残留：不再依赖"进程启动"这个时机，
+// 死掉的实例留下的状态也能在几分钟内自愈，而不是等 15 分钟的抢占窗口。
+func (s *Service) StartGenerationReaper(ctx context.Context) {
+	go func() {
+		t := time.NewTicker(time.Minute)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				_, _ = s.RecoverStaleGeneration(ctx)
+			}
+		}
+	}()
+}
+
+// instanceID 便于日志里区分实例（多实例/临时进程排查用）。
+func instanceID() string {
+	host, _ := os.Hostname()
+	if host == "" {
+		host = "unknown-host"
+	}
+	return fmt.Sprintf("%s/%d", host, os.Getpid())
 }
