@@ -686,7 +686,7 @@ func TestInstitutionBundlesRetired(t *testing.T) {
 		t.Fatalf("套餐已全部下线，价目不应再返回套餐，实际 %d 个: %+v", len(pricing.Bundles), pricing.Bundles)
 	}
 
-	endDate := time.Now().AddDate(1, 0, -1).Format("2006-01-02")
+	endDate := time.Now().AddDate(0, 0, 365).Format("2006-01-02")
 	if _, err := env.svc.ActivateFormal(ctx, institution.ID, billing.FormalActivationRequest{
 		ProductCodes:      []string{"yingke", "kehu"},
 		BundleKey:         "deal",

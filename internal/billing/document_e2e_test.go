@@ -151,7 +151,7 @@ INSERT INTO ops_organizations (name, type, status) VALUES ($1, 'agency', 'active
 	}
 
 	// 转正（试用转正式，付清 16,800 + 12,000 = 28,800）。
-	endDate := time.Now().AddDate(1, 0, -1).Format("2006-01-02")
+	endDate := time.Now().AddDate(0, 0, 365).Format("2006-01-02")
 	today := time.Now().Format("2006-01-02")
 	if _, err := env.svc.ActivateFormal(ctx, institution.ID, billing.FormalActivationRequest{
 		ProductCodes: []string{"tingxie", "hegui"},

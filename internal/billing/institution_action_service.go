@@ -370,7 +370,20 @@ func statusAfterPayment(paid, payable Decimal) string {
 // 正式开通
 // ---------------------------------------------------------------------------
 
+const (
+	// formalActivationMinDays 是正式开通允许的最短服务期（结束日期 ≥ 今天 + 7 天）。
+	formalActivationMinDays = 7
+	// formalActivationMaxMonths 是正式开通允许的最长服务期（结束日期 ≤ 今天 + 36 个月）。
+	formalActivationMaxMonths = 36
+	// formalQuotaBaseDays 是额度折算基准：一年按 365 天发整份标准量。
+	formalQuotaBaseDays = 365
+)
+
 // ActivateFormal 正式开通：写服务期 → 按产品发额度 → 记应收（订单）→ 可选记收款并核销。
+//
+// 额度按结束日期折算：每单位额度 = round(标准基础量 × 剩余天数 / 365)，最少 1。
+// 剩余天数 = 结束日期 - 今天（今天算第 1 天、结束日当天不计），所以
+// endDate = 今天 + 365 天时恰好原样发整年标准量，不会出现「一年差一」。
 func (s *InstitutionService) ActivateFormal(ctx context.Context, tenantID int64, req FormalActivationRequest, adminID int64) (*Institution, error) {
 	if err := s.requireTenantAccess(ctx, tenantID, adminID); err != nil {
 		return nil, err
@@ -396,6 +409,14 @@ func (s *InstitutionService) ActivateFormal(ctx context.Context, tenantID int64,
 	today := s.today()
 	if !endDate.After(today) {
 		return nil, invalidf("到期日需晚于今天")
+	}
+	// 剩余天数（今天算第 1 天、结束日不计）：365 天 = 整年标准量。
+	days := daysUntil(endDate, today)
+	if days < formalActivationMinDays {
+		return nil, invalidf("结束日期至少为今天起 %d 天", formalActivationMinDays)
+	}
+	if endDate.After(today.AddDate(0, formalActivationMaxMonths, 0)) {
+		return nil, invalidf("结束日期最长为今天起 %d 个月", formalActivationMaxMonths)
 	}
 
 	index, priceVersion, err := s.loadCatalogProducts(ctx)
@@ -535,7 +556,10 @@ func (s *InstitutionService) ActivateFormal(ctx context.Context, tenantID int64,
 
 	reason := s.activationReason(req) + "（订单 " + order.OrderNo + "）"
 	for _, product := range products {
-		grants := s.activationGrants(product, req.FromTrial && req.GiftNewcomer)
+		grants, err := s.activationGrants(product, req.FromTrial && req.GiftNewcomer, days)
+		if err != nil {
+			return nil, err
+		}
 		for _, grant := range grants {
 			if err := s.store.WriteEntitlementTx(ctx, tx, entitlementWriteSet, tenantID,
 				product.Code, grant.Unit, EditionStandard, QuotaTypeOfficial, grant.Amount, formatDateOnly(endDate)); err != nil {
@@ -585,9 +609,10 @@ func (s *InstitutionService) ActivateFormal(ctx context.Context, tenantID int64,
 }
 
 // activationGrants 返回正式开通要发放的逐单位额度：
-// 标准档 +（试用转正式且勾选新客包时）每产品 1 个增量包。
+// 标准档按结束日期折算（round(标准量 × 天数 / 365)，最少 1；天数=365 时原样发放整年量），
+// 试用转正式且勾选新客包时，每产品 1 个增量包按原样赠送（赠量不按天折算）。
 // 同一单位在标准档与增量包里都出现时先相加再写库，避免 set 语义把前面的额度覆盖掉。
-func (s *InstitutionService) activationGrants(product catalogProduct, giftNewcomer bool) []quotaPair {
+func (s *InstitutionService) activationGrants(product catalogProduct, giftNewcomer bool, days int) ([]quotaPair, error) {
 	amounts := make(map[string]Decimal, len(product.Quotas)+len(product.Increments))
 	order := make([]string, 0, len(product.Quotas)+len(product.Increments))
 	appendAmount := func(unit string, amount Decimal) {
@@ -603,7 +628,16 @@ func (s *InstitutionService) activationGrants(product catalogProduct, giftNewcom
 		amounts[unit] = sumDecimal(amounts[unit], amount)
 	}
 	for _, quota := range product.Quotas {
-		appendAmount(quota.Unit, quota.Amount)
+		amount := quota.Amount
+		// 天数恰好 365 时直接发标准量，避免浮点折算让「开一年」差一。
+		if days != formalQuotaBaseDays {
+			scaled, err := scaleQuotaWhole(quota.Amount, int64(days), formalQuotaBaseDays)
+			if err != nil {
+				return nil, fmt.Errorf("formal quota %s/%s: %w", product.Code, quota.Unit, err)
+			}
+			amount = scaled
+		}
+		appendAmount(quota.Unit, amount)
 	}
 	if giftNewcomer {
 		for _, inc := range product.Increments {
@@ -614,7 +648,7 @@ func (s *InstitutionService) activationGrants(product catalogProduct, giftNewcom
 	for _, unit := range order {
 		pairs = append(pairs, quotaPair{Unit: unit, Amount: amounts[unit]})
 	}
-	return pairs
+	return pairs, nil
 }
 
 // validateSubscriptions 校验「选产品 + 选订阅」：每个产品都必须选中一个存在的订阅。

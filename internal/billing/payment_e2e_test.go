@@ -29,7 +29,7 @@ INSERT INTO ops_organizations (name, type, status) VALUES ($1, 'agency', 'active
 // activateFormalUnpaid 正式开通一个产品（挂账，便于后续核销）。
 func (e *billingTestEnv) activateFormalUnpaid(tenantID int64, productCode string) {
 	e.t.Helper()
-	endDate := time.Now().AddDate(1, 0, -1).Format("2006-01-02")
+	endDate := time.Now().AddDate(0, 0, 365).Format("2006-01-02")
 	if _, err := e.svc.ActivateFormal(e.ctx, tenantID, billing.FormalActivationRequest{
 		ProductCodes: []string{productCode},
 		EndDate:      endDate,

@@ -58,7 +58,7 @@ func activateGateInstitution(t *testing.T, env *billingTestEnv, name string) *bi
 	t.Helper()
 	channelName, salesName := env.seedChannelWithSales("闸门")
 	institution := env.createInstitution(name, "口腔", []string{"口腔科"}, channelName, salesName)
-	endDate := time.Now().AddDate(1, 0, -1).Format("2006-01-02")
+	endDate := time.Now().AddDate(0, 0, 365).Format("2006-01-02")
 	if _, err := env.svc.ActivateFormal(env.ctx, institution.ID, billing.FormalActivationRequest{
 		ProductCodes:      gateSixProducts,
 		EndDate:           endDate,

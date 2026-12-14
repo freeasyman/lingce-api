@@ -134,7 +134,7 @@ func TestActivateFormalWithSubscriptionAndDiscount(t *testing.T) {
 	ctx := env.ctx
 	channelName, salesName := env.seedChannelWithSales("一步开通")
 	institution := env.createInstitution("一步开通门诊", "口腔", []string{"口腔科"}, channelName, salesName)
-	endDate := time.Now().AddDate(1, 0, -1).Format("2006-01-02")
+	endDate := time.Now().AddDate(0, 0, 365).Format("2006-01-02")
 	today := time.Now().Format("2006-01-02")
 
 	activated, err := env.svc.ActivateFormal(ctx, institution.ID, billing.FormalActivationRequest{
@@ -210,7 +210,7 @@ func TestYingkeActivationRequiresConsultant(t *testing.T) {
 	ctx := env.ctx
 	channelName, salesName := env.seedChannelWithSales("咨询师校验")
 	institution := env.createInstitution("医生卖赢客门诊", "口腔", []string{"口腔科"}, channelName, salesName)
-	endDate := time.Now().AddDate(1, 0, -1).Format("2006-01-02")
+	endDate := time.Now().AddDate(0, 0, 365).Format("2006-01-02")
 
 	_, err := env.svc.ActivateFormal(ctx, institution.ID, billing.FormalActivationRequest{
 		ProductCodes: []string{"yingke"}, EndDate: endDate,
@@ -246,7 +246,7 @@ func TestPerUnitIncrementSelectsUnit(t *testing.T) {
 	ctx := env.ctx
 	channelName, salesName := env.seedChannelWithSales("获客加量")
 	institution := env.createInstitution("获客加量门诊", "口腔", []string{"口腔科"}, channelName, salesName)
-	endDate := time.Now().AddDate(1, 0, -1).Format("2006-01-02")
+	endDate := time.Now().AddDate(0, 0, 365).Format("2006-01-02")
 	if _, err := env.svc.ActivateFormal(ctx, institution.ID, billing.FormalActivationRequest{
 		ProductCodes: []string{"huoke"}, EndDate: endDate,
 	}, env.adminID); err != nil {
@@ -337,7 +337,7 @@ func TestCorrectionRejectsUnitOutsidePriceList(t *testing.T) {
 	env := newBillingTestEnv(t)
 	channelName, salesName := env.seedChannelWithSales("旧单位只读")
 	institution := env.createInstitution("旧单位只读门诊", "口腔", []string{"口腔科"}, channelName, salesName)
-	endDate := time.Now().AddDate(1, 0, -1).Format("2006-01-02")
+	endDate := time.Now().AddDate(0, 0, 365).Format("2006-01-02")
 	if _, err := env.svc.ActivateFormal(env.ctx, institution.ID, billing.FormalActivationRequest{
 		ProductCodes:      []string{"yingke", "kehu"},
 		EndDate:           endDate,
