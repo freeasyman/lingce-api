@@ -13,6 +13,12 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+if [ ! -f configs/secrets.local.toml ]; then
+  echo "refuse: configs/secrets.local.toml is missing in this worktree" >&2
+  echo "        copy it from the main checkout (never commit it), then retry" >&2
+  exit 1
+fi
+
 BRANCH="${BRANCH:-origin/dev}"
 RUN=0
 [ "${1:-}" = "--run" ] && RUN=1
