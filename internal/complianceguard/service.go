@@ -789,7 +789,7 @@ func (s *Service) loadRecentFailedRuns(ctx context.Context, tenantID int64) ([]C
 	rows, err := s.pool.Query(ctx, `
 		WITH latest AS (
 			SELECT DISTINCT ON (source_id) id, source_id, status, finding_count,
-			       discarded_count, degraded, LEFT(error_message, 200),
+			       discarded_count, degraded, LEFT(error_message, 200) AS error_message,
 			       prompt_version, model_code, created_at
 			FROM compliance_check_runs
 			WHERE tenant_id = $1
