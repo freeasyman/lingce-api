@@ -7,8 +7,8 @@ import (
 	"time"
 )
 
-// shareLinkTTL 与 dealexpush 里的短链有效期保持一致：7 天。
-const shareLinkTTL = 7 * 24 * time.Hour
+// shareLinkTTL 是“手机扫码看全文”的短链有效期：1 天（D-36）；推送链接仍保留 7 天。
+const shareLinkTTL = 24 * time.Hour
 
 // SetShareLinkBase 设置短链前缀（如 https://khgl.xyz/s）。空值表示不给分析响应附带分享链接。
 func (h *Handler) SetShareLinkBase(base string) {
@@ -57,22 +57,22 @@ func (h *Handler) shareURLFor(ctx context.Context, tenantID, recordingID int64) 
 var shareCodeFirst = []byte("ABCDEFGHJKLMNPQRSTUVWXYZ")
 var shareCodeRest = []byte("ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789")
 
-// newShareCode 生成 8 位短链码（首位英文，其余字母数字），规则与 dealexpush 一致。
+// newShareCode 生成 16 位短链码（首位英文，其余字母数字）；D-36 决策。
 func newShareCode() string {
-	buf := make([]byte, 8)
+	buf := make([]byte, 16)
 	first := make([]byte, 1)
 	if _, err := rand.Read(first); err == nil {
 		buf[0] = shareCodeFirst[int(first[0])%len(shareCodeFirst)]
 	} else {
 		buf[0] = 'A'
 	}
-	rest := make([]byte, 7)
+	rest := make([]byte, 15)
 	if _, err := rand.Read(rest); err != nil {
 		for i := range rest {
 			rest[i] = '0'
 		}
 	}
-	for i := 0; i < 7; i++ {
+	for i := 0; i < 15; i++ {
 		buf[i+1] = shareCodeRest[int(rest[i])%len(shareCodeRest)]
 	}
 	return string(buf)
