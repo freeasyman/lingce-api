@@ -68,6 +68,7 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux, jwtSecret string) {
 		// 设备日志（pull_logs）与后台查看。
 		{Method: "POST", Path: "/api/v1/watch/logs", Handler: h.UploadLogs},
 		{Method: "GET", Path: "/api/v2/watch-devices/{id}/logs", Handler: h.ListLogs, Auth: true, AllowedUserTypes: []string{"admin"}},
+		{Method: "GET", Path: "/api/v2/watch-devices/{id}/recordings", Handler: h.ListRecordings, Auth: true, AllowedUserTypes: []string{"admin"}},
 		// OTA 固件表（后台）/ 下载（设备，公开）。
 		{Method: "POST", Path: "/api/v2/watch-firmware", Handler: h.UploadFirmware, Auth: true, AllowedUserTypes: []string{"admin"}},
 		{Method: "GET", Path: "/api/v2/watch-firmware", Handler: h.ListFirmware, Auth: true, AllowedUserTypes: []string{"admin"}},
