@@ -117,13 +117,11 @@ func (s *Store) RebuildListBadgeDevices(ctx context.Context, req RebuildBadgeDev
 		args = append(args, "%"+strings.TrimSpace(*req.DeviceNo)+"%")
 		argIndex++
 	}
-	// 兼容：不传 device_type 时只看工牌；手表/全部用 device_type=watch|all。
-	deviceType := "badge"
+	// 不传 device_type 或传 all = 全部（工牌 + 手表）；传 badge/watch 只筛该类型。
+	deviceType := ""
 	if req.DeviceType != nil {
 		dt := strings.ToLower(strings.TrimSpace(*req.DeviceType))
-		if dt == "all" {
-			deviceType = ""
-		} else if dt != "" {
+		if dt != "" && dt != "all" {
 			deviceType = dt
 		}
 	}

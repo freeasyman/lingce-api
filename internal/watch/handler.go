@@ -55,6 +55,13 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux, jwtSecret string) {
 		{Method: "POST", Path: "/api/v1/watch/auth", Handler: h.Auth},
 		// 心跳：Bearer device_token。
 		{Method: "POST", Path: "/api/v1/watch/heartbeat", Handler: h.Heartbeat},
+		// 后台下发指令 / 查看指令。
+		{Method: "POST", Path: "/api/v2/watch-devices/{id}/actions/command", Handler: h.CreateCommand,
+			Auth: true, AllowedUserTypes: []string{"admin"}},
+		{Method: "GET", Path: "/api/v2/watch-devices/{id}/commands", Handler: h.ListCommands,
+			Auth: true, AllowedUserTypes: []string{"admin"}},
+		// 设备指令回执（Bearer device_token）。
+		{Method: "POST", Path: "/api/v1/watch/commands/{id}/ack", Handler: h.AckCommand},
 	}, router.RouteDeps{JWTSecret: jwtSecret})
 }
 
@@ -313,13 +320,39 @@ func (h *Handler) Heartbeat(w http.ResponseWriter, r *http.Request) {
 	`, deviceID, req.Battery, strings.TrimSpace(req.FirmwareVersion))
 	_, _ = h.pool.Exec(ctx, `UPDATE watch_device_tokens SET last_used_at = NOW() WHERE token_hash = $1`, hashSecret(token))
 
+	/* 指令队列：过期的标 expired，新的一批标 delivered 并下发 */
+	_, _ = h.pool.Exec(ctx, `UPDATE watch_commands SET status = 'expired' WHERE device_id = $1 AND status = 'queued' AND expires_at IS NOT NULL AND expires_at <= NOW()`, deviceID)
+	cmds := make([]map[string]any, 0, 8)
+	delivered := make([]int64, 0, 8)
+	if rows, err := h.pool.Query(ctx, `
+		SELECT id, type, payload FROM watch_commands
+		WHERE device_id = $1 AND status = 'queued' AND (expires_at IS NULL OR expires_at > NOW())
+		ORDER BY id LIMIT 10
+	`, deviceID); err == nil {
+		for rows.Next() {
+			var cid int64
+			var typ string
+			var payload []byte
+			if err := rows.Scan(&cid, &typ, &payload); err != nil {
+				continue
+			}
+			cmds = append(cmds, map[string]any{"id": cid, "type": typ, "payload": json.RawMessage(payload)})
+			delivered = append(delivered, cid)
+		}
+		rows.Close()
+	}
+	for _, cid := range delivered {
+		_, _ = h.pool.Exec(ctx, `UPDATE watch_commands SET status = 'delivered', delivered_at = NOW() WHERE id = $1 AND status = 'queued'`, cid)
+	}
+
 	httputil.WriteSuccess(w, map[string]any{
 		"server_time": time.Now().Unix(),
 		"binding":     bindingJSON(tenantID, employeeID, tenantName, employeeName),
 		"device": map[string]any{
 			"code": code, "status": status, "position": position, "availability": availability,
 		},
-		"bound": tenantID != nil && employeeID != nil,
+		"bound":    tenantID != nil && employeeID != nil,
+		"commands": cmds,
 	})
 }
 
