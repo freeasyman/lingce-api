@@ -483,6 +483,17 @@ func (h *Handler) GetConsultationAnalysis(w http.ResponseWriter, r *http.Request
 		httputil.WriteSuccess(w, map[string]any{"status": status})
 		return
 	}
+	// 没有分析记录（status=none）但转写已失败时，直接给 failed，让设备立刻失败而不是等 20 分钟。
+	if item != nil && h.pool != nil {
+		if st, _ := item["status"].(string); st == "" || st == "none" {
+			var ts string
+			if qErr := h.pool.QueryRow(r.Context(),
+				`SELECT COALESCE(transcription_status, '') FROM recordings WHERE id = $1 AND tenant_id = $2`,
+				recordingID, scope.TenantID).Scan(&ts); qErr == nil && (ts == "failed" || ts == "error") {
+				item["status"] = "failed"
+			}
+		}
+	}
 	// 手表 P4 二维码要的“手机扫码看全文”链接：复用/新建短链，前端不用自己拼。
 	if shareURL := h.shareURLFor(r.Context(), scope.TenantID, recordingID); shareURL != "" {
 		item["share_url"] = shareURL
