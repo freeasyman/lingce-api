@@ -9,8 +9,10 @@ type RebuildBadgeDeviceListRequest struct {
 	Availability *string
 	HealthLevel  *string
 	DeviceNo     *string
-	Page         int
-	PageSize     int
+	DeviceType   *string
+
+	Page     int
+	PageSize int
 }
 
 type RebuildBadgeDeviceActionRequest struct {

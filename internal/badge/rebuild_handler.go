@@ -285,6 +285,9 @@ func (h *Handler) parseRebuildListRequest(r *http.Request) RebuildBadgeDeviceLis
 	if v := r.URL.Query().Get("device_no"); v != "" {
 		req.DeviceNo = &v
 	}
+	if v := strings.TrimSpace(r.URL.Query().Get("device_type")); v != "" {
+		req.DeviceType = &v
+	}
 	req.Page, _ = strconv.Atoi(r.URL.Query().Get("page"))
 	req.PageSize, _ = strconv.Atoi(r.URL.Query().Get("page_size"))
 	return req

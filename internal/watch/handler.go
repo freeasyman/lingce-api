@@ -1,0 +1,359 @@
+// Package watch 是手表设备（watch）的专用接口：设备凭证、心跳、导入。
+//
+// 手表作为 badge_devices 的一类设备（device_type='watch'）纳入现有工牌台账；
+// 绑定/解绑/回收/报废/验收等生命周期动作复用工牌（badge）模块的现有接口，
+// 这里只补手表特有的部分：设备 secret、设备 token、心跳。
+package watch
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/freeasyman/lingce-api/internal/middleware"
+	"github.com/freeasyman/lingce-api/internal/router"
+	"github.com/freeasyman/lingce-api/pkg/httputil"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+const (
+	// watchManufacturerCode 是我方手表在工牌厂家表里的编码（迁移里已插入）。
+	watchManufacturerCode = "lingce"
+	// watchTokenTTL 设备 token 有效期：30 天；到期设备重新 auth。
+	watchTokenTTL = 30 * 24 * time.Hour
+	// minSecretLen 设备 secret 最短长度（设备端生成 32 字节随机数）。
+	minSecretLen = 16
+)
+
+// Handler 是手表设备接口处理器。
+type Handler struct {
+	pool *pgxpool.Pool
+}
+
+// NewHandler 创建手表设备接口处理器。
+func NewHandler(pool *pgxpool.Pool) *Handler {
+	return &Handler{pool: pool}
+}
+
+// RegisterRoutes 注册手表设备路由。
+// 生命周期动作（导入除外）沿用工牌模块的 /api/v2/badge-devices/** 接口。
+func (h *Handler) RegisterRoutes(mux *http.ServeMux, jwtSecret string) {
+	router.Register(mux, []router.Route{
+		// 手表设备导入（运营后台）：只写 device_type='watch' 的行。
+		{Method: "POST", Path: "/api/v2/watch-devices/actions/import", Handler: h.Import,
+			Auth: true, AllowedUserTypes: []string{"admin"}},
+		// 设备认证：device_code + secret → device_token（公开接口，靠 secret 鉴权）。
+		{Method: "POST", Path: "/api/v1/watch/auth", Handler: h.Auth},
+		// 心跳：Bearer device_token。
+		{Method: "POST", Path: "/api/v1/watch/heartbeat", Handler: h.Heartbeat},
+	}, router.RouteDeps{JWTSecret: jwtSecret})
+}
+
+type importRequest struct {
+	Devices       []string `json:"devices"`
+	HardwareModel string   `json:"hardware_model"`
+	ImportBatchNo string   `json:"import_batch_no"`
+}
+
+// Import 把手表设备码导入工牌台账（device_type='watch'）。
+// 已存在的设备码视为重复跳过；导入后状态为待验收、在库、待检测。
+func (h *Handler) Import(w http.ResponseWriter, r *http.Request) {
+	claims := middleware.GetUserClaims(r.Context())
+	operatorID := int64(0)
+	if claims != nil {
+		operatorID = claims.UserID
+	}
+	var req importRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		httputil.WriteBadRequest(w, "invalid request body")
+		return
+	}
+	if len(req.Devices) == 0 {
+		httputil.WriteBadRequest(w, "devices is required")
+		return
+	}
+
+	ctx := r.Context()
+	// 厂家行（迁移里已插入；这里兜底一次）。
+	var manufacturerID int64
+	var appID string
+	err := h.pool.QueryRow(ctx, `
+		SELECT id, COALESCE(NULLIF(TRIM(app_id), ''), '')
+		FROM badge_manufacturers WHERE code = $1 LIMIT 1
+	`, watchManufacturerCode).Scan(&manufacturerID, &appID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		err = h.pool.QueryRow(ctx, `
+			INSERT INTO badge_manufacturers (code, name, app_id, auth_type, status)
+			VALUES ($1, '灵策', 'lingce-watch', 'none', 'enabled')
+			RETURNING id, app_id
+		`, watchManufacturerCode).Scan(&manufacturerID, &appID)
+	}
+	if err != nil {
+		httputil.WriteInternalError(w, err.Error())
+		return
+	}
+	if appID == "" {
+		appID = "lingce-watch"
+	}
+
+	tx, err := h.pool.Begin(ctx)
+	if err != nil {
+		httputil.WriteInternalError(w, err.Error())
+		return
+	}
+	defer tx.Rollback(ctx)
+
+	batchNo := strings.TrimSpace(req.ImportBatchNo)
+	if batchNo == "" {
+		batchNo = "watch-" + time.Now().Format("20060102150405")
+	}
+	imported, duplicated, failed := 0, 0, 0
+	for _, raw := range req.Devices {
+		code := strings.TrimSpace(raw)
+		if code == "" {
+			failed++
+			continue
+		}
+		var exists int64
+		err := tx.QueryRow(ctx, `SELECT id FROM badge_devices WHERE device_no = $1 AND deleted_at IS NULL LIMIT 1`, code).Scan(&exists)
+		if err == nil {
+			duplicated++
+			continue
+		}
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			httputil.WriteInternalError(w, err.Error())
+			return
+		}
+		uid := fmt.Sprintf("%s:%s:%s", watchManufacturerCode, appID, code)
+		var newID int64
+		if err := tx.QueryRow(ctx, `
+			INSERT INTO badge_devices (
+				manufacturer_id, app_id, device_no, device_uid,
+				manufacturer_code, manufacturer_name, hardware_model,
+				device_type, status, health_status, position, availability,
+				import_batch_no, metadata, created_at, updated_at
+			) VALUES (
+				$1, $2, $3, $4,
+				$5, '灵策', NULLIF($6, ''),
+				'watch', 'pending_acceptance', 'unknown', 'warehouse', 'pending_check',
+				$7, '{}'::jsonb, NOW(), NOW()
+			) RETURNING id
+		`, manufacturerID, appID, code, uid, watchManufacturerCode, strings.TrimSpace(req.HardwareModel), batchNo).Scan(&newID); err != nil {
+			failed++
+			slog.Warn("watch import insert failed", "device", code, "error", err)
+			continue
+		}
+		_, _ = tx.Exec(ctx, `
+			INSERT INTO badge_device_lifecycle_logs
+				(device_id, action, operation_type, to_status, operator_id, extra_data, created_at)
+			VALUES ($1, 'import', 'import', 'pending_acceptance', $2, jsonb_build_object('import_batch_no', $3::text), NOW())
+		`, newID, operatorID, batchNo)
+		imported++
+	}
+	if err := tx.Commit(ctx); err != nil {
+		httputil.WriteInternalError(w, err.Error())
+		return
+	}
+	httputil.WriteSuccess(w, map[string]any{
+		"success_count":   imported,
+		"duplicate_count": duplicated,
+		"failed_count":    failed,
+		"import_batch_no": batchNo,
+	})
+}
+
+type authRequest struct {
+	DeviceCode string `json:"device_code"`
+	Secret     string `json:"secret"`
+}
+
+// Auth 设备认证：device_code + secret → device_token。
+// secret 第一次提交时登记（哈希）；以后必须一致。
+func (h *Handler) Auth(w http.ResponseWriter, r *http.Request) {
+	var req authRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		httputil.WriteBadRequest(w, "invalid request body")
+		return
+	}
+	code := strings.TrimSpace(req.DeviceCode)
+	secret := strings.TrimSpace(req.Secret)
+	if code == "" || len(secret) < minSecretLen {
+		httputil.WriteBadRequest(w, "device_code and secret are required")
+		return
+	}
+
+	ctx := r.Context()
+	var deviceID int64
+	var status, position, availability string
+	var tenantID, employeeID *int64
+	var tenantName, employeeName *string
+	err := h.pool.QueryRow(ctx, `
+		SELECT id, status, position, availability, tenant_id, tenant_name, employee_id, employee_name
+		FROM badge_devices
+		WHERE device_no = $1 AND device_type = 'watch' AND deleted_at IS NULL
+		LIMIT 1
+	`, code).Scan(&deviceID, &status, &position, &availability, &tenantID, &tenantName, &employeeID, &employeeName)
+	if errors.Is(err, pgx.ErrNoRows) {
+		httputil.WriteError(w, http.StatusUnauthorized, "WATCH_NOT_REGISTERED", "设备未登记", nil)
+		return
+	}
+	if err != nil {
+		httputil.WriteInternalError(w, err.Error())
+		return
+	}
+
+	hash := hashSecret(secret)
+	var stored string
+	err = h.pool.QueryRow(ctx, `SELECT secret_hash FROM watch_device_secrets WHERE device_id = $1`, deviceID).Scan(&stored)
+	if errors.Is(err, pgx.ErrNoRows) {
+		_, insErr := h.pool.Exec(ctx, `
+			INSERT INTO watch_device_secrets (device_id, secret_hash) VALUES ($1, $2)
+			ON CONFLICT (device_id) DO NOTHING
+		`, deviceID, hash)
+		if insErr != nil {
+			httputil.WriteInternalError(w, insErr.Error())
+			return
+		}
+		err = h.pool.QueryRow(ctx, `SELECT secret_hash FROM watch_device_secrets WHERE device_id = $1`, deviceID).Scan(&stored)
+	}
+	if err != nil {
+		httputil.WriteInternalError(w, err.Error())
+		return
+	}
+	if subtle.ConstantTimeCompare([]byte(stored), []byte(hash)) != 1 {
+		httputil.WriteError(w, http.StatusUnauthorized, "WATCH_BAD_SECRET", "设备凭证不匹配", nil)
+		return
+	}
+
+	token := randomHex(32)
+	expires := time.Now().Add(watchTokenTTL)
+	_, err = h.pool.Exec(ctx, `
+		INSERT INTO watch_device_tokens (device_id, token_hash, expires_at)
+		VALUES ($1, $2, $3)
+	`, deviceID, hashSecret(token), expires)
+	if err != nil {
+		httputil.WriteInternalError(w, err.Error())
+		return
+	}
+
+	httputil.WriteSuccess(w, map[string]any{
+		"device_token": token,
+		"expires_at":   expires.Format(time.RFC3339),
+		"device": map[string]any{
+			"code": code, "status": status, "position": position, "availability": availability,
+		},
+		"binding": bindingJSON(tenantID, employeeID, tenantName, employeeName),
+	})
+}
+
+type heartbeatRequest struct {
+	Battery         *int   `json:"battery"`
+	Charging        *bool  `json:"charging"`
+	WifiRSSI        *int   `json:"wifi_rssi"`
+	PendingUploads  *int   `json:"pending_uploads"`
+	State           string `json:"state"`
+	FirmwareVersion string `json:"firmware_version"`
+	StorageFreeMB   *int   `json:"storage_free_mb"`
+}
+
+// Heartbeat 设备心跳：记录在线/电量/固件，返回绑定关系与服务器时间。
+func (h *Handler) Heartbeat(w http.ResponseWriter, r *http.Request) {
+	token := bearerToken(r)
+	if token == "" {
+		httputil.WriteError(w, http.StatusUnauthorized, "WATCH_TOKEN_MISSING", "缺少设备 token", nil)
+		return
+	}
+	ctx := r.Context()
+	var deviceID int64
+	var code, status, position, availability string
+	var tenantID, employeeID *int64
+	var tenantName, employeeName *string
+	err := h.pool.QueryRow(ctx, `
+		SELECT d.id, d.device_no, d.status, d.position, d.availability,
+		       d.tenant_id, d.tenant_name, d.employee_id, d.employee_name
+		FROM watch_device_tokens t
+		JOIN badge_devices d ON d.id = t.device_id
+		WHERE t.token_hash = $1
+		  AND t.revoked_at IS NULL
+		  AND (t.expires_at IS NULL OR t.expires_at > NOW())
+		  AND d.device_type = 'watch'
+		  AND d.deleted_at IS NULL
+		LIMIT 1
+	`, hashSecret(token)).Scan(&deviceID, &code, &status, &position, &availability,
+		&tenantID, &tenantName, &employeeID, &employeeName)
+	if errors.Is(err, pgx.ErrNoRows) {
+		httputil.WriteError(w, http.StatusUnauthorized, "WATCH_TOKEN_INVALID", "设备 token 无效", nil)
+		return
+	}
+	if err != nil {
+		httputil.WriteInternalError(w, err.Error())
+		return
+	}
+
+	var req heartbeatRequest
+	_ = json.NewDecoder(r.Body).Decode(&req)
+
+	_, _ = h.pool.Exec(ctx, `
+		UPDATE badge_devices
+		SET last_online_at = NOW(),
+		    battery_level = COALESCE($2, battery_level),
+		    firmware_version = COALESCE(NULLIF($3, ''), firmware_version),
+		    health_status = CASE WHEN health_status = 'unknown' THEN 'healthy' ELSE health_status END,
+		    updated_at = NOW()
+		WHERE id = $1
+	`, deviceID, req.Battery, strings.TrimSpace(req.FirmwareVersion))
+	_, _ = h.pool.Exec(ctx, `UPDATE watch_device_tokens SET last_used_at = NOW() WHERE token_hash = $1`, hashSecret(token))
+
+	httputil.WriteSuccess(w, map[string]any{
+		"server_time": time.Now().Unix(),
+		"binding":     bindingJSON(tenantID, employeeID, tenantName, employeeName),
+		"device": map[string]any{
+			"code": code, "status": status, "position": position, "availability": availability,
+		},
+		"bound": tenantID != nil && employeeID != nil,
+	})
+}
+
+// bindingJSON 组装心跳/认证里的绑定关系（bound = 已登记到机构且配给员工）。
+func bindingJSON(tenantID, employeeID *int64, tenantName, employeeName *string) map[string]any {
+	return map[string]any{
+		"bound":         tenantID != nil && employeeID != nil,
+		"tenant_id":     tenantID,
+		"tenant_name":   tenantName,
+		"employee_id":   employeeID,
+		"employee_name": employeeName,
+	}
+}
+
+// hashSecret 把 secret/token 做成 sha256 十六进制（库里只存哈希）。
+func hashSecret(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
+// randomHex 生成 n 字节随机数的十六进制串。
+func randomHex(n int) string {
+	buf := make([]byte, n)
+	if _, err := rand.Read(buf); err != nil {
+		return fmt.Sprintf("%x", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(buf)
+}
+
+// bearerToken 取 Authorization: Bearer <token> 里的 token。
+func bearerToken(r *http.Request) string {
+	h := strings.TrimSpace(r.Header.Get("Authorization"))
+	if len(h) > 7 && strings.EqualFold(h[:7], "Bearer ") {
+		return strings.TrimSpace(h[7:])
+	}
+	return ""
+}

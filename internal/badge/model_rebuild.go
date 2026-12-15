@@ -26,6 +26,7 @@ type BadgeDeviceV2 struct {
 	AppID                *string    `json:"app_id,omitempty"`
 	DeviceUID            *string    `json:"device_uid,omitempty"`
 	HardwareModel        *string    `json:"hardware_model,omitempty"`
+	DeviceType           string     `json:"device_type"`
 	BadgeStatus          string     `json:"badge_status"`
 	Position             string     `json:"position"`
 	Availability         string     `json:"availability"`

@@ -59,6 +59,7 @@ import (
 	"github.com/freeasyman/lingce-api/internal/sysconfig"
 	"github.com/freeasyman/lingce-api/internal/tenant"
 	"github.com/freeasyman/lingce-api/internal/testcleanup"
+	"github.com/freeasyman/lingce-api/internal/watch"
 	wecomdelegated "github.com/freeasyman/lingce-api/internal/wecomv2/delegated"
 	"github.com/freeasyman/lingce-api/pkg/httputil"
 	"github.com/freeasyman/lingce-api/pkg/llmgateway"
@@ -541,6 +542,10 @@ func main() {
 	badgeHandler := badge.NewHandler(badgeService)
 	badgeHandler.SetCallbackGatewayToken(cfg.External.BadgeCallbackGatewayToken)
 	badgeHandler.RegisterRoutes(mux, cfg.JWT.Secret)
+
+	// Register watch device module (watch is a device_type in the badge ledger)
+	watchHandler := watch.NewHandler(pool)
+	watchHandler.RegisterRoutes(mux, cfg.JWT.Secret)
 
 	// Register content module
 	contentStore := content.NewStore(pool)
