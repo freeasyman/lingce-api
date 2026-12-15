@@ -451,6 +451,7 @@ func main() {
 		PublicBaseURL:   cfg.Aliyun.OSSPublicBaseURL,
 	})
 	recHandler.SetFollowupPermissionService(followupPermissionService)
+	recHandler.SetPool(pool)
 	recHandler.RegisterRoutes(mux, cfg.JWT.Secret)
 	mobileService := mobile.NewService(pool, recService)
 	mobileHandler := mobile.NewHandler(mobileService)

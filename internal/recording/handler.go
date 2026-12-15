@@ -15,6 +15,7 @@ import (
 	"github.com/freeasyman/lingce-api/internal/tenancy"
 	"github.com/freeasyman/lingce-api/pkg/auth"
 	"github.com/freeasyman/lingce-api/pkg/httputil"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 type Handler struct {
@@ -22,7 +23,11 @@ type Handler struct {
 	followupPermissions *followuppermission.Service
 	playURLRequireOwned bool
 	ossConfig           RecordingOSSConfig
+	pool                *pgxpool.Pool
 }
+
+// SetPool 注入数据库连接池（手表设备上传时校验绑定、记录 device_id 用）。
+func (h *Handler) SetPool(pool *pgxpool.Pool) { h.pool = pool }
 
 type RecordingOSSConfig struct {
 	Endpoint        string

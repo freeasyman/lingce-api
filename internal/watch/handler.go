@@ -20,6 +20,7 @@ import (
 
 	"github.com/freeasyman/lingce-api/internal/middleware"
 	"github.com/freeasyman/lingce-api/internal/router"
+	authpkg "github.com/freeasyman/lingce-api/pkg/auth"
 	"github.com/freeasyman/lingce-api/pkg/httputil"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -36,7 +37,8 @@ const (
 
 // Handler 是手表设备接口处理器。
 type Handler struct {
-	pool *pgxpool.Pool
+	pool      *pgxpool.Pool
+	jwtSecret string
 }
 
 // NewHandler 创建手表设备接口处理器。
@@ -47,6 +49,7 @@ func NewHandler(pool *pgxpool.Pool) *Handler {
 // RegisterRoutes 注册手表设备路由。
 // 生命周期动作（导入除外）沿用工牌模块的 /api/v2/badge-devices/** 接口。
 func (h *Handler) RegisterRoutes(mux *http.ServeMux, jwtSecret string) {
+	h.jwtSecret = jwtSecret
 	router.Register(mux, []router.Route{
 		// 手表设备导入（运营后台）：只写 device_type='watch' 的行。
 		{Method: "POST", Path: "/api/v2/watch-devices/actions/import", Handler: h.Import,
@@ -249,6 +252,8 @@ func (h *Handler) Auth(w http.ResponseWriter, r *http.Request) {
 
 	token := randomHex(32)
 	expires := time.Now().Add(watchTokenTTL)
+	// 一次认证只保留一个有效设备 token（旧 token 作废），避免表无限增长。
+	_, _ = h.pool.Exec(ctx, `UPDATE watch_device_tokens SET revoked_at = NOW() WHERE device_id = $1 AND revoked_at IS NULL`, deviceID)
 	_, err = h.pool.Exec(ctx, `
 		INSERT INTO watch_device_tokens (device_id, token_hash, expires_at)
 		VALUES ($1, $2, $3)
@@ -258,14 +263,27 @@ func (h *Handler) Auth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	httputil.WriteSuccess(w, map[string]any{
+	resp := map[string]any{
 		"device_token": token,
 		"expires_at":   expires.Format(time.RFC3339),
 		"device": map[string]any{
 			"code": code, "status": status, "position": position, "availability": availability,
 		},
 		"binding": bindingJSON(tenantID, employeeID, tenantName, employeeName),
-	})
+	}
+	// 上传/分析用的短时 token：绑定后才发；身份=当前绑定员工，额外带 device_id。
+	if tenantID != nil && employeeID != nil && h.jwtSecret != "" {
+		var sessionVersion int
+		_ = h.pool.QueryRow(ctx, `SELECT COALESCE(session_version, 1) FROM employees WHERE id = $1 AND tenant_id = $2 AND deleted_at IS NULL`,
+			*employeeID, *tenantID).Scan(&sessionVersion)
+		if sessionVersion > 0 {
+			if uploadToken, upExp, uerr := authpkg.GenerateDeviceUploadToken(h.jwtSecret, deviceID, *employeeID, *tenantID, sessionVersion, 24); uerr == nil {
+				resp["upload_token"] = uploadToken
+				resp["upload_token_expires_at"] = time.Unix(upExp, 0).Format(time.RFC3339)
+			}
+		}
+	}
+	httputil.WriteSuccess(w, resp)
 }
 
 type heartbeatRequest struct {

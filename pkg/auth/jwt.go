@@ -11,9 +11,9 @@ import (
 type UserType string
 
 const (
-	UserTypeAdmin      UserType = "admin"
-	UserTypeEmployee   UserType = "employee"
-	UserTypeMobile     UserType = "mobile"
+	UserTypeAdmin    UserType = "admin"
+	UserTypeEmployee UserType = "employee"
+	UserTypeMobile   UserType = "mobile"
 )
 
 // Claims represents JWT claims
@@ -31,12 +31,37 @@ type Claims struct {
 	TenantID       *int64   `json:"tenant_id,omitempty"`
 	SessionVersion int      `json:"session_version"`
 	Entry          string   `json:"entry,omitempty"`
+	DeviceID       *int64   `json:"device_id,omitempty"`
 	jwt.RegisteredClaims
 }
 
 // GenerateToken generates a JWT token
 func GenerateToken(secret string, userID int64, userType UserType, tenantID *int64, sessionVersion int, expiryHours int) (string, int64, error) {
 	return GenerateTokenWithEntry(secret, userID, userType, tenantID, sessionVersion, expiryHours, "")
+}
+
+// GenerateDeviceUploadToken 签发手表设备上传用的短时 token：
+// 身份仍落在设备当前绑定的员工/机构（归属快照），额外带 device_id 供上传记录归因。
+func GenerateDeviceUploadToken(secret string, deviceID, employeeID, tenantID int64, sessionVersion, expiryHours int) (string, int64, error) {
+	expiresAt := time.Now().Add(time.Duration(expiryHours) * time.Hour)
+	claims := Claims{
+		UserID:         employeeID,
+		UserType:       UserTypeEmployee,
+		TenantID:       &tenantID,
+		SessionVersion: sessionVersion,
+		Entry:          EntryMobile,
+		DeviceID:       &deviceID,
+		RegisteredClaims: jwt.RegisteredClaims{
+			ExpiresAt: jwt.NewNumericDate(expiresAt),
+			IssuedAt:  jwt.NewNumericDate(time.Now()),
+		},
+	}
+	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
+	tokenString, err := token.SignedString([]byte(secret))
+	if err != nil {
+		return "", 0, fmt.Errorf("failed to sign token: %w", err)
+	}
+	return tokenString, expiresAt.Unix(), nil
 }
 
 // GenerateTokenWithEntry 与 GenerateToken 相同，额外携带登录入口（entry）。

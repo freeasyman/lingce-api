@@ -993,6 +993,18 @@ func (h *Handler) uploadRecordingMultipart(w http.ResponseWriter, r *http.Reques
 		httputil.WriteBadRequest(w, err.Error())
 		return
 	}
+	// 手表设备上传：带 device_id 的 token 必须仍是“已绑定”状态，归属按上传时的绑定快照。
+	if claims.DeviceID != nil && h.pool != nil {
+		var dTenant, dEmp *int64
+		if qErr := h.pool.QueryRow(r.Context(), `
+			SELECT tenant_id, employee_id FROM badge_devices
+			WHERE id = $1 AND device_type = 'watch' AND deleted_at IS NULL AND status = 'assigned'
+		`, *claims.DeviceID).Scan(&dTenant, &dEmp); qErr != nil || dTenant == nil || dEmp == nil {
+			httputil.WriteForbidden(w, "设备未绑定，不能上传")
+			return
+		}
+		tenantID, employeeID = *dTenant, *dEmp
+	}
 
 	customerID, err := h.ensureMobileUploadCustomer(r.Context(), tenantID, employeeID, patientName, time.Now())
 	if err != nil {
@@ -1064,6 +1076,9 @@ func (h *Handler) uploadRecordingMultipart(w http.ResponseWriter, r *http.Reques
 		if strings.TrimSpace(recording.RecordingURL) != "" {
 			recordingURL = recording.RecordingURL
 		}
+	}
+	if claims.DeviceID != nil && recordingID > 0 && h.pool != nil {
+		_, _ = h.pool.Exec(r.Context(), `UPDATE recordings SET device_id = $1 WHERE id = $2 AND tenant_id = $3`, *claims.DeviceID, recordingID, tenantID)
 	}
 	httputil.WriteSuccess(w, map[string]any{
 		"id":            recordingID,
