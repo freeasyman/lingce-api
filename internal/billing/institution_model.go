@@ -1241,6 +1241,45 @@ func scaleQuotaAmount(base Decimal, num, den int64) (Decimal, error) {
 	return formatQuotaFloat(scaled), nil
 }
 
+// prorateAnnualPrice 按天折算年价（门市价）：round(年价 × 天数 / 365)，四舍五入到分。
+//
+// 与额度折算共用同一个 days（结束日期 - 今天，今天算第 1 天、结束日不计）：
+// 金额一律走整数分，避免 float64 在分位产生误差；结束日期为今天 + 365 天时
+// 系数恰为 1，直接返回年价，保证「开一年」一分不差。
+func prorateAnnualPrice(annual Decimal, days int) (Decimal, error) {
+	annualCents, err := parseAmountCents(annual)
+	if err != nil {
+		return "", err
+	}
+	prorated, err := prorateAmountCents(annualCents, days)
+	if err != nil {
+		return "", err
+	}
+	return centsToDecimal(prorated), nil
+}
+
+// prorateAmountCents 按天折算金额（分）：round(金额分 × 天数 / 365)。
+// 其余数 >= 0.5 分时进位（即四舍五入到分）；天数=365 原样返回。
+func prorateAmountCents(amountCents int64, days int) (int64, error) {
+	if amountCents < 0 {
+		return 0, errors.New("amount must not be negative")
+	}
+	if days < 0 {
+		return 0, errors.New("days must not be negative")
+	}
+	if days == formalQuotaBaseDays {
+		return amountCents, nil
+	}
+	den := int64(formalQuotaBaseDays)
+	if days > 0 && amountCents > (math.MaxInt64-den/2)/int64(days) {
+		return 0, errors.New("prorated amount overflows")
+	}
+	numerator := amountCents * int64(days)
+	// den 是奇数（365），整数分子除以 365 不可能恰好落在 0.5 分；
+	// 加 den/2 等价于四舍五入到分。
+	return (numerator + den/2) / den, nil
+}
+
 // scaleQuotaWhole 按 num/den 折算额度并四舍五入取整，最少 1。
 //
 // 只用于「按天折算」的试用额度：标准档 × 试用天数 ÷ 365。

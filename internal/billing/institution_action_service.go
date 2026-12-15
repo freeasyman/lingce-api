@@ -246,6 +246,30 @@ func catalogOrderItems(products []catalogProduct) ([]OrderItem, error) {
 	return items, nil
 }
 
+// proratedCatalogOrderItems 把产品快照转成订单行（标准档、正式额度、按天折算门市价）。
+// 每个产品的 price = round(年价 × 天数 / 365, 2)，与额度使用同一个 days。
+func proratedCatalogOrderItems(products []catalogProduct, days int) ([]OrderItem, error) {
+	items := make([]OrderItem, 0, len(products))
+	for _, product := range products {
+		quotas, err := encodeQuotaPairs(product.Quotas)
+		if err != nil {
+			return nil, err
+		}
+		price, err := prorateAnnualPrice(product.Annual, days)
+		if err != nil {
+			return nil, fmt.Errorf("product %s prorated price: %w", product.Code, err)
+		}
+		items = append(items, OrderItem{
+			ProductCode: product.Code,
+			Edition:     EditionStandard,
+			QuotaType:   QuotaTypeOfficial,
+			Quotas:      quotas,
+			Price:       price,
+		})
+	}
+	return items, nil
+}
+
 // encodeQuotaPairs 把 单位→数量 转成订单 items 所需的 JSONB 原文。
 func encodeQuotaPairs(pairs []quotaPair) (Quantities, error) {
 	values := make(map[string]json.Number, len(pairs))
@@ -270,6 +294,19 @@ func sumAnnualCents(products []catalogProduct) (int64, error) {
 		cents, err := parseAmountCents(product.Annual)
 		if err != nil {
 			return 0, fmt.Errorf("product %s annual_price: %w", product.Code, err)
+		}
+		total += cents
+	}
+	return total, nil
+}
+
+// sumOrderItemCents 汇总订单行 price（分），用于校验 items 之和 == 门市价合计。
+func sumOrderItemCents(items []OrderItem) (int64, error) {
+	total := int64(0)
+	for _, item := range items {
+		cents, err := parseAmountCents(item.Price)
+		if err != nil {
+			return 0, fmt.Errorf("order item %s price: %w", item.ProductCode, err)
 		}
 		total += cents
 	}
@@ -450,7 +487,12 @@ func (s *InstitutionService) ActivateFormal(ctx context.Context, tenantID int64,
 		bundle = &item
 	}
 
-	totalCents, err := sumAnnualCents(products)
+	// 门市价与额度同一口径：每个产品按同一个 days 折算年价，门市价合计 = Σ items。
+	items, err := proratedCatalogOrderItems(products, days)
+	if err != nil {
+		return nil, err
+	}
+	totalCents, err := sumOrderItemCents(items)
 	if err != nil {
 		return nil, err
 	}
@@ -463,7 +505,8 @@ func (s *InstitutionService) ActivateFormal(ctx context.Context, tenantID int64,
 		totalCents = bundleCents
 		orderType = OrderTypeBundle
 	}
-	// 门市价（totalCents）不因折扣变化；折扣走销售政策，应收 = 门市价 - 折扣。
+	// 门市价（totalCents，按天折算）不因折扣变化；折扣走销售政策，基数仍是
+	// 折算后的门市价，应收 = 门市价 - 折扣。
 	discountCents, policyReason, err := s.resolveActivationDiscount(ctx, totalCents, req, today)
 	if err != nil {
 		return nil, err
@@ -499,13 +542,19 @@ func (s *InstitutionService) ActivateFormal(ctx context.Context, tenantID int64,
 		paidAt = parsed
 	}
 
-	items, err := catalogOrderItems(products)
-	if err != nil {
-		return nil, err
-	}
 	total := centsToDecimal(totalCents)
 	if err := distributeItemPrices(items, total); err != nil {
 		return nil, err
+	}
+	// 分位精确：items 之和必须等于门市价合计（正常路径逐产品折算相加，
+	// 分配器只在套餐等总额与单项相加不一致时兜底；这里再钉一次不变量）。
+	itemTotalCents, err := sumOrderItemCents(items)
+	if err != nil {
+		return nil, err
+	}
+	if itemTotalCents != totalCents {
+		return nil, fmt.Errorf("开通订单 items 合计 %s 与门市价合计 %s 不一致",
+			centsToDecimal(itemTotalCents), total)
 	}
 	source, channelID, salesmanID := s.orderAttribution(ctx, tenantID)
 	operator := s.service.resolveOperator(ctx, adminID)
