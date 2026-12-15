@@ -382,6 +382,7 @@ func main() {
 	dealPushService.SetSender(dealexpush.NewAliyunTemplateSender(smsClient))
 	dealExpertGenerator.SetPushNotifier(dealPushService)
 	dealExpertHandler.SetConsultationAnalysisGenerator(dealExpertGenerator)
+	dealExpertHandler.SetShareLinkBase(cfg.Deal.Push.ShortLinkBase)
 	dealExpertHandler.RegisterInternalRoutes(mux, cfg.External.InternalWorkerToken)
 	dealExpertHandler.RegisterUserRoutes(mux, cfg.JWT.Secret)
 

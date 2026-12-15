@@ -21,6 +21,9 @@ type Handler struct {
 	pool         *pgxpool.Pool
 	consultation *ConsultationAnalysisGenerator
 	access       *dealexpertpermission.Service
+
+	// shareLinkBase 是短链前缀（如 https://khgl.xyz/s）；为空时不生成分享链接。
+	shareLinkBase string
 }
 
 // SetConsultationAnalysisGenerator 设置接待记录分析生成器。
