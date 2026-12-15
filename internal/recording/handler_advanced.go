@@ -909,10 +909,11 @@ func (h *Handler) uploadRecordingMultipart(w http.ResponseWriter, r *http.Reques
 	if controller := http.NewResponseController(w); controller != nil {
 		deadline := time.Now().Add(mobileUploadReadTimeout)
 		if err := controller.SetReadDeadline(deadline); err != nil {
-			slog.Debug("extend upload read deadline failed", "error", err)
+			// 放宽失败意味着大文件上传仍受 30s 全局 ReadTimeout 约束，必须显式告警。
+			slog.Warn("extend upload read deadline failed", "error", err)
 		}
 		if err := controller.SetWriteDeadline(deadline); err != nil {
-			slog.Debug("extend upload write deadline failed", "error", err)
+			slog.Warn("extend upload write deadline failed", "error", err)
 		}
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, mobileUploadMaxFormBytes)
@@ -922,6 +923,9 @@ func (h *Handler) uploadRecordingMultipart(w http.ResponseWriter, r *http.Reques
 			httputil.WriteError(w, http.StatusRequestEntityTooLarge, "FILE_TOO_LARGE", "录音文件过大，最大支持 200MB", nil)
 			return
 		}
+		// 读超时等真实原因以前被笼统的 400 盖掉了，这里留一条能查到的日志。
+		slog.Warn("upload multipart parse failed", "error", err,
+			"remote_addr", r.RemoteAddr, "content_length", r.ContentLength)
 		httputil.WriteBadRequest(w, "上传表单无效，请使用 multipart/form-data 并携带 file 字段")
 		return
 	}
