@@ -148,6 +148,19 @@ func (h *Handler) resolveDealScope(r *http.Request) (*dealScope, *tenantError) {
 		if claims.ShareRecordingID == nil || *claims.ShareRecordingID <= 0 {
 			return nil, &tenantError{status: http.StatusForbidden, message: "invalid share token"}
 		}
+		// 链接必须仍在有效期内（删除/过期短链即“撤销”）：每次请求都校验。
+		if h.pool != nil {
+			var valid bool
+			_ = h.pool.QueryRow(r.Context(), `
+				SELECT EXISTS (
+					SELECT 1 FROM deal_short_links
+					WHERE code = $1 AND tenant_id = $2 AND recording_id = $3 AND expires_at > NOW()
+				)
+			`, claims.ShareCode, tenantID, *claims.ShareRecordingID).Scan(&valid)
+			if !valid {
+				return nil, &tenantError{status: http.StatusForbidden, message: "分享链接已失效"}
+			}
+		}
 		return &dealScope{
 			TenantID:         tenantID,
 			EmployeeIDs:      []int64{claims.UserID},
