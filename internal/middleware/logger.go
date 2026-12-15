@@ -62,6 +62,13 @@ func (rw *responseWriter) WriteHeader(code int) {
 	rw.ResponseWriter.WriteHeader(code)
 }
 
+// Unwrap 让 http.ResponseController 能透过本包装拿到下层 ResponseWriter。
+// 大文件上传靠它调用 SetReadDeadline 放宽 30s 全局 ReadTimeout；没有这个方法
+// 就报 "feature not supported"，超过 30 秒的上传会被读超时打成 400。
+func (rw *responseWriter) Unwrap() http.ResponseWriter {
+	return rw.ResponseWriter
+}
+
 // Flush preserves SSE streaming when the request logger wraps a handler.
 func (rw *responseWriter) Flush() {
 	if flusher, ok := rw.ResponseWriter.(http.Flusher); ok {
