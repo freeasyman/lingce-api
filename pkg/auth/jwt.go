@@ -14,6 +14,8 @@ const (
 	UserTypeAdmin    UserType = "admin"
 	UserTypeEmployee UserType = "employee"
 	UserTypeMobile   UserType = "mobile"
+	// UserTypeShare 是"凭码看结果"的只读单条 token：不是员工登录，只读该条接待。
+	UserTypeShare UserType = "share"
 )
 
 // Claims represents JWT claims
@@ -26,18 +28,44 @@ const (
 )
 
 type Claims struct {
-	UserID         int64    `json:"sub"`
-	UserType       UserType `json:"type"`
-	TenantID       *int64   `json:"tenant_id,omitempty"`
-	SessionVersion int      `json:"session_version"`
-	Entry          string   `json:"entry,omitempty"`
-	DeviceID       *int64   `json:"device_id,omitempty"`
+	UserID           int64    `json:"sub"`
+	UserType         UserType `json:"type"`
+	TenantID         *int64   `json:"tenant_id,omitempty"`
+	SessionVersion   int      `json:"session_version"`
+	Entry            string   `json:"entry,omitempty"`
+	DeviceID         *int64   `json:"device_id,omitempty"`
+	ShareRecordingID *int64   `json:"share_recording_id,omitempty"`
+	ShareCode        string   `json:"share_code,omitempty"`
 	jwt.RegisteredClaims
 }
 
 // GenerateToken generates a JWT token
 func GenerateToken(secret string, userID int64, userType UserType, tenantID *int64, sessionVersion int, expiryHours int) (string, int64, error) {
 	return GenerateTokenWithEntry(secret, userID, userType, tenantID, sessionVersion, expiryHours, "")
+}
+
+// GenerateShareToken 签发"凭码看结果"的只读单条 token（D-36）：
+// 只带机构+被分享的那条接待 + 员工（用于展示），1 天有效；写接口不允许 share 类型。
+func GenerateShareToken(secret string, employeeID, tenantID, recordingID int64, code string, sessionVersion, expiryHours int) (string, int64, error) {
+	expiresAt := time.Now().Add(time.Duration(expiryHours) * time.Hour)
+	claims := Claims{
+		UserID:           employeeID,
+		UserType:         UserTypeShare,
+		TenantID:         &tenantID,
+		SessionVersion:   sessionVersion,
+		ShareRecordingID: &recordingID,
+		ShareCode:        code,
+		RegisteredClaims: jwt.RegisteredClaims{
+			ExpiresAt: jwt.NewNumericDate(expiresAt),
+			IssuedAt:  jwt.NewNumericDate(time.Now()),
+		},
+	}
+	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
+	tokenString, err := token.SignedString([]byte(secret))
+	if err != nil {
+		return "", 0, fmt.Errorf("failed to sign token: %w", err)
+	}
+	return tokenString, expiresAt.Unix(), nil
 }
 
 // GenerateDeviceUploadToken 签发手表设备上传用的短时 token：
