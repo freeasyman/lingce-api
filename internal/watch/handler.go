@@ -62,6 +62,12 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux, jwtSecret string) {
 			Auth: true, AllowedUserTypes: []string{"admin"}},
 		// 设备指令回执（Bearer device_token）。
 		{Method: "POST", Path: "/api/v1/watch/commands/{id}/ack", Handler: h.AckCommand},
+		// OTA 固件表（后台）/ 下载（设备，公开）。
+		{Method: "POST", Path: "/api/v2/watch-firmware", Handler: h.UploadFirmware, Auth: true, AllowedUserTypes: []string{"admin"}},
+		{Method: "GET", Path: "/api/v2/watch-firmware", Handler: h.ListFirmware, Auth: true, AllowedUserTypes: []string{"admin"}},
+		{Method: "POST", Path: "/api/v2/watch-firmware/{id}/actions/publish", Handler: h.PublishFirmware, Auth: true, AllowedUserTypes: []string{"admin"}},
+		{Method: "POST", Path: "/api/v2/watch-firmware/{id}/actions/pause", Handler: h.PauseFirmware, Auth: true, AllowedUserTypes: []string{"admin"}},
+		{Method: "GET", Path: "/api/v1/watch/firmware/{id}/download", Handler: h.DownloadFirmware},
 	}, router.RouteDeps{JWTSecret: jwtSecret})
 }
 
@@ -284,9 +290,10 @@ func (h *Handler) Heartbeat(w http.ResponseWriter, r *http.Request) {
 	var code, status, position, availability string
 	var tenantID, employeeID *int64
 	var tenantName, employeeName *string
+	var fwVersion string
 	err := h.pool.QueryRow(ctx, `
 		SELECT d.id, d.device_no, d.status, d.position, d.availability,
-		       d.tenant_id, d.tenant_name, d.employee_id, d.employee_name
+		       d.tenant_id, d.tenant_name, d.employee_id, d.employee_name, COALESCE(d.firmware_version, '')
 		FROM watch_device_tokens t
 		JOIN badge_devices d ON d.id = t.device_id
 		WHERE t.token_hash = $1
@@ -296,7 +303,7 @@ func (h *Handler) Heartbeat(w http.ResponseWriter, r *http.Request) {
 		  AND d.deleted_at IS NULL
 		LIMIT 1
 	`, hashSecret(token)).Scan(&deviceID, &code, &status, &position, &availability,
-		&tenantID, &tenantName, &employeeID, &employeeName)
+		&tenantID, &tenantName, &employeeID, &employeeName, &fwVersion)
 	if errors.Is(err, pgx.ErrNoRows) {
 		httputil.WriteError(w, http.StatusUnauthorized, "WATCH_TOKEN_INVALID", "设备 token 无效", nil)
 		return
@@ -353,6 +360,7 @@ func (h *Handler) Heartbeat(w http.ResponseWriter, r *http.Request) {
 		},
 		"bound":    tenantID != nil && employeeID != nil,
 		"commands": cmds,
+		"firmware": h.firmwareManifest(r, fwVersion),
 	})
 }
 

@@ -370,6 +370,31 @@ func (s *Store) RebuildImportBadgeDevices(ctx context.Context, req RebuildBadgeI
 		return nil, fmt.Errorf("devices is required")
 	}
 
+	// 厂家行：导入需要 manufacturer_id / app_id / device_uid（老库这几列是 NOT NULL）。
+	var manufacturerID int64
+	var manufacturerAppID string
+	err := s.pool.QueryRow(ctx, `
+		SELECT id, COALESCE(NULLIF(TRIM(app_id), ''), '')
+		FROM badge_manufacturers WHERE code = $1 LIMIT 1
+	`, manufacturerCode).Scan(&manufacturerID, &manufacturerAppID)
+	if err != nil {
+		return nil, fmt.Errorf("manufacturer not found: %s", manufacturerCode)
+	}
+	if manufacturerAppID == "" {
+		manufacturerAppID = manufacturerCode
+	}
+	deviceType := strings.ToLower(strings.TrimSpace(req.DeviceType))
+	if deviceType == "" {
+		if manufacturerCode == "lingce" {
+			deviceType = "watch"
+		} else {
+			deviceType = "badge"
+		}
+	}
+	if deviceType != "badge" && deviceType != "watch" {
+		return nil, fmt.Errorf("invalid device_type: %s", deviceType)
+	}
+
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to begin tx: %w", err)
@@ -399,17 +424,23 @@ func (s *Store) RebuildImportBadgeDevices(ctx context.Context, req RebuildBadgeI
 			return nil, fmt.Errorf("failed to check duplicate: %w", err)
 		}
 
+		deviceUID := fmt.Sprintf("%s:%s:%s", manufacturerCode, manufacturerAppID, deviceNo)
 		var createdID int64
 		err = tx.QueryRow(ctx, `
 			INSERT INTO badge_devices (
-				device_no, manufacturer_code, manufacturer_name, hardware_model,
-				status, health_status, import_batch_no, metadata, created_at, updated_at
+				manufacturer_id, app_id, device_no, device_uid,
+				manufacturer_code, manufacturer_name, hardware_model,
+				device_type, status, health_status, position, availability,
+				import_batch_no, metadata, created_at, updated_at
 			) VALUES (
-				$1, $2, NULLIF($3, ''), NULLIF($4, ''),
-				'pending_acceptance', 'unknown', $5, '{}'::jsonb, NOW(), NOW()
+				$1, $2, $3, $4,
+				$5, NULLIF($6, ''), NULLIF($7, ''),
+				$8, 'pending_acceptance', 'unknown', 'warehouse', 'pending_check',
+				$9, '{}'::jsonb, NOW(), NOW()
 			)
 			RETURNING id
-		`, deviceNo, manufacturerCode, strings.TrimSpace(req.ManufacturerName), strings.TrimSpace(device.HardwareModel), batchNo).Scan(&createdID)
+		`, manufacturerID, manufacturerAppID, deviceNo, deviceUID, manufacturerCode,
+			strings.TrimSpace(req.ManufacturerName), strings.TrimSpace(device.HardwareModel), deviceType, batchNo).Scan(&createdID)
 		if err != nil {
 			resp.FailedCount++
 			continue
