@@ -471,6 +471,10 @@ func (h *Handler) GetConsultationAnalysis(w http.ResponseWriter, r *http.Request
 		httputil.WriteSuccess(w, map[string]any{"status": "none"})
 		return
 	}
+	// 手表 P4 二维码要的“手机扫码看全文”链接：复用/新建短链，前端不用自己拼。
+	if shareURL := h.shareURLFor(r.Context(), scope.TenantID, recordingID); shareURL != "" {
+		item["share_url"] = shareURL
+	}
 	httputil.WriteSuccess(w, item)
 }
 
