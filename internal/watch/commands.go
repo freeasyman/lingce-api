@@ -170,6 +170,8 @@ func (h *Handler) AckCommand(w http.ResponseWriter, r *http.Request) {
 	if len(result) == 0 {
 		result = json.RawMessage(`{}`)
 	}
+	var cmdType string
+	_ = h.pool.QueryRow(r.Context(), `SELECT type FROM watch_commands WHERE id = $1 AND device_id = $2`, commandID, deviceID).Scan(&cmdType)
 	tag, err := h.pool.Exec(r.Context(), `
 		UPDATE watch_commands
 		SET status = $3, acked_at = NOW(), result = $4::jsonb
@@ -182,6 +184,13 @@ func (h *Handler) AckCommand(w http.ResponseWriter, r *http.Request) {
 	if tag.RowsAffected() == 0 {
 		httputil.WriteNotFound(w, "command not found or already handled")
 		return
+	}
+	// 录音测试回执到了：自动完成检测评估（在线/电量/固件/录音测试）并写回台账。
+	if cmdType == "record_test" {
+		var position string
+		if err := h.pool.QueryRow(r.Context(), `SELECT position FROM badge_devices WHERE id = $1`, deviceID).Scan(&position); err == nil {
+			_, _, _, _ = h.evaluateWatch(r.Context(), deviceID, position)
+		}
 	}
 	httputil.WriteSuccess(w, map[string]any{"id": commandID, "status": status})
 }
