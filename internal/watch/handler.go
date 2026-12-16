@@ -56,6 +56,8 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux, jwtSecret string) {
 			Auth: true, AllowedUserTypes: []string{"admin"}},
 		// 设备认证：device_code + secret → device_token（公开接口，靠 secret 鉴权）。
 		{Method: "POST", Path: "/api/v1/watch/auth", Handler: h.Auth},
+		// 首次联网自动登记（设备 secret 首次认领）。
+		{Method: "POST", Path: "/api/v1/watch/register", Handler: h.Register},
 		// 心跳：Bearer device_token。
 		{Method: "POST", Path: "/api/v1/watch/heartbeat", Handler: h.Heartbeat},
 		// 后台下发指令 / 查看指令。
