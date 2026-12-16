@@ -80,6 +80,22 @@ func (h *Handler) CreateCommand(w http.ResponseWriter, r *http.Request) {
 		httputil.WriteInternalError(w, err.Error())
 		return
 	}
+	// 解绑指令要真的把台账解绑：否则设备清了 token，下次心跳又被分配回来。
+	if typ == "unbind" {
+		if tag, uerr := h.pool.Exec(ctx, `
+			UPDATE badge_devices
+			SET status = 'returned', position = 'warehouse', availability = 'pending_check',
+			    tenant_id = NULL, tenant_name = NULL, employee_id = NULL, employee_name = NULL,
+			    employee_phone = NULL, assigned_at = NULL, updated_at = NOW()
+			WHERE id = $1 AND status = 'assigned'
+		`, deviceID); uerr == nil && tag.RowsAffected() > 0 {
+			_, _ = h.pool.Exec(ctx, `
+				INSERT INTO badge_device_lifecycle_logs
+					(device_id, operation_type, from_status, to_status, operator_id, action, detail_json, created_at)
+				VALUES ($1, 'unbind', 'assigned', 'returned', $2, 'unbind', '{}'::jsonb, NOW())
+			`, deviceID, claims.UserID)
+		}
+	}
 	slog.Info("watch command queued", "device_id", deviceID, "type", typ, "command_id", newID)
 	httputil.WriteSuccess(w, map[string]any{"id": newID, "type": typ, "status": "queued"})
 }
