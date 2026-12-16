@@ -452,6 +452,9 @@ func main() {
 	})
 	recHandler.SetFollowupPermissionService(followupPermissionService)
 	recHandler.SetPool(pool)
+	recHandler.SetWatchUploadHook(func(ctx context.Context, deviceID int64) {
+		watch.EvaluatePendingCheck(ctx, pool, deviceID)
+	})
 	recHandler.RegisterRoutes(mux, cfg.JWT.Secret)
 	mobileService := mobile.NewService(pool, recService)
 	mobileHandler := mobile.NewHandler(mobileService)
@@ -546,6 +549,9 @@ func main() {
 
 	// Register watch device module (watch is a device_type in the badge ledger)
 	watchHandler := watch.NewHandler(pool)
+	watchHandler.SetUnbindFunc(func(ctx context.Context, deviceID, operatorID int64) error {
+		return badgeService.RebuildReclaimBadgeDevice(ctx, deviceID, "unbind", operatorID, "")
+	})
 	watchHandler.RegisterRoutes(mux, cfg.JWT.Secret)
 
 	// Register content module

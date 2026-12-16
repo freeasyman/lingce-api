@@ -80,20 +80,13 @@ func (h *Handler) CreateCommand(w http.ResponseWriter, r *http.Request) {
 		httputil.WriteInternalError(w, err.Error())
 		return
 	}
-	// 解绑指令要真的把台账解绑：否则设备清了 token，下次心跳又被分配回来。
+	// 解绑指令：走工牌台账同一个服务端状态入口（回收），不再自己写 SQL。
 	if typ == "unbind" {
-		if tag, uerr := h.pool.Exec(ctx, `
-			UPDATE badge_devices
-			SET status = 'returned', position = 'warehouse', availability = 'pending_check',
-			    tenant_id = NULL, tenant_name = NULL, employee_id = NULL, employee_name = NULL,
-			    employee_phone = NULL, assigned_at = NULL, updated_at = NOW()
-			WHERE id = $1 AND status = 'assigned'
-		`, deviceID); uerr == nil && tag.RowsAffected() > 0 {
-			_, _ = h.pool.Exec(ctx, `
-				INSERT INTO badge_device_lifecycle_logs
-					(device_id, operation_type, from_status, to_status, operator_id, action, detail_json, created_at)
-				VALUES ($1, 'unbind', 'assigned', 'returned', $2, 'unbind', '{}'::jsonb, NOW())
-			`, deviceID, claims.UserID)
+		if h.unbind != nil {
+			if uerr := h.unbind(ctx, deviceID, claims.UserID); uerr != nil {
+				httputil.WriteBadRequest(w, uerr.Error())
+				return
+			}
 		}
 	}
 	slog.Info("watch command queued", "device_id", deviceID, "type", typ, "command_id", newID)
@@ -185,13 +178,9 @@ func (h *Handler) AckCommand(w http.ResponseWriter, r *http.Request) {
 		httputil.WriteNotFound(w, "command not found or already handled")
 		return
 	}
-	// 录音测试回执到了：自动完成检测评估（在线/电量/固件/录音测试）并写回台账。
-	if cmdType == "record_test" {
-		var position string
-		if err := h.pool.QueryRow(r.Context(), `SELECT position FROM badge_devices WHERE id = $1`, deviceID).Scan(&position); err == nil {
-			_, _, _, _ = h.evaluateWatch(r.Context(), deviceID, position)
-		}
-	}
+	// 录音测试的 ACK 只表示"设备收到了指令"；成功与否由"这次测试录音真的上传"后
+	// 的 EvaluatePendingCheck 结算（不再看 ack）。
+	_ = cmdType
 	httputil.WriteSuccess(w, map[string]any{"id": commandID, "status": status})
 }
 

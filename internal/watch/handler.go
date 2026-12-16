@@ -6,6 +6,7 @@
 package watch
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -39,6 +40,12 @@ const (
 type Handler struct {
 	pool      *pgxpool.Pool
 	jwtSecret string
+	unbind    func(ctx context.Context, deviceID, operatorID int64) error
+}
+
+// SetUnbindFunc 注入"解绑"状态转换（走工牌台账的同一个服务端状态入口）。
+func (h *Handler) SetUnbindFunc(fn func(ctx context.Context, deviceID, operatorID int64) error) {
+	h.unbind = fn
 }
 
 // NewHandler 创建手表设备接口处理器。
@@ -356,6 +363,15 @@ func (h *Handler) Heartbeat(w http.ResponseWriter, r *http.Request) {
 		WHERE id = $1
 	`, deviceID, req.Battery, strings.TrimSpace(req.FirmwareVersion))
 	_, _ = h.pool.Exec(ctx, `UPDATE watch_device_tokens SET last_used_at = NOW() WHERE token_hash = $1`, hashSecret(token))
+	// 兜底：pending 检测超过 90 秒还没等到"这次录音上传"（设备没录/上传失败）→ 结算为失败。
+	var staleCheck int64
+	if err := h.pool.QueryRow(ctx, `
+		SELECT id FROM watch_checks
+		WHERE device_id = $1 AND state = 'pending' AND started_at < NOW() - INTERVAL '90 seconds'
+		ORDER BY id DESC LIMIT 1
+	`, deviceID).Scan(&staleCheck); err == nil {
+		EvaluatePendingCheck(ctx, h.pool, deviceID)
+	}
 
 	/* 指令队列：过期的标 expired，新的一批标 delivered 并下发 */
 	_, _ = h.pool.Exec(ctx, `UPDATE watch_commands SET status = 'expired' WHERE device_id = $1 AND status = 'queued' AND expires_at IS NOT NULL AND expires_at <= NOW()`, deviceID)

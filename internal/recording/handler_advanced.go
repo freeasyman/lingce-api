@@ -1079,6 +1079,9 @@ func (h *Handler) uploadRecordingMultipart(w http.ResponseWriter, r *http.Reques
 	}
 	if claims.DeviceID != nil && recordingID > 0 && h.pool != nil {
 		_, _ = h.pool.Exec(r.Context(), `UPDATE recordings SET device_id = $1 WHERE id = $2 AND tenant_id = $3`, *claims.DeviceID, recordingID, tenantID)
+		if h.onWatchUpload != nil {
+			h.onWatchUpload(r.Context(), *claims.DeviceID)
+		}
 	}
 	httputil.WriteSuccess(w, map[string]any{
 		"id":            recordingID,

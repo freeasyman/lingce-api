@@ -24,10 +24,16 @@ type Handler struct {
 	playURLRequireOwned bool
 	ossConfig           RecordingOSSConfig
 	pool                *pgxpool.Pool
+	onWatchUpload       func(ctx context.Context, deviceID int64)
 }
 
 // SetPool 注入数据库连接池（手表设备上传时校验绑定、记录 device_id 用）。
 func (h *Handler) SetPool(pool *pgxpool.Pool) { h.pool = pool }
+
+// SetWatchUploadHook 设置"手表录音上传完成"回调（用于结算 pending 检测）。
+func (h *Handler) SetWatchUploadHook(fn func(ctx context.Context, deviceID int64)) {
+	h.onWatchUpload = fn
+}
 
 type RecordingOSSConfig struct {
 	Endpoint        string

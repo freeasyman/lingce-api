@@ -267,6 +267,7 @@ func scanRebuildBadgeDevice(row pgx.Row) (*BadgeDeviceV2, error) {
 	item.BadgeStatus = normalizeBadgeStatus(item.BadgeStatus)
 	item.HealthLevel = normalizeHealthStatus(item.HealthLevel)
 	normalizeBadgeDeviceV2Times(&item)
+	normalizeBadgeDeviceV2Fields(&item)
 	return &item, nil
 }
 

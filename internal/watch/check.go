@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net/http"
 	"strconv"
 	"time"
@@ -13,11 +12,14 @@ import (
 	"github.com/freeasyman/lingce-api/pkg/auth"
 	"github.com/freeasyman/lingce-api/pkg/httputil"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// CheckDevice 是一键检测：先看在不在线（不在线直接判失败），在线就下发录音测试指令；
-// 设备录制 5 秒上传并 ACK 后，AckCommand 会自动完成评估并写结果。
-// 评估项：在线（15 分钟内）+ 电量 ≥ 20% + 有固件版本 + 最近一次录音测试 success。
+// 检测流程：点检测 → watch_checks(pending) + 下 record_test 指令 → 设备录 5 秒 → 上传 →
+// 这次录音真的到后台后才评估（在线/电量/固件/录音上传）→ passed/failed。
+// 不再用 7 天历史，也不把"收到指令"当成功。
+
+// CheckDevice 是一键检测入口。
 func (h *Handler) CheckDevice(w http.ResponseWriter, r *http.Request) {
 	claims := middleware.GetUserClaims(r.Context())
 	if claims == nil || claims.UserType != auth.UserTypeAdmin {
@@ -30,6 +32,7 @@ func (h *Handler) CheckDevice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
+
 	var position string
 	var online bool
 	err = h.pool.QueryRow(ctx, `
@@ -45,37 +48,116 @@ func (h *Handler) CheckDevice(w http.ResponseWriter, r *http.Request) {
 		httputil.WriteInternalError(w, err.Error())
 		return
 	}
-	if online {
-		// 在线：下发录音测试，等设备心跳取走 → 录 5 秒 → 上传 → ACK，由 AckCommand 完成评估。
-		var cmdID int64
-		if err := h.pool.QueryRow(ctx, `
-			INSERT INTO watch_commands (device_id, type, payload, status, created_by, expires_at)
-			VALUES ($1, 'record_test', '{}'::jsonb, 'queued', $2, NOW() + INTERVAL '5 minutes')
-			RETURNING id
-		`, deviceID, claims.UserID).Scan(&cmdID); err != nil {
+
+	// 幂等：上一个检测还在 pending（5 分钟内）就直接返回它。
+	var pendingID, pendingCmd int64
+	if err := h.pool.QueryRow(ctx, `
+		SELECT id, COALESCE(command_id, 0) FROM watch_checks
+		WHERE device_id = $1 AND state = 'pending' AND started_at > NOW() - INTERVAL '5 minutes'
+		ORDER BY id DESC LIMIT 1
+	`, deviceID).Scan(&pendingID, &pendingCmd); err == nil {
+		httputil.WriteSuccess(w, map[string]any{"pending": true, "check_id": pendingID, "command_id": pendingCmd})
+		return
+	}
+
+	if !online {
+		// 离线：不排队，直接落一次失败检测（原因：不在线）。
+		checks := map[string]any{"online": false, "online_window_minutes": 15}
+		pass, evalChecks, availability, err := h.evaluateWatch(ctx, deviceID, position, checks, false)
+		if err != nil {
 			httputil.WriteInternalError(w, err.Error())
 			return
 		}
-		result, _ := json.Marshal(map[string]any{"pending": true, "command_id": cmdID})
-		_, _ = h.pool.Exec(ctx, `
-			UPDATE badge_devices
-			SET health_check_result = $2::jsonb, last_check_at = NOW(), updated_at = NOW()
-			WHERE id = $1
-		`, deviceID, string(result))
-		httputil.WriteSuccess(w, map[string]any{"pending": true, "command_id": cmdID})
+		httputil.WriteSuccess(w, map[string]any{"pending": false, "pass": pass, "checks": evalChecks, "availability": availability})
 		return
 	}
-	// 离线：不用等，直接评估（录音测试项看最近一次结果）。
-	pass, checks, availability, err := h.evaluateWatch(ctx, deviceID, position)
+
+	// 在线：建 pending 检测 + 下录音测试。
+	tx, err := h.pool.Begin(ctx)
 	if err != nil {
 		httputil.WriteInternalError(w, err.Error())
 		return
 	}
-	httputil.WriteSuccess(w, map[string]any{"pass": pass, "pending": false, "checks": checks, "availability": availability})
+	defer tx.Rollback(ctx)
+	var cmdID int64
+	if err := tx.QueryRow(ctx, `
+		INSERT INTO watch_commands (device_id, type, payload, status, created_by, expires_at)
+		VALUES ($1, 'record_test', '{}'::jsonb, 'queued', $2, NOW() + INTERVAL '5 minutes')
+		RETURNING id
+	`, deviceID, claims.UserID).Scan(&cmdID); err != nil {
+		httputil.WriteInternalError(w, err.Error())
+		return
+	}
+	var checkID int64
+	if err := tx.QueryRow(ctx, `
+		INSERT INTO watch_checks (device_id, state, command_id, created_by)
+		VALUES ($1, 'pending', $2, $3) RETURNING id
+	`, deviceID, cmdID, claims.UserID).Scan(&checkID); err != nil {
+		httputil.WriteInternalError(w, err.Error())
+		return
+	}
+	result, _ := json.Marshal(map[string]any{"pending": true, "command_id": cmdID, "check_id": checkID})
+	if _, err := tx.Exec(ctx, `
+		UPDATE badge_devices
+		SET health_check_result = $2::jsonb, last_check_at = NOW(), updated_at = NOW()
+		WHERE id = $1
+	`, deviceID, string(result)); err != nil {
+		httputil.WriteInternalError(w, err.Error())
+		return
+	}
+	if err := tx.Commit(ctx); err != nil {
+		httputil.WriteInternalError(w, err.Error())
+		return
+	}
+	httputil.WriteSuccess(w, map[string]any{"pending": true, "check_id": checkID, "command_id": cmdID})
 }
 
-// evaluateWatch 汇总 4 项并写回台账；供检测（离线）和指令 ACK（录音测试完成）两处调用。
-func (h *Handler) evaluateWatch(ctx context.Context, deviceID int64, position string) (bool, map[string]any, string, error) {
+// EvaluatePendingCheck 供"这次测试录音上传完成"时调用：把 pending 检测结算掉。
+// 也导给录音模块做上传后回调。
+func EvaluatePendingCheck(ctx context.Context, pool *pgxpool.Pool, deviceID int64) {
+	if pool == nil || deviceID <= 0 {
+		return
+	}
+	h := &Handler{pool: pool}
+	var checkID int64
+	var startedAt time.Time
+	err := pool.QueryRow(ctx, `
+		SELECT id, started_at FROM watch_checks
+		WHERE device_id = $1 AND state = 'pending'
+		ORDER BY id DESC LIMIT 1
+	`, deviceID).Scan(&checkID, &startedAt)
+	if err != nil {
+		return
+	}
+	// 这次检测开始后，设备确实上传过一条录音吗？
+	var uploaded bool
+	_ = pool.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM recordings
+			WHERE device_id = $1 AND created_at >= $2 AND deleted_at IS NULL
+		)
+	`, deviceID, startedAt).Scan(&uploaded)
+	var position string
+	_ = pool.QueryRow(ctx, `SELECT position FROM badge_devices WHERE id = $1`, deviceID).Scan(&position)
+	base := map[string]any{"uploaded": uploaded}
+	// evaluateWatch 会在 checks 基础上补 online/battery/firmware 并写回台账。
+	if _, checks, _, err := h.evaluateWatch(ctx, deviceID, position, base, true); err != nil {
+		return
+	} else {
+		state := "failed"
+		if pass, _ := checks["_pass"].(bool); pass {
+			state = "passed"
+		}
+		checksJSON, _ := json.Marshal(checks)
+		_, _ = pool.Exec(ctx, `
+			UPDATE watch_checks SET state = $2, finished_at = NOW(), checks = $3::jsonb
+			WHERE id = $1 AND state = 'pending'
+		`, checkID, state, string(checksJSON))
+	}
+}
+
+// evaluateWatch 汇总 4 项并写回台账；extra 里的键会并入 checks（比如 uploaded）。
+func (h *Handler) evaluateWatch(ctx context.Context, deviceID int64, position string, extra map[string]any, includeUpload bool) (bool, map[string]any, string, error) {
 	var availability string
 	var online bool
 	var battery *int
@@ -90,28 +172,28 @@ func (h *Handler) evaluateWatch(ctx context.Context, deviceID int64, position st
 	if err != nil {
 		return false, nil, "", err
 	}
-	// 录音测试：最近一次 record_test 指令必须 acked（失败/还在排队都不算）。
-	var testStatus string
-	var testOK bool
-	err = h.pool.QueryRow(ctx, `
-		SELECT status FROM watch_commands
-		WHERE device_id = $1 AND type = 'record_test'
-		ORDER BY id DESC LIMIT 1
-	`, deviceID).Scan(&testStatus)
-	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		return false, nil, "", err
+	checks := map[string]any{}
+	for k, v := range extra {
+		checks[k] = v
 	}
-	testOK = testStatus == "acked"
+	if _, has := checks["online"]; !has {
+		checks["online"] = online
+	}
 	batteryOK := battery != nil && *battery >= 20
+	checks["battery"] = battery
+	checks["battery_ok"] = batteryOK
 	firmwareOK := firmware != ""
-	pass := online && batteryOK && firmwareOK && testOK
-
-	checks := map[string]any{
-		"online": online, "battery_ok": batteryOK, "battery": battery,
-		"firmware_ok": firmwareOK, "firmware_version": firmware,
-		"recording_test_ok": testOK, "recording_test_status": testStatus,
-		"checked_at": time.Now().UTC().Format("2006-01-02T15:04:05Z"),
+	checks["firmware_ok"] = firmwareOK
+	checks["firmware_version"] = firmware
+	if includeUpload {
+		up, _ := checks["uploaded"].(bool)
+		checks["recording_test_ok"] = up
 	}
+	checks["checked_at"] = time.Now().UTC().Format("2006-01-02T15:04:05Z")
+
+	pass := online && batteryOK && firmwareOK && checks["recording_test_ok"] == true
+	checks["_pass"] = pass
+
 	result, _ := json.Marshal(map[string]any{"pass": pass, "checks": checks})
 	healthStatus := "warning"
 	if pass {
@@ -139,5 +221,3 @@ func (h *Handler) evaluateWatch(ctx context.Context, deviceID int64, position st
 	}
 	return pass, checks, newAvailability, nil
 }
-
-var _ = fmt.Sprintf
