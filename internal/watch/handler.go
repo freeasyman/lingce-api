@@ -339,6 +339,10 @@ func (h *Handler) Heartbeat(w http.ResponseWriter, r *http.Request) {
 
 	var req heartbeatRequest
 	_ = json.NewDecoder(r.Body).Decode(&req)
+	// 设备读不到电量时会上报 -1：把它当“未知”，不要覆盖已有电量。
+	if req.Battery != nil && (*req.Battery < 0 || *req.Battery > 100) {
+		req.Battery = nil
+	}
 
 	_, _ = h.pool.Exec(ctx, `
 		UPDATE badge_devices
