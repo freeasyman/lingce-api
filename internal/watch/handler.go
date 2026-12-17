@@ -365,12 +365,18 @@ func (h *Handler) Heartbeat(w http.ResponseWriter, r *http.Request) {
 		WHERE id = $1
 	`, deviceID, req.Battery, strings.TrimSpace(req.FirmwareVersion))
 	_, _ = h.pool.Exec(ctx, `UPDATE watch_device_tokens SET last_used_at = NOW() WHERE token_hash = $1`, hashSecret(token))
-	// 兜底：pending 检测超过 90 秒还没等到"这次录音上传"（设备没录/上传失败）→ 结算为失败。
+	// 兜底：指令已下发、过 90 秒还没等到"这次录音上传"（设备没录/上传失败）→ 判失败；
+	// 指令还没被设备取走（设备没心跳）则等 15 分钟再判失败（心跳间隔 120 秒，不能比它短）。
 	var staleCheck int64
 	if err := h.pool.QueryRow(ctx, `
-		SELECT id FROM watch_checks
-		WHERE device_id = $1 AND state = 'pending' AND started_at < NOW() - INTERVAL '90 seconds'
-		ORDER BY id DESC LIMIT 1
+		SELECT c.id FROM watch_checks c
+		LEFT JOIN watch_commands m ON m.id = c.command_id
+		WHERE c.device_id = $1 AND c.state = 'pending'
+		  AND (
+			(m.delivered_at IS NOT NULL AND m.delivered_at < NOW() - INTERVAL '90 seconds')
+			OR c.started_at < NOW() - INTERVAL '15 minutes'
+		  )
+		ORDER BY c.id DESC LIMIT 1
 	`, deviceID).Scan(&staleCheck); err == nil {
 		EvaluatePendingCheck(ctx, h.pool, deviceID)
 	}
