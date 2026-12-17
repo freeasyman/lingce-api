@@ -183,25 +183,3 @@ func (h *Handler) AckCommand(w http.ResponseWriter, r *http.Request) {
 	_ = cmdType
 	httputil.WriteSuccess(w, map[string]any{"id": commandID, "status": status})
 }
-
-// rawOrNull 空 jsonb 输出 null，避免前端显示空字符串。
-func rawOrNull(b []byte) any {
-	if len(b) == 0 {
-		return nil
-	}
-	return json.RawMessage(b)
-}
-
-// deviceIDByToken 用设备 token 找设备 id（未过期、未撤销、watch、未删）。
-func (h *Handler) deviceIDByToken(r *http.Request, token string) (int64, error) {
-	var id int64
-	err := h.pool.QueryRow(r.Context(), `
-		SELECT d.id FROM watch_device_tokens t
-		JOIN badge_devices d ON d.id = t.device_id
-		WHERE t.token_hash = $1 AND t.revoked_at IS NULL
-		  AND (t.expires_at IS NULL OR t.expires_at > NOW())
-		  AND d.device_type = 'watch' AND d.deleted_at IS NULL
-		LIMIT 1
-	`, hashSecret(token)).Scan(&id)
-	return id, err
-}

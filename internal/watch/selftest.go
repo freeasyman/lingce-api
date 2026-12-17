@@ -7,10 +7,12 @@ import (
 	"github.com/freeasyman/lingce-api/pkg/httputil"
 )
 
-// UploadTestAudio 接收"检测（验收）"的测试录音：
-// 未绑定设备还没有上传 token，所以这里用设备 token（Bearer）直接收一段测试音频；
-// 只确认"这次测试的录音真的传上来了"，不写正式录音（不占业绩/客户归属）。
-func (h *Handler) UploadTestAudio(w http.ResponseWriter, r *http.Request) {
+// selftest.go 检测（验收）的自测录音上传：独立于正式录音。
+// 未绑定设备也能验，所以用设备 token（Bearer）直接收一段测试音频；
+// 只证明“这次自测的录音真的传上来了”，不写正式录音、不进转写/分享/业绩。
+
+// UploadSelfTestAudio 接收自测录音：记到当前 pending 检测上，并立即走唯一结算点。
+func (h *Handler) UploadSelfTestAudio(w http.ResponseWriter, r *http.Request) {
 	token := bearerToken(r)
 	if token == "" {
 		httputil.WriteError(w, http.StatusUnauthorized, "WATCH_TOKEN_MISSING", "缺少设备 token", nil)
@@ -35,7 +37,8 @@ func (h *Handler) UploadTestAudio(w http.ResponseWriter, r *http.Request) {
 	// 只有当前有 pending 检测时才记这笔上传证据。
 	tag, err := h.pool.Exec(r.Context(), `
 		UPDATE watch_checks
-		SET test_uploaded = true, test_uploaded_at = NOW(), checks = checks || jsonb_build_object('test_audio_bytes', $2::bigint)
+		SET test_uploaded = true, test_uploaded_at = NOW(),
+		    checks = checks || jsonb_build_object('test_audio_bytes', $2::bigint)
 		WHERE id = (SELECT id FROM watch_checks WHERE device_id = $1 AND state = 'pending' ORDER BY id DESC LIMIT 1)
 	`, deviceID, n)
 	if err != nil {
@@ -46,8 +49,6 @@ func (h *Handler) UploadTestAudio(w http.ResponseWriter, r *http.Request) {
 		httputil.WriteSuccess(w, map[string]any{"ok": true, "check": false, "bytes": n})
 		return
 	}
-	// 传上来了就立即结算这次检测（在线/电量/固件 + 这次录音上传），
-	// 结果随上传响应返回，手表可以直接显示"检测通过/失败"。
-	pass, checks, evaluated := EvaluatePendingCheck(r.Context(), h.pool, deviceID)
+	pass, checks, evaluated := settlePendingCheck(r.Context(), h.pool, deviceID)
 	httputil.WriteSuccess(w, map[string]any{"ok": true, "check": evaluated, "pass": pass, "checks": checks, "bytes": n})
 }
