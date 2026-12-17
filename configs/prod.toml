@@ -50,3 +50,10 @@ level = "info"
 mode = "baseline"
 baseline_version = "20261113_016"
 convergence_file = "20261113_016.sql"
+
+# 录音设备（手表）固件来源：仓库的 GitHub Release（保留所有版本，后台显式选版本）
+[watch]
+github_owner = "freeasyman"
+github_repo = "lingce-recorder-watch"
+# 私有仓库需要只读 token；也可用环境变量 GITHUB_TOKEN 提供
+github_token = ""

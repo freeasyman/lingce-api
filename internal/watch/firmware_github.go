@@ -1,0 +1,259 @@
+package watch
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/freeasyman/lingce-api/pkg/httputil"
+	"github.com/jackc/pgx/v5"
+)
+
+// firmware_github.go 固件的唯一来源：仓库的 GitHub Release。
+//
+// 一个 release = 一个版本（tag 即版本号，如 v1.0.0）；release 里挂两档的产物：
+//
+//	lingce-watch-<variant>-app.bin       OTA 用的 app 镜像（variant = test / release）
+//	lingce-watch-<variant>-factory.bin   出厂整包（USB 整机烧录用，可选）
+//	lingce-watch-<variant>-app.sig       OTA 签名（base64，可选）
+//
+// 同步时把每个 release 的两档都收进来（已是已发布/暂停/退役的记录不动），
+// 新版先落草稿，运营核对后再发布；旧版本保留，烧录时可以显式选。
+
+// GitHubConfig 是固件仓库的 GitHub 配置。
+type GitHubConfig struct {
+	Owner string
+	Repo  string
+	Token string
+	API   string
+}
+
+// SetGitHubSync 注入固件仓库（GitHub Release）配置。
+func (h *Handler) SetGitHubSync(cfg GitHubConfig) {
+	h.github = &cfg
+}
+
+// ghRelease / ghAsset 是 GitHub Release 接口里用到的字段。
+type ghRelease struct {
+	TagName string    `json:"tag_name"`
+	Name    string    `json:"name"`
+	Body    string    `json:"body"`
+	Draft   bool      `json:"draft"`
+	Assets  []ghAsset `json:"assets"`
+}
+
+type ghAsset struct {
+	ID   int64  `json:"id"`
+	Name string `json:"name"`
+	Size int64  `json:"size"`
+	URL  string `json:"url"`
+}
+
+// apiBase 返回 GitHub API 根（默认 https://api.github.com）。
+func (g *GitHubConfig) apiBase() string {
+	if strings.TrimSpace(g.API) != "" {
+		return strings.TrimRight(strings.TrimSpace(g.API), "/")
+	}
+	return "https://api.github.com"
+}
+
+// do 发一个 GitHub API 请求并读完响应体（最多 64MB）。
+func (g *GitHubConfig) do(ctx context.Context, url, accept string) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(g.Token) != "" {
+		req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(g.Token))
+	}
+	req.Header.Set("Accept", accept)
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	req.Header.Set("User-Agent", "lingce-api")
+	client := &http.Client{Timeout: 120 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return nil, fmt.Errorf("github %s: %s %s", url, resp.Status, strings.TrimSpace(string(body)))
+	}
+	return io.ReadAll(io.LimitReader(resp.Body, 64<<20))
+}
+
+// listReleases 拉最近的 release（新→旧）。
+func (g *GitHubConfig) listReleases(ctx context.Context) ([]ghRelease, error) {
+	url := fmt.Sprintf("%s/repos/%s/%s/releases?per_page=30", g.apiBase(), g.Owner, g.Repo)
+	body, err := g.do(ctx, url, "application/vnd.github+json")
+	if err != nil {
+		return nil, err
+	}
+	var out []ghRelease
+	if err := json.Unmarshal(body, &out); err != nil {
+		return nil, fmt.Errorf("解析 release 列表失败: %w", err)
+	}
+	return out, nil
+}
+
+// downloadAsset 下载一个 release 附件（二进制）。
+func (g *GitHubConfig) downloadAsset(ctx context.Context, url string) ([]byte, error) {
+	return g.do(ctx, url, "application/octet-stream")
+}
+
+// parseFirmwareAsset 从附件名识别 (variant, kind)：kind = app / factory / sig。
+func parseFirmwareAsset(name string) (string, string, bool) {
+	l := strings.ToLower(strings.TrimSpace(name))
+	switch {
+	case strings.HasSuffix(l, "-test-app.bin"):
+		return "test", "app", true
+	case strings.HasSuffix(l, "-test-factory.bin"):
+		return "test", "factory", true
+	case strings.HasSuffix(l, "-test-app.sig"):
+		return "test", "sig", true
+	case strings.HasSuffix(l, "-release-app.bin"):
+		return "release", "app", true
+	case strings.HasSuffix(l, "-release-factory.bin"):
+		return "release", "factory", true
+	case strings.HasSuffix(l, "-release-app.sig"):
+		return "release", "sig", true
+	}
+	return "", "", false
+}
+
+// sha256Hex 计算十六进制 sha256。
+func sha256Hex(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+// SyncFirmware 从 GitHub Release 同步固件（管理员）：把每个 release 的 test/release
+// 两档写进固件表（新版本落草稿；已发布/暂停/退役的记录不动，旧版本保留）。
+func (h *Handler) SyncFirmware(w http.ResponseWriter, r *http.Request) {
+	if !isAdmin(r) {
+		httputil.WriteForbidden(w, "only admin can sync firmware")
+		return
+	}
+	if h.github == nil || h.github.Owner == "" || h.github.Repo == "" {
+		httputil.WriteBadRequest(w, "未配置固件仓库：watch.github_owner / watch.github_repo")
+		return
+	}
+	ctx := r.Context()
+	releases, err := h.github.listReleases(ctx)
+	if err != nil {
+		httputil.WriteError(w, http.StatusBadGateway, "GITHUB_SYNC_FAILED", err.Error(), nil)
+		return
+	}
+	type bundle struct {
+		app     *ghAsset
+		factory *ghAsset
+		sig     *ghAsset
+	}
+	synced, skipped, releaseCount := 0, 0, 0
+	for i := range releases {
+		rel := &releases[i]
+		version := strings.TrimSpace(rel.TagName)
+		if version == "" {
+			continue
+		}
+		releaseCount++
+		bundles := map[string]*bundle{}
+		for j := range rel.Assets {
+			a := &rel.Assets[j]
+			variant, kind, ok := parseFirmwareAsset(a.Name)
+			if !ok {
+				continue
+			}
+			b := bundles[variant]
+			if b == nil {
+				b = &bundle{}
+				bundles[variant] = b
+			}
+			switch kind {
+			case "app":
+				b.app = a
+			case "factory":
+				b.factory = a
+			case "sig":
+				b.sig = a
+			}
+		}
+		for _, variant := range []string{"test", "release"} {
+			b := bundles[variant]
+			if b == nil || b.app == nil {
+				continue
+			}
+			app, err := h.github.downloadAsset(ctx, b.app.URL)
+			if err != nil {
+				skipped++
+				continue
+			}
+			var factory []byte
+			if b.factory != nil {
+				if factory, err = h.github.downloadAsset(ctx, b.factory.URL); err != nil {
+					skipped++
+					continue
+				}
+			}
+			sig := ""
+			if b.sig != nil {
+				if sb, err := h.github.downloadAsset(ctx, b.sig.URL); err == nil {
+					sig = strings.TrimSpace(string(sb))
+				}
+			}
+			if err := h.upsertSyncedFirmware(ctx, version, variant, b.app.Name, app, factory, sig, rel.Body); err != nil {
+				skipped++
+				continue
+			}
+			synced++
+		}
+	}
+	httputil.WriteSuccess(w, map[string]any{
+		"releases": releaseCount, "synced": synced, "skipped": skipped,
+	})
+}
+
+// upsertSyncedFirmware 写入一条同步来的固件记录：同版本同类型不存在就插草稿；
+// 已存在则只在草稿状态更新（已发布/暂停/退役的记录保持不动）。
+func (h *Handler) upsertSyncedFirmware(ctx context.Context, version, variant, filename string, app, factory []byte, sig, notes string) error {
+	sha := sha256Hex(app)
+	factorySHA := ""
+	if len(factory) > 0 {
+		factorySHA = sha256Hex(factory)
+	}
+	var id int64
+	var status string
+	err := h.pool.QueryRow(ctx, `
+		SELECT id, status FROM watch_firmware WHERE version = $1 AND variant = $2 ORDER BY id DESC LIMIT 1
+	`, version, variant).Scan(&id, &status)
+	if errors.Is(err, pgx.ErrNoRows) {
+		_, err = h.pool.Exec(ctx, `
+			INSERT INTO watch_firmware
+				(version, model, channel, variant, size, sha256, signature, filename, notes, status,
+				 data, factory_data, factory_sha256, factory_size)
+			VALUES ($1, 'watch', 'stable', $2, $3, $4, $5, $6, $7, 'draft',
+			        $8, $9, $10, $11)
+		`, version, variant, len(app), sha, sig, filename, notes, app, factory, factorySHA, len(factory))
+		return err
+	}
+	if err != nil {
+		return err
+	}
+	if status != "draft" {
+		return nil
+	}
+	_, err = h.pool.Exec(ctx, `
+		UPDATE watch_firmware
+		SET size = $2, sha256 = $3, signature = $4, filename = $5, notes = $6,
+		    data = $7, factory_data = $8, factory_sha256 = $9, factory_size = $10
+		WHERE id = $1
+	`, id, len(app), sha, sig, filename, notes, app, factory, factorySHA, len(factory))
+	return err
+}

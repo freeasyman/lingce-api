@@ -552,6 +552,16 @@ func main() {
 	watchHandler.SetUnbindFunc(func(ctx context.Context, deviceID, operatorID int64) error {
 		return badgeService.RebuildReclaimBadgeDevice(ctx, deviceID, "unbind", operatorID, "")
 	})
+	ghToken := cfg.Watch.GitHubToken
+	if ghToken == "" {
+		ghToken = os.Getenv("GITHUB_TOKEN") // 部署时可用环境变量提供只读 token
+	}
+	watchHandler.SetGitHubSync(watch.GitHubConfig{
+		Owner: cfg.Watch.GitHubOwner,
+		Repo:  cfg.Watch.GitHubRepo,
+		Token: ghToken,
+		API:   cfg.Watch.GitHubAPI,
+	})
 	watchHandler.RegisterRoutes(mux, cfg.JWT.Secret)
 
 	// Register content module
