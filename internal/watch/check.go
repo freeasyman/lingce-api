@@ -121,22 +121,26 @@ func EvaluatePendingCheck(ctx context.Context, pool *pgxpool.Pool, deviceID int6
 	h := &Handler{pool: pool}
 	var checkID int64
 	var startedAt time.Time
+	var testUploaded bool
 	err := pool.QueryRow(ctx, `
-		SELECT id, started_at FROM watch_checks
+		SELECT id, started_at, test_uploaded FROM watch_checks
 		WHERE device_id = $1 AND state = 'pending'
 		ORDER BY id DESC LIMIT 1
-	`, deviceID).Scan(&checkID, &startedAt)
+	`, deviceID).Scan(&checkID, &startedAt, &testUploaded)
 	if err != nil {
 		return
 	}
-	// 这次检测开始后，设备确实上传过一条录音吗？
-	var uploaded bool
-	_ = pool.QueryRow(ctx, `
-		SELECT EXISTS (
-			SELECT 1 FROM recordings
-			WHERE device_id = $1 AND created_at >= $2 AND deleted_at IS NULL
-		)
-	`, deviceID, startedAt).Scan(&uploaded)
+	// 这次检测开始后，设备确实上传过测试录音吗？（测试上传接口 = 未绑定设备也能验收；
+	// 已绑定设备走正式录音上传时用 recordings.device_id 兜底。）
+	uploaded := testUploaded
+	if !uploaded {
+		_ = pool.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT 1 FROM recordings
+				WHERE device_id = $1 AND created_at >= $2 AND deleted_at IS NULL
+			)
+		`, deviceID, startedAt).Scan(&uploaded)
+	}
 	var position string
 	_ = pool.QueryRow(ctx, `SELECT position FROM badge_devices WHERE id = $1`, deviceID).Scan(&position)
 	base := map[string]any{"uploaded": uploaded}

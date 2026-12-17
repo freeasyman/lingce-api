@@ -65,6 +65,8 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux, jwtSecret string) {
 		{Method: "POST", Path: "/api/v1/watch/auth", Handler: h.Auth},
 		// 首次联网自动登记（设备 secret 首次认领）。
 		{Method: "POST", Path: "/api/v1/watch/register", Handler: h.Register},
+		// 检测（验收）测试录音：Bearer device_token。
+		{Method: "POST", Path: "/api/v1/watch/test-audio", Handler: h.UploadTestAudio},
 		// 心跳：Bearer device_token。
 		{Method: "POST", Path: "/api/v1/watch/heartbeat", Handler: h.Heartbeat},
 		// 后台下发指令 / 查看指令。
