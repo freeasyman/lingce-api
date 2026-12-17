@@ -46,7 +46,8 @@ func (h *Handler) UploadTestAudio(w http.ResponseWriter, r *http.Request) {
 		httputil.WriteSuccess(w, map[string]any{"ok": true, "check": false, "bytes": n})
 		return
 	}
-	// 传上来了就立即结算这次检测（在线/电量/固件 + 这次录音上传）。
-	EvaluatePendingCheck(r.Context(), h.pool, deviceID)
-	httputil.WriteSuccess(w, map[string]any{"ok": true, "check": true, "bytes": n})
+	// 传上来了就立即结算这次检测（在线/电量/固件 + 这次录音上传），
+	// 结果随上传响应返回，手表可以直接显示"检测通过/失败"。
+	pass, checks, evaluated := EvaluatePendingCheck(r.Context(), h.pool, deviceID)
+	httputil.WriteSuccess(w, map[string]any{"ok": true, "check": evaluated, "pass": pass, "checks": checks, "bytes": n})
 }

@@ -113,10 +113,10 @@ func (h *Handler) CheckDevice(w http.ResponseWriter, r *http.Request) {
 }
 
 // EvaluatePendingCheck 供"这次测试录音上传完成"时调用：把 pending 检测结算掉。
-// 也导给录音模块做上传后回调。
-func EvaluatePendingCheck(ctx context.Context, pool *pgxpool.Pool, deviceID int64) {
+// 也导给录音模块做上传后回调。返回 (是否通过, 检查项, 是否有检测被结算)。
+func EvaluatePendingCheck(ctx context.Context, pool *pgxpool.Pool, deviceID int64) (bool, map[string]any, bool) {
 	if pool == nil || deviceID <= 0 {
-		return
+		return false, nil, false
 	}
 	h := &Handler{pool: pool}
 	var checkID int64
@@ -128,7 +128,7 @@ func EvaluatePendingCheck(ctx context.Context, pool *pgxpool.Pool, deviceID int6
 		ORDER BY id DESC LIMIT 1
 	`, deviceID).Scan(&checkID, &startedAt, &testUploaded)
 	if err != nil {
-		return
+		return false, nil, false
 	}
 	// 这次检测开始后，设备确实上传过测试录音吗？（测试上传接口 = 未绑定设备也能验收；
 	// 已绑定设备走正式录音上传时用 recordings.device_id 兜底。）
@@ -146,17 +146,20 @@ func EvaluatePendingCheck(ctx context.Context, pool *pgxpool.Pool, deviceID int6
 	base := map[string]any{"uploaded": uploaded}
 	// evaluateWatch 会在 checks 基础上补 online/battery/firmware 并写回台账。
 	if _, checks, _, err := h.evaluateWatch(ctx, deviceID, position, base, true); err != nil {
-		return
+		return false, nil, false
 	} else {
 		state := "failed"
-		if pass, _ := checks["_pass"].(bool); pass {
+		pass := false
+		if p, _ := checks["_pass"].(bool); p {
 			state = "passed"
+			pass = true
 		}
 		checksJSON, _ := json.Marshal(checks)
 		_, _ = pool.Exec(ctx, `
 			UPDATE watch_checks SET state = $2, finished_at = NOW(), checks = $3::jsonb
 			WHERE id = $1 AND state = 'pending'
 		`, checkID, state, string(checksJSON))
+		return pass, checks, true
 	}
 }
 
