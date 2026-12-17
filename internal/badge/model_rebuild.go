@@ -38,6 +38,8 @@ type BadgeDeviceV2 struct {
 	AssignedAt           *time.Time      `json:"assigned_at,omitempty"`
 	HealthLevel          string          `json:"health_level"`
 	BatteryLevel         *int            `json:"battery_level,omitempty"`
+	FirmwareVersion      *string         `json:"firmware_version,omitempty"`
+	FirmwareVariant      *string         `json:"firmware_variant,omitempty"`
 	LastOnlineAt         *time.Time      `json:"last_online_at,omitempty"`
 	LastHealthCheckAt    *time.Time      `json:"last_health_check_at,omitempty"`
 	HealthCheckResult    JSONObject      `json:"health_check_result,omitempty"`

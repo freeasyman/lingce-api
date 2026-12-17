@@ -142,7 +142,7 @@ func (s *Store) RebuildListBadgeDevices(ctx context.Context, req RebuildBadgeDev
 	listSQL := fmt.Sprintf(`
 		SELECT id, device_no, manufacturer_id, manufacturer_code, manufacturer_name, app_id, device_uid,
 		       hardware_model, device_type, status, position, availability, tenant_id, tenant_name, employee_id, employee_name, employee_phone,
-		       assigned_at, health_status, battery_level, last_online_at, last_check_at, health_check_result,
+		       assigned_at, health_status, battery_level, firmware_version, firmware_variant, last_online_at, last_check_at, health_check_result,
 		       import_batch_no, acceptance_batch_no, accepted_at, metadata, created_at, updated_at, deleted_at
 		FROM badge_devices
 		WHERE %s
@@ -172,7 +172,7 @@ func (s *Store) RebuildGetBadgeDeviceByID(ctx context.Context, id int64) (*Badge
 	row := s.pool.QueryRow(ctx, `
 		SELECT id, device_no, manufacturer_id, manufacturer_code, manufacturer_name, app_id, device_uid,
 		       hardware_model, device_type, status, position, availability, tenant_id, tenant_name, employee_id, employee_name, employee_phone,
-		       assigned_at, health_status, battery_level, last_online_at, last_check_at, health_check_result,
+		       assigned_at, health_status, battery_level, firmware_version, firmware_variant, last_online_at, last_check_at, health_check_result,
 		       import_batch_no, acceptance_batch_no, accepted_at, metadata, created_at, updated_at, deleted_at
 		FROM badge_devices
 		WHERE id = $1 AND deleted_at IS NULL
@@ -250,6 +250,8 @@ func scanRebuildBadgeDevice(row pgx.Row) (*BadgeDeviceV2, error) {
 		&item.AssignedAt,
 		&item.HealthLevel,
 		&item.BatteryLevel,
+		&item.FirmwareVersion,
+		&item.FirmwareVariant,
 		&item.LastOnlineAt,
 		&item.LastHealthCheckAt,
 		&item.HealthCheckResult,
@@ -1056,7 +1058,7 @@ func (s *Store) rebuildGetBadgeDeviceForUpdate(ctx context.Context, tx pgx.Tx, i
 	row := tx.QueryRow(ctx, `
 		SELECT id, device_no, manufacturer_id, manufacturer_code, manufacturer_name, app_id, device_uid,
 		       hardware_model, device_type, status, position, availability, tenant_id, tenant_name, employee_id, employee_name, employee_phone,
-		       assigned_at, health_status, battery_level, last_online_at, last_check_at, health_check_result,
+		       assigned_at, health_status, battery_level, firmware_version, firmware_variant, last_online_at, last_check_at, health_check_result,
 		       import_batch_no, acceptance_batch_no, accepted_at, metadata, created_at, updated_at, deleted_at
 		FROM badge_devices
 		WHERE id = $1 AND deleted_at IS NULL
