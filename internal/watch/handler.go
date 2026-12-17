@@ -40,6 +40,7 @@ type Handler struct {
 	jwtSecret string
 	unbind    func(ctx context.Context, deviceID, operatorID int64) error
 	github    *GitHubConfig
+	sync      syncState
 }
 
 // NewHandler 创建手表设备接口处理器。
@@ -86,6 +87,7 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux, jwtSecret string) {
 		{Method: "GET", Path: "/api/v2/watch-firmware", Handler: h.ListFirmware, Auth: true, AllowedUserTypes: []string{"admin"}},
 		// 固件来源：从仓库的 GitHub Release 同步（保留所有版本；新的先落草稿，人工发布）。
 		{Method: "POST", Path: "/api/v2/watch-firmware/actions/sync", Handler: h.SyncFirmware, Auth: true, AllowedUserTypes: []string{"admin"}},
+		{Method: "GET", Path: "/api/v2/watch-firmware/actions/sync/status", Handler: h.SyncFirmwareStatus, Auth: true, AllowedUserTypes: []string{"admin"}},
 		{Method: "POST", Path: "/api/v2/watch-firmware/{id}/actions/publish", Handler: h.PublishFirmware, Auth: true, AllowedUserTypes: []string{"admin"}},
 		{Method: "POST", Path: "/api/v2/watch-firmware/{id}/actions/pause", Handler: h.PauseFirmware, Auth: true, AllowedUserTypes: []string{"admin"}},
 		{Method: "GET", Path: "/api/v2/watch-firmware/{id}/factory", Handler: h.DownloadFactory, Auth: true, AllowedUserTypes: []string{"admin"}},

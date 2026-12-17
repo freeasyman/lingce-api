@@ -136,8 +136,45 @@ func sha256Hex(data []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// SyncFirmware 从 GitHub Release 同步固件（管理员）：把每个 release 的 test/release
-// 两档写进固件表（新版本落草稿；已发布/暂停/退役的记录不动，旧版本保留）。
+// syncState 是后台同步任务的进度（内存里；重启后重新同步即可）。
+type syncState struct {
+	mu         sync.Mutex
+	running    bool
+	startedAt  time.Time
+	finishedAt time.Time
+	releases   int
+	synced     int
+	skipped    int
+	lastError  string
+}
+
+// syncStateSnapshot 是给接口看的快照。
+type syncStateSnapshot struct {
+	Running    bool   `json:"running"`
+	Releases   int    `json:"releases"`
+	Synced     int    `json:"synced"`
+	Skipped    int    `json:"skipped"`
+	LastError  string `json:"last_error,omitempty"`
+	StartedAt  string `json:"started_at,omitempty"`
+	FinishedAt string `json:"finished_at,omitempty"`
+}
+
+// snapshot 组装当前同步状态。
+func (s *syncState) snapshot() syncStateSnapshot {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := syncStateSnapshot{Running: s.running, Releases: s.releases, Synced: s.synced, Skipped: s.skipped, LastError: s.lastError}
+	if !s.startedAt.IsZero() {
+		out.StartedAt = s.startedAt.Format(time.RFC3339)
+	}
+	if !s.finishedAt.IsZero() {
+		out.FinishedAt = s.finishedAt.Format(time.RFC3339)
+	}
+	return out
+}
+
+// SyncFirmware 触发一次后台同步：立即返回，真正下载在后台跑（慢网络下要很久，
+// 不能绑在 HTTP 请求里）。同一时间只允许一个同步任务。
 func (h *Handler) SyncFirmware(w http.ResponseWriter, r *http.Request) {
 	if !isAdmin(r) {
 		httputil.WriteForbidden(w, "only admin can sync firmware")
@@ -147,11 +184,61 @@ func (h *Handler) SyncFirmware(w http.ResponseWriter, r *http.Request) {
 		httputil.WriteBadRequest(w, "未配置固件仓库：watch.github_owner / watch.github_repo")
 		return
 	}
-	ctx := r.Context()
-	releases, err := h.github.listReleases(ctx)
-	if err != nil {
-		httputil.WriteError(w, http.StatusBadGateway, "GITHUB_SYNC_FAILED", err.Error(), nil)
+	h.sync.mu.Lock()
+	if h.sync.running {
+		h.sync.mu.Unlock()
+		httputil.WriteSuccess(w, map[string]any{"started": false, "running": true})
 		return
+	}
+	h.sync.running = true
+	h.sync.startedAt = time.Now()
+	h.sync.finishedAt = time.Time{}
+	h.sync.lastError = ""
+	h.sync.synced = 0
+	h.sync.skipped = 0
+	h.sync.releases = 0
+	h.sync.mu.Unlock()
+	go h.runFirmwareSync()
+	httputil.WriteSuccess(w, map[string]any{"started": true, "running": true})
+}
+
+// SyncFirmwareStatus 查询后台同步的进度/结果。
+func (h *Handler) SyncFirmwareStatus(w http.ResponseWriter, r *http.Request) {
+	if !isAdmin(r) {
+		httputil.WriteForbidden(w, "only admin can view firmware sync status")
+		return
+	}
+	httputil.WriteSuccess(w, h.sync.snapshot())
+}
+
+// runFirmwareSync 是后台同步本体：把 release 的两档产物下载并写入固件表。
+func (h *Handler) runFirmwareSync() {
+	ctx := context.Background()
+	defer func() {
+		h.sync.mu.Lock()
+		h.sync.running = false
+		h.sync.finishedAt = time.Now()
+		h.sync.mu.Unlock()
+	}()
+	releases, synced, skipped, err := h.doSync(ctx)
+	h.sync.mu.Lock()
+	h.sync.releases = releases
+	h.sync.synced = synced
+	h.sync.skipped = skipped
+	if err != nil {
+		h.sync.lastError = err.Error()
+	}
+	h.sync.mu.Unlock()
+}
+
+// doSync 是同步的核心：拉 release 列表，并行下载两档产物，写固件表（新版本草稿）。
+func (h *Handler) doSync(ctx context.Context) (releases, synced, skipped int, err error) {
+	if h.github == nil {
+		return 0, 0, 0, errors.New("github not configured")
+	}
+	rels, err := h.github.listReleases(ctx)
+	if err != nil {
+		return 0, 0, 0, err
 	}
 	type bundle struct {
 		app     *ghAsset
@@ -165,8 +252,8 @@ func (h *Handler) SyncFirmware(w http.ResponseWriter, r *http.Request) {
 		body    string
 	}
 	var tasks []variantTask
-	for i := range releases {
-		rel := &releases[i]
+	for i := range rels {
+		rel := &rels[i]
 		version := strings.TrimSpace(rel.TagName)
 		if version == "" {
 			continue
@@ -198,10 +285,7 @@ func (h *Handler) SyncFirmware(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	// 下载很慢（GitHub CDN 慢时 11MB 要几分钟），所以按任务并行下载。
-	// 同一任务的 app/factory/sig 也并行，最多同时 4 个下载；单个请求超时 10 分钟。
 	var mu sync.Mutex
-	synced, skipped := 0, 0
 	sem := make(chan struct{}, 4)
 	var wg sync.WaitGroup
 	for _, t := range tasks {
@@ -212,12 +296,11 @@ func (h *Handler) SyncFirmware(w http.ResponseWriter, r *http.Request) {
 				a    *ghAsset
 				kind string
 			}
-			dls := []dl{{t.b.app, "app"}, {t.b.factory, "factory"}, {t.b.sig, "sig"}}
 			data := map[string][]byte{}
 			var derr error
 			var dm sync.Mutex
 			var dwg sync.WaitGroup
-			for _, d := range dls {
+			for _, d := range []dl{{t.b.app, "app"}, {t.b.factory, "factory"}, {t.b.sig, "sig"}} {
 				if d.a == nil {
 					continue
 				}
@@ -226,12 +309,12 @@ func (h *Handler) SyncFirmware(w http.ResponseWriter, r *http.Request) {
 					defer dwg.Done()
 					sem <- struct{}{}
 					defer func() { <-sem }()
-					b, err := h.github.downloadAsset(ctx, d.a.URL)
+					b, perr := h.github.downloadAsset(ctx, d.a.URL)
 					dm.Lock()
 					defer dm.Unlock()
-					if err != nil {
+					if perr != nil {
 						if derr == nil {
-							derr = err
+							derr = perr
 						}
 						return
 					}
@@ -246,7 +329,7 @@ func (h *Handler) SyncFirmware(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			sig := strings.TrimSpace(string(data["sig"]))
-			if err := h.upsertSyncedFirmware(ctx, t.version, t.variant, t.b.app.Name, data["app"], data["factory"], sig, t.body); err != nil {
+			if uerr := h.upsertSyncedFirmware(ctx, t.version, t.variant, t.b.app.Name, data["app"], data["factory"], sig, t.body); uerr != nil {
 				mu.Lock()
 				skipped++
 				mu.Unlock()
@@ -258,14 +341,11 @@ func (h *Handler) SyncFirmware(w http.ResponseWriter, r *http.Request) {
 		}(t)
 	}
 	wg.Wait()
-	releaseCount := len(releases)
-	httputil.WriteSuccess(w, map[string]any{
-		"releases": releaseCount, "synced": synced, "skipped": skipped,
-	})
+	return len(rels), synced, skipped, nil
 }
 
 // upsertSyncedFirmware 写入一条同步来的固件记录：同版本同类型不存在就插草稿；
-// 已存在则只在草稿状态更新（已发布/暂停/退役的记录保持不动）。
+// 已存在则只在草稿状态更新（已发布/暂停/退役的记录保持不动，旧版本保留）。
 func (h *Handler) upsertSyncedFirmware(ctx context.Context, version, variant, filename string, app, factory []byte, sig, notes string) error {
 	sha := sha256Hex(app)
 	factorySHA := ""
