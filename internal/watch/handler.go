@@ -87,6 +87,7 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux, jwtSecret string) {
 		{Method: "GET", Path: "/api/v2/watch-firmware", Handler: h.ListFirmware, Auth: true, AllowedUserTypes: []string{"admin"}},
 		{Method: "POST", Path: "/api/v2/watch-firmware/{id}/actions/publish", Handler: h.PublishFirmware, Auth: true, AllowedUserTypes: []string{"admin"}},
 		{Method: "POST", Path: "/api/v2/watch-firmware/{id}/actions/pause", Handler: h.PauseFirmware, Auth: true, AllowedUserTypes: []string{"admin"}},
+		{Method: "GET", Path: "/api/v2/watch-firmware/{id}/factory", Handler: h.DownloadFactory, Auth: true, AllowedUserTypes: []string{"admin"}},
 		{Method: "GET", Path: "/api/v1/watch/firmware/{id}/download", Handler: h.DownloadFirmware},
 	}, router.RouteDeps{JWTSecret: jwtSecret})
 }
@@ -310,6 +311,7 @@ type heartbeatRequest struct {
 	PendingUploads  *int   `json:"pending_uploads"`
 	State           string `json:"state"`
 	FirmwareVersion string `json:"firmware_version"`
+	Variant         string `json:"variant"`
 	StorageFreeMB   *int   `json:"storage_free_mb"`
 }
 
@@ -360,10 +362,11 @@ func (h *Handler) Heartbeat(w http.ResponseWriter, r *http.Request) {
 		SET last_online_at = NOW(),
 		    battery_level = COALESCE($2, battery_level),
 		    firmware_version = COALESCE(NULLIF($3, ''), firmware_version),
+		    firmware_variant = COALESCE(NULLIF($4, ''), firmware_variant),
 		    health_status = CASE WHEN health_status = 'unknown' THEN 'healthy' ELSE health_status END,
 		    updated_at = NOW()
 		WHERE id = $1
-	`, deviceID, req.Battery, strings.TrimSpace(req.FirmwareVersion))
+	`, deviceID, req.Battery, strings.TrimSpace(req.FirmwareVersion), strings.ToLower(strings.TrimSpace(req.Variant)))
 	_, _ = h.pool.Exec(ctx, `UPDATE watch_device_tokens SET last_used_at = NOW() WHERE token_hash = $1`, hashSecret(token))
 	// 兜底：指令已下发、过 90 秒还没等到"这次录音上传"（设备没录/上传失败）→ 判失败；
 	// 指令还没被设备取走（设备没心跳）则等 15 分钟再判失败（心跳间隔 120 秒，不能比它短）。

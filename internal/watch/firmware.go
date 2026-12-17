@@ -22,8 +22,11 @@ type WatchFirmware struct {
 	Version     string     `json:"version"`
 	Model       string     `json:"model"`
 	Channel     string     `json:"channel"`
+	Variant     string     `json:"variant"`
 	Size        int        `json:"size"`
 	SHA256      string     `json:"sha256"`
+	HasFactory  bool       `json:"has_factory"`
+	FactorySize int        `json:"factory_size"`
 	Signature   string     `json:"signature"`
 	Filename    string     `json:"filename"`
 	Notes       string     `json:"notes"`
@@ -64,17 +67,45 @@ func (h *Handler) UploadFirmware(w http.ResponseWriter, r *http.Request) {
 	sha := hex.EncodeToString(sum[:])
 	sig := strings.TrimSpace(r.FormValue("signature"))
 	notes := r.FormValue("notes")
+	variant := strings.ToLower(strings.TrimSpace(r.FormValue("variant")))
+	if variant == "" {
+		variant = "release"
+	}
+	if variant != "test" && variant != "release" {
+		httputil.WriteBadRequest(w, "variant 只能是 test 或 release")
+		return
+	}
+	// 出厂整包（可选）：USB 整机烧录用；没有就只存 OTA 用的 app 镜像。
+	var factoryData []byte
+	factoryName := ""
+	factorySHA := ""
+	if ff, ffh, ferr := r.FormFile("factory_file"); ferr == nil {
+		defer ff.Close()
+		factoryData, err = io.ReadAll(io.LimitReader(ff, 64<<20))
+		if err != nil {
+			httputil.WriteBadRequest(w, "读取出厂整包失败")
+			return
+		}
+		factoryName = ffh.Filename
+		if len(factoryData) > 0 {
+			fsum := sha256.Sum256(factoryData)
+			factorySHA = hex.EncodeToString(fsum[:])
+		}
+	}
 	var id int64
 	err = h.pool.QueryRow(r.Context(), `
-		INSERT INTO watch_firmware (version, size, sha256, signature, filename, notes, status, data, created_by)
-		VALUES ($1, $2, $3, $4, $5, $6, 'draft', $7, $8)
+		INSERT INTO watch_firmware (version, size, sha256, signature, filename, notes, status, data, created_by,
+		                            variant, factory_data, factory_sha256, factory_size)
+		VALUES ($1, $2, $3, $4, $5, $6, 'draft', $7, $8, $9, $10, $11, $12)
 		RETURNING id
-	`, version, len(data), sha, sig, fh.Filename, notes, data, claims.UserID).Scan(&id)
+	`, version, len(data), sha, sig, fh.Filename, notes, data, claims.UserID,
+		variant, factoryData, factorySHA, len(factoryData)).Scan(&id)
 	if err != nil {
 		httputil.WriteInternalError(w, err.Error())
 		return
 	}
-	httputil.WriteSuccess(w, map[string]any{"id": id, "version": version, "sha256": sha, "size": len(data), "status": "draft"})
+	httputil.WriteSuccess(w, map[string]any{"id": id, "version": version, "sha256": sha, "size": len(data),
+		"variant": variant, "status": "draft", "has_factory": len(factoryData) > 0, "factory_file": factoryName})
 }
 
 // ListFirmware 固件列表（后台）。
@@ -85,7 +116,8 @@ func (h *Handler) ListFirmware(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rows, err := h.pool.Query(r.Context(), `
-		SELECT id, version, model, channel, size, sha256, signature, filename, notes, status, created_at, published_at
+		SELECT id, version, model, channel, variant, size, sha256, signature, filename, notes, status,
+		       factory_size, created_at, published_at
 		FROM watch_firmware ORDER BY id DESC LIMIT 50
 	`)
 	if err != nil {
@@ -96,11 +128,12 @@ func (h *Handler) ListFirmware(w http.ResponseWriter, r *http.Request) {
 	items := make([]WatchFirmware, 0, 8)
 	for rows.Next() {
 		var it WatchFirmware
-		if err := rows.Scan(&it.ID, &it.Version, &it.Model, &it.Channel, &it.Size, &it.SHA256, &it.Signature,
-			&it.Filename, &it.Notes, &it.Status, &it.CreatedAt, &it.PublishedAt); err != nil {
+		if err := rows.Scan(&it.ID, &it.Version, &it.Model, &it.Channel, &it.Variant, &it.Size, &it.SHA256, &it.Signature,
+			&it.Filename, &it.Notes, &it.Status, &it.FactorySize, &it.CreatedAt, &it.PublishedAt); err != nil {
 			httputil.WriteInternalError(w, err.Error())
 			return
 		}
+		it.HasFactory = it.FactorySize > 0
 		items = append(items, it)
 	}
 	httputil.WriteSuccess(w, items)
@@ -172,7 +205,32 @@ func (h *Handler) DownloadFirmware(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(data)
 }
 
+// DownloadFactory 后台下载出厂整包（USB 整机烧录用；仅管理员）。
+func (h *Handler) DownloadFactory(w http.ResponseWriter, r *http.Request) {
+	claims := middleware.GetUserClaims(r.Context())
+	if claims == nil || claims.UserType != auth.UserTypeAdmin {
+		httputil.WriteForbidden(w, "only admin can download factory image")
+		return
+	}
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		httputil.WriteBadRequest(w, "invalid firmware id")
+		return
+	}
+	var data []byte
+	var version string
+	err = h.pool.QueryRow(r.Context(), `SELECT factory_data, version FROM watch_firmware WHERE id = $1 AND factory_size > 0`, id).Scan(&data, &version)
+	if err != nil || len(data) == 0 {
+		httputil.WriteNotFound(w, "factory image not found")
+		return
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Disposition", "attachment; filename=\"lingce-watch-factory-"+version+".bin\"")
+	_, _ = w.Write(data)
+}
+
 // firmwareManifest 返回给设备的最新固件信息（没有新版本返回 nil）。
+// 只下发正式版（variant=release）；测试版只用于 USB 产线烧录。
 // 设备上报的 firmware_version 与已发布版本的 version 相同则视为已升级。
 func (h *Handler) firmwareManifest(r *http.Request, deviceFirmwareVersion string) map[string]any {
 	var id int64
@@ -180,7 +238,7 @@ func (h *Handler) firmwareManifest(r *http.Request, deviceFirmwareVersion string
 	var size int
 	err := h.pool.QueryRow(r.Context(), `
 		SELECT id, version, sha256, signature, size FROM watch_firmware
-		WHERE status = 'published' ORDER BY id DESC LIMIT 1
+		WHERE status = 'published' AND variant = 'release' ORDER BY id DESC LIMIT 1
 	`).Scan(&id, &version, &sha, &sig, &size)
 	if err != nil || version == "" || size == 0 {
 		return nil
