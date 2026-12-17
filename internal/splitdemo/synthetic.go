@@ -389,11 +389,11 @@ func buildSyntheticMatchReport(caseData *SyntheticCase, result *SplitResponse) *
 	}
 	for i, src := range sources {
 		item := MaterialMatch{
-			MaterialIndex: i + 1,
-			RecordingID:   src.RecordingID,
-			StartSeconds:  src.StartSeconds,
-			EndSeconds:    src.EndSeconds,
-			Summary:       src.Summary,
+			MaterialIndex:     i + 1,
+			RecordingID:       src.RecordingID,
+			StartSeconds:      src.StartSeconds,
+			EndSeconds:        src.EndSeconds,
+			Summary:           src.Summary,
 			MatchedEncounters: append([]int(nil), materialOverlaps[i]...),
 		}
 		switch len(materialOverlaps[i]) {

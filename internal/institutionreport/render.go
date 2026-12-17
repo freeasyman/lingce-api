@@ -175,7 +175,7 @@ func (r *Renderer) buildHTML(cover Cover, chapters map[string]string, sc Showcas
 	heads := map[string]string{
 		"basics": "", "finding_1": "一、关键经营发现", "finding_2": "", "finding_3": "",
 		"finding_4": "", "finding_5": "", "case_1": "二、真实场景分析", "case_2": "",
-		"insight_review": "三、已具备的经营资产",
+		"insight_review":    "三、已具备的经营资产",
 		"compliance_review": "", "followup_review": "",
 		"holes": "四、发现与应对", "products": "五、行动建议",
 		"closing": "六、预期变化",

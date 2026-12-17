@@ -157,7 +157,7 @@ INSERT INTO ops_organizations (name, type, status) VALUES ($1, 'agency', 'active
 		ProductCodes: []string{"tingxie", "hegui"},
 		EndDate:      endDate,
 		FromTrial:    true,
-		Payment: billing.ActivationPayment{Mode: "paid", Amount: "28800", Date: today, Method: "对公转账"},
+		Payment:      billing.ActivationPayment{Mode: "paid", Amount: "28800", Date: today, Method: "对公转账"},
 	}, env.adminID); err != nil {
 		t.Fatalf("试用转正式失败: %v", err)
 	}

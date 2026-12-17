@@ -18,8 +18,8 @@ func TestExtractCandidateFromConversionOutcome(t *testing.T) {
 				},
 			},
 			"persuasive": map[string]any{
-				"deal_status":   "意向明确未成交",
-				"real_concern":  "价格未定",
+				"deal_status":          "意向明确未成交",
+				"real_concern":         "价格未定",
 				"stuck_point_headline": "客户还有顾虑",
 			},
 			"analysis_summary": map[string]any{

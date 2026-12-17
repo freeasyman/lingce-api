@@ -415,8 +415,47 @@ func (s *Store) RebuildImportBadgeDevices(ctx context.Context, req RebuildBadgeI
 			continue
 		}
 
+		// 同编号（含已软删的）一起查：未删 → 重复；已删 → 复活成待验收。
 		var exists int64
-		err := tx.QueryRow(ctx, `SELECT id FROM badge_devices WHERE device_no = $1 AND deleted_at IS NULL LIMIT 1`, deviceNo).Scan(&exists)
+		var isDeleted bool
+		err := tx.QueryRow(ctx, `
+			SELECT id, deleted_at IS NOT NULL FROM badge_devices
+			WHERE device_no = $1
+			ORDER BY (deleted_at IS NULL) DESC, id DESC
+			LIMIT 1
+		`, deviceNo).Scan(&exists, &isDeleted)
+		if err == nil && isDeleted {
+			if _, uerr := tx.Exec(ctx, `
+				UPDATE badge_devices
+				SET deleted_at = NULL, manufacturer_id = $2, app_id = $3, manufacturer_code = $4,
+				    manufacturer_name = NULLIF($5, ''), hardware_model = NULLIF($6, ''), device_type = $7,
+				    status = 'pending_acceptance', health_status = 'unknown', position = 'warehouse',
+				    availability = 'pending_check', tenant_id = NULL, tenant_name = NULL,
+				    employee_id = NULL, employee_name = NULL, import_batch_no = $8, updated_at = NOW()
+				WHERE id = $1
+			`, exists, manufacturerID, manufacturerAppID, manufacturerCode, strings.TrimSpace(req.ManufacturerName),
+				strings.TrimSpace(device.HardwareModel), deviceType, batchNo); uerr != nil {
+				resp.FailedCount++
+				continue
+			}
+			resp.SuccessCount++
+			if err := s.insertRebuildLifecycleLogTx(ctx, tx, rebuildLifecycleLogPayload{
+				DeviceID:   exists,
+				Action:     "import",
+				ToStatus:   strPtr(BadgeStatusPendingAcceptance),
+				OperatorID: &operatorID,
+				ExtraData: JSONObject{
+					"import_batch_no":   batchNo,
+					"manufacturer_code": manufacturerCode,
+					"manufacturer_name": strings.TrimSpace(req.ManufacturerName),
+					"hardware_model":    strings.TrimSpace(device.HardwareModel),
+					"revived":           true,
+				},
+			}); err != nil {
+				return nil, fmt.Errorf("failed to insert import log: %w", err)
+			}
+			continue
+		}
 		if err == nil {
 			resp.Duplicates = append(resp.Duplicates, deviceNo)
 			continue

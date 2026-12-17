@@ -91,7 +91,7 @@ func TestGateActionUnitsAndMetering(t *testing.T) {
 
 func TestContentFormBillingUnit(t *testing.T) {
 	cases := map[string]string{
-		"article":    UnitRecord,
+		"article": UnitRecord,
 		// 最终口径（2026-12-14）：图类 form 文字白送、只按图扣。
 		"xhs_note":   UnitShot,
 		"moments":    UnitShot,

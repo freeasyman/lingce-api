@@ -83,17 +83,17 @@ SELECT code, billing_mode, account_mode FROM tenants WHERE id = $1`, institution
 	customerType := "group"
 
 	updated, err := env.svc.UpdateInstitution(ctx, institution.ID, billing.UpdateInstitutionRequest{
-		Name:          &name,
-		LegalName:     &legalName,
-		Industry:      &industry,
-		ContactName:   &contactName,
-		ContactTitle:  &contactTitle,
-		ContactPhone:  &contactPhone,
-		ContactEmail:  &contactEmail,
-		ProvinceCode:  &provinceCode,
-		CityCode:      &cityCode,
-		DistrictCode:  &districtCode,
-		CustomerType:  &customerType,
+		Name:         &name,
+		LegalName:    &legalName,
+		Industry:     &industry,
+		ContactName:  &contactName,
+		ContactTitle: &contactTitle,
+		ContactPhone: &contactPhone,
+		ContactEmail: &contactEmail,
+		ProvinceCode: &provinceCode,
+		CityCode:     &cityCode,
+		DistrictCode: &districtCode,
+		CustomerType: &customerType,
 	}, env.adminID)
 	if err != nil {
 		t.Fatalf("编辑机构失败: %v", err)

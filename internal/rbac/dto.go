@@ -119,24 +119,24 @@ type AdminListRequest struct {
 
 // CreateAdminRequest represents a request to create an admin
 type CreateAdminRequest struct {
-	Name     string  `json:"name"`
-	Phone    string  `json:"phone"`
-	Username string  `json:"username"`
-	Password string  `json:"password"`
-	Email    *string `json:"email,omitempty"`
-	OrgID    *int64  `json:"org_id,omitempty"`
-	RoleIDs  []int64 `json:"role_ids,omitempty"`
+	Name      string   `json:"name"`
+	Phone     string   `json:"phone"`
+	Username  string   `json:"username"`
+	Password  string   `json:"password"`
+	Email     *string  `json:"email,omitempty"`
+	OrgID     *int64   `json:"org_id,omitempty"`
+	RoleIDs   []int64  `json:"role_ids,omitempty"`
 	MenuCodes []string `json:"menu_codes,omitempty"`
 }
 
 // UpdateAdminRequest represents a request to update an admin
 type UpdateAdminRequest struct {
-	Name     *string `json:"name,omitempty"`
-	Phone    *string `json:"phone,omitempty"`
-	Email    *string `json:"email,omitempty"`
-	OrgID    *int64  `json:"org_id,omitempty"`
-	IsActive *bool   `json:"is_active,omitempty"`
-	RoleIDs  []int64 `json:"role_ids,omitempty"`
+	Name      *string  `json:"name,omitempty"`
+	Phone     *string  `json:"phone,omitempty"`
+	Email     *string  `json:"email,omitempty"`
+	OrgID     *int64   `json:"org_id,omitempty"`
+	IsActive  *bool    `json:"is_active,omitempty"`
+	RoleIDs   []int64  `json:"role_ids,omitempty"`
 	MenuCodes []string `json:"menu_codes,omitempty"`
 }
 

@@ -2,9 +2,9 @@ package auth
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"time"
-	"strings"
 )
 
 // CaptchaStore stores captcha codes in memory with expiration

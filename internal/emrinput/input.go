@@ -15,41 +15,41 @@ const (
 )
 
 type Patient struct {
-	CustomerID *int64 `json:"customer_id,omitempty"`
-	PatientID  *int64 `json:"patient_id,omitempty"`
-	Name       string `json:"name,omitempty"`
+	CustomerID *int64  `json:"customer_id,omitempty"`
+	PatientID  *int64  `json:"patient_id,omitempty"`
+	Name       string  `json:"name,omitempty"`
 	Phone      *string `json:"phone,omitempty"`
 	Gender     *string `json:"gender,omitempty"`
 	Age        *int    `json:"age,omitempty"`
 }
 
 type Segment struct {
-	Sequence      int               `json:"sequence"`
-	Speaker       string            `json:"speaker,omitempty"`
-	StartTime     *float64          `json:"start_time,omitempty"`
-	EndTime       *float64          `json:"end_time,omitempty"`
-	RawText       string            `json:"raw_text,omitempty"`
-	CorrectedText string            `json:"corrected_text,omitempty"`
-	Final         bool              `json:"final"`
-	Evidence      map[string]any    `json:"evidence,omitempty"`
-	Metadata      map[string]any    `json:"metadata,omitempty"`
+	Sequence      int            `json:"sequence"`
+	Speaker       string         `json:"speaker,omitempty"`
+	StartTime     *float64       `json:"start_time,omitempty"`
+	EndTime       *float64       `json:"end_time,omitempty"`
+	RawText       string         `json:"raw_text,omitempty"`
+	CorrectedText string         `json:"corrected_text,omitempty"`
+	Final         bool           `json:"final"`
+	Evidence      map[string]any `json:"evidence,omitempty"`
+	Metadata      map[string]any `json:"metadata,omitempty"`
 }
 
 type Input struct {
-	SourceKind     SourceKind       `json:"source_kind"`
-	SourceID       string          `json:"source_id"`
-	TenantID       int64           `json:"tenant_id"`
-	EncounterID    *int64          `json:"encounter_id,omitempty"`
-	RecordID       *string         `json:"record_id,omitempty"`
-	CustomerID     *int64          `json:"customer_id,omitempty"`
-	Patient        *Patient        `json:"patient,omitempty"`
-	BatchID        string          `json:"batch_id,omitempty"`
-	IdempotencyKey string          `json:"idempotency_key,omitempty"`
-	FinalText      string          `json:"final_text,omitempty"`
-	CorrectedText  string          `json:"corrected_text,omitempty"`
-	Segments       []Segment       `json:"segments,omitempty"`
-	SourceEvidence map[string]any   `json:"source_evidence,omitempty"`
-	CompletedAt    time.Time       `json:"completed_at"`
+	SourceKind     SourceKind     `json:"source_kind"`
+	SourceID       string         `json:"source_id"`
+	TenantID       int64          `json:"tenant_id"`
+	EncounterID    *int64         `json:"encounter_id,omitempty"`
+	RecordID       *string        `json:"record_id,omitempty"`
+	CustomerID     *int64         `json:"customer_id,omitempty"`
+	Patient        *Patient       `json:"patient,omitempty"`
+	BatchID        string         `json:"batch_id,omitempty"`
+	IdempotencyKey string         `json:"idempotency_key,omitempty"`
+	FinalText      string         `json:"final_text,omitempty"`
+	CorrectedText  string         `json:"corrected_text,omitempty"`
+	Segments       []Segment      `json:"segments,omitempty"`
+	SourceEvidence map[string]any `json:"source_evidence,omitempty"`
+	CompletedAt    time.Time      `json:"completed_at"`
 }
 
 func NewRecordingInput(sourceID string, tenantID int64, encounterID *int64, recordID *string, patient *Patient, finalText, correctedText string, segments []Segment, batchID, idempotencyKey string, evidence map[string]any, completedAt time.Time) Input {

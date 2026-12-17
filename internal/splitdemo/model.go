@@ -42,18 +42,18 @@ type RecordingDetail struct {
 }
 
 type SplitRequest struct {
-	RecordingID        int64    `json:"recording_id"`
-	Model              string   `json:"model"`
-	SystemPrompt       string   `json:"system_prompt"`
-	UserPrompt         string   `json:"user_prompt"`
-	ScanSystemPrompt   string   `json:"scan_system_prompt,omitempty"`
-	ScanUserPrompt     string   `json:"scan_user_prompt,omitempty"`
-	JudgeSystemPrompt  string   `json:"judge_system_prompt,omitempty"`
-	JudgeUserPrompt    string   `json:"judge_user_prompt,omitempty"`
-	PromptVersion      string   `json:"prompt_version"`
-	UseTwoPass         *bool    `json:"use_two_pass,omitempty"`
-	Temperature        *float64 `json:"temperature,omitempty"`
-	MaxChunkChars      *int     `json:"max_chunk_chars,omitempty"`
+	RecordingID       int64    `json:"recording_id"`
+	Model             string   `json:"model"`
+	SystemPrompt      string   `json:"system_prompt"`
+	UserPrompt        string   `json:"user_prompt"`
+	ScanSystemPrompt  string   `json:"scan_system_prompt,omitempty"`
+	ScanUserPrompt    string   `json:"scan_user_prompt,omitempty"`
+	JudgeSystemPrompt string   `json:"judge_system_prompt,omitempty"`
+	JudgeUserPrompt   string   `json:"judge_user_prompt,omitempty"`
+	PromptVersion     string   `json:"prompt_version"`
+	UseTwoPass        *bool    `json:"use_two_pass,omitempty"`
+	Temperature       *float64 `json:"temperature,omitempty"`
+	MaxChunkChars     *int     `json:"max_chunk_chars,omitempty"`
 }
 
 type SplitRunRecord struct {
@@ -205,29 +205,29 @@ const (
 )
 
 type SplitJob struct {
-	ID              string         `json:"id"`
-	RecordingID     int64          `json:"recording_id"`
-	CaseID          string         `json:"case_id,omitempty"`
-	Model           string         `json:"model"`
-	PromptVersion   string         `json:"prompt_version"`
-	Status          SplitJobStatus `json:"status"`
-	Stage           string         `json:"stage,omitempty"`
-	Message         string         `json:"message"`
-	TotalChunks     int            `json:"total_chunks"`
-	CompletedChunks int            `json:"completed_chunks"`
-	CurrentChunk    int            `json:"current_chunk"`
-	SummaryTotal    int            `json:"summary_total"`
-	SummaryDone     int            `json:"summary_done"`
-	CurrentSummary  int            `json:"current_summary"`
-	TotalCandidates int            `json:"total_candidates"`
-	JudgedCandidates int           `json:"judged_candidates"`
-	PartialSegments int            `json:"partial_segments"`
-	CreatedAt       string         `json:"created_at"`
-	UpdatedAt       string         `json:"updated_at"`
-	Result          *SplitResponse `json:"result,omitempty"`
-	Eval            *EvalReport    `json:"eval,omitempty"`
-	MatchReport     *MatchReport   `json:"match_report,omitempty"`
-	ErrorMessage    string         `json:"error_message,omitempty"`
+	ID               string         `json:"id"`
+	RecordingID      int64          `json:"recording_id"`
+	CaseID           string         `json:"case_id,omitempty"`
+	Model            string         `json:"model"`
+	PromptVersion    string         `json:"prompt_version"`
+	Status           SplitJobStatus `json:"status"`
+	Stage            string         `json:"stage,omitempty"`
+	Message          string         `json:"message"`
+	TotalChunks      int            `json:"total_chunks"`
+	CompletedChunks  int            `json:"completed_chunks"`
+	CurrentChunk     int            `json:"current_chunk"`
+	SummaryTotal     int            `json:"summary_total"`
+	SummaryDone      int            `json:"summary_done"`
+	CurrentSummary   int            `json:"current_summary"`
+	TotalCandidates  int            `json:"total_candidates"`
+	JudgedCandidates int            `json:"judged_candidates"`
+	PartialSegments  int            `json:"partial_segments"`
+	CreatedAt        string         `json:"created_at"`
+	UpdatedAt        string         `json:"updated_at"`
+	Result           *SplitResponse `json:"result,omitempty"`
+	Eval             *EvalReport    `json:"eval,omitempty"`
+	MatchReport      *MatchReport   `json:"match_report,omitempty"`
+	ErrorMessage     string         `json:"error_message,omitempty"`
 }
 
 type SplitProgress struct {
@@ -493,19 +493,19 @@ type SyntheticCaseDetail struct {
 }
 
 type SyntheticRunRequest struct {
-	CaseID           string   `json:"case_id"`
-	Model            string   `json:"model"`
-	SystemPrompt     string   `json:"system_prompt"`
-	UserPrompt       string   `json:"user_prompt"`
-	ScanSystemPrompt string   `json:"scan_system_prompt,omitempty"`
-	ScanUserPrompt   string   `json:"scan_user_prompt,omitempty"`
-	JudgeSystemPrompt string  `json:"judge_system_prompt,omitempty"`
-	JudgeUserPrompt   string  `json:"judge_user_prompt,omitempty"`
-	PromptVersion    string   `json:"prompt_version"`
-	UseTwoPass       *bool    `json:"use_two_pass,omitempty"`
-	Temperature      *float64 `json:"temperature,omitempty"`
-	MaxChunkChars    *int     `json:"max_chunk_chars,omitempty"`
-	ToleranceSeconds *int     `json:"tolerance_seconds,omitempty"`
+	CaseID            string   `json:"case_id"`
+	Model             string   `json:"model"`
+	SystemPrompt      string   `json:"system_prompt"`
+	UserPrompt        string   `json:"user_prompt"`
+	ScanSystemPrompt  string   `json:"scan_system_prompt,omitempty"`
+	ScanUserPrompt    string   `json:"scan_user_prompt,omitempty"`
+	JudgeSystemPrompt string   `json:"judge_system_prompt,omitempty"`
+	JudgeUserPrompt   string   `json:"judge_user_prompt,omitempty"`
+	PromptVersion     string   `json:"prompt_version"`
+	UseTwoPass        *bool    `json:"use_two_pass,omitempty"`
+	Temperature       *float64 `json:"temperature,omitempty"`
+	MaxChunkChars     *int     `json:"max_chunk_chars,omitempty"`
+	ToleranceSeconds  *int     `json:"tolerance_seconds,omitempty"`
 }
 
 type EvalDetail struct {

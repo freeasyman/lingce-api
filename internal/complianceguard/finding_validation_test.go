@@ -1,10 +1,10 @@
 package complianceguard
 
 import (
-	"strings"
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 

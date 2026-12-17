@@ -157,8 +157,38 @@ func (h *Handler) Import(w http.ResponseWriter, r *http.Request) {
 			failed++
 			continue
 		}
+		// 查同编号设备（含已删除的）：未删除 → 重复；已删除 → 复活成待验收（重新入库）。
 		var exists int64
-		err := tx.QueryRow(ctx, `SELECT id FROM badge_devices WHERE device_no = $1 AND deleted_at IS NULL LIMIT 1`, code).Scan(&exists)
+		var isDeleted bool
+		err := tx.QueryRow(ctx, `
+			SELECT id, deleted_at IS NOT NULL FROM badge_devices
+			WHERE device_no = $1
+			ORDER BY (deleted_at IS NULL) DESC, id DESC
+			LIMIT 1
+		`, code).Scan(&exists, &isDeleted)
+		if err == nil && isDeleted {
+			// 之前从台账删掉的同一台设备：清掉删除标记，重置为「待验收 / 仓库 / 待检测 / 未分配」
+			if _, uerr := tx.Exec(ctx, `
+				UPDATE badge_devices
+				SET deleted_at = NULL, manufacturer_id = $2, app_id = $3, manufacturer_code = $4,
+				    manufacturer_name = '灵策', hardware_model = NULLIF($5, ''), device_type = 'watch',
+				    status = 'pending_acceptance', health_status = 'unknown', position = 'warehouse',
+				    availability = 'pending_check', tenant_id = NULL, tenant_name = NULL,
+				    employee_id = NULL, employee_name = NULL, import_batch_no = $6, updated_at = NOW()
+				WHERE id = $1
+			`, exists, manufacturerID, appID, watchManufacturerCode, strings.TrimSpace(req.HardwareModel), batchNo); uerr != nil {
+				failed++
+				slog.Warn("watch import revive failed", "device", code, "error", uerr)
+				continue
+			}
+			_, _ = tx.Exec(ctx, `
+				INSERT INTO badge_device_lifecycle_logs
+					(device_id, action, operation_type, to_status, operator_id, extra_data, created_at)
+				VALUES ($1, 'import', 'import', 'pending_acceptance', $2, jsonb_build_object('import_batch_no', $3::text, 'revived', true), NOW())
+			`, exists, operatorID, batchNo)
+			imported++
+			continue
+		}
 		if err == nil {
 			duplicated++
 			continue

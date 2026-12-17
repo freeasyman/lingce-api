@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/freeasyman/lingce-api/pkg/httputil"
 	"github.com/jackc/pgx/v5"
@@ -48,12 +49,30 @@ func (h *Handler) Register(w http.ResponseWriter, r *http.Request) {
 	var status, position, availability string
 	var tenantID, employeeID *int64
 	var tenantName, employeeName *string
+	var deletedAt *time.Time
 	err := h.pool.QueryRow(ctx, `
-		SELECT id, status, position, availability, tenant_id, tenant_name, employee_id, employee_name
+		SELECT id, status, position, availability, tenant_id, tenant_name, employee_id, employee_name, deleted_at
 		FROM badge_devices
-		WHERE device_no = $1 AND device_type = 'watch' AND deleted_at IS NULL
+		WHERE device_no = $1 AND device_type = 'watch'
+		ORDER BY (deleted_at IS NULL) DESC, id DESC
 		LIMIT 1
-	`, code).Scan(&deviceID, &status, &position, &availability, &tenantID, &tenantName, &employeeID, &employeeName)
+	`, code).Scan(&deviceID, &status, &position, &availability, &tenantID, &tenantName, &employeeID, &employeeName, &deletedAt)
+	if err == nil && deletedAt != nil {
+		// 已删除的设备又联网登记：复活成待验收（和导入一致）
+		if _, uerr := h.pool.Exec(ctx, `
+			UPDATE badge_devices
+			SET deleted_at = NULL, status = 'pending_acceptance', health_status = 'unknown',
+			    position = 'warehouse', availability = 'pending_check',
+			    tenant_id = NULL, tenant_name = NULL, employee_id = NULL, employee_name = NULL,
+			    updated_at = NOW()
+			WHERE id = $1
+		`, deviceID); uerr != nil {
+			httputil.WriteInternalError(w, uerr.Error())
+			return
+		}
+		status, position, availability = "pending_acceptance", "warehouse", "pending_check"
+		tenantID, tenantName, employeeID, employeeName = nil, nil, nil, nil
+	}
 	if errors.Is(err, pgx.ErrNoRows) {
 		// 首次登记：建行 + 记 secret。
 		var manufacturerID int64
