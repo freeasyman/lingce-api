@@ -78,7 +78,7 @@ func (g *GitHubConfig) do(ctx context.Context, url, accept string) ([]byte, erro
 	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
 	req.Header.Set("User-Agent", "lingce-api")
 	// 资产下载走 GitHub 的 CDN，慢网络下 11MB 可能要好几分钟；单请求超时放宽到 10 分钟。
-	client := &http.Client{Timeout: 10 * time.Minute}
+	client := &http.Client{Timeout: 30 * time.Minute}
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
@@ -286,7 +286,7 @@ func (h *Handler) doSync(ctx context.Context) (releases, synced, skipped int, er
 		}
 	}
 	var mu sync.Mutex
-	sem := make(chan struct{}, 4)
+	sem := make(chan struct{}, 1)
 	var wg sync.WaitGroup
 	for _, t := range tasks {
 		wg.Add(1)
