@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/freeasyman/lingce-api/pkg/httputil"
@@ -157,14 +158,19 @@ func (h *Handler) SyncFirmware(w http.ResponseWriter, r *http.Request) {
 		factory *ghAsset
 		sig     *ghAsset
 	}
-	synced, skipped, releaseCount := 0, 0, 0
+	type variantTask struct {
+		version string
+		variant string
+		b       *bundle
+		body    string
+	}
+	var tasks []variantTask
 	for i := range releases {
 		rel := &releases[i]
 		version := strings.TrimSpace(rel.TagName)
 		if version == "" {
 			continue
 		}
-		releaseCount++
 		bundles := map[string]*bundle{}
 		for j := range rel.Assets {
 			a := &rel.Assets[j]
@@ -187,35 +193,72 @@ func (h *Handler) SyncFirmware(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		for _, variant := range []string{"test", "release"} {
-			b := bundles[variant]
-			if b == nil || b.app == nil {
-				continue
+			if b := bundles[variant]; b != nil && b.app != nil {
+				tasks = append(tasks, variantTask{version: version, variant: variant, b: b, body: rel.Body})
 			}
-			app, err := h.github.downloadAsset(ctx, b.app.URL)
-			if err != nil {
-				skipped++
-				continue
-			}
-			var factory []byte
-			if b.factory != nil {
-				if factory, err = h.github.downloadAsset(ctx, b.factory.URL); err != nil {
-					skipped++
-					continue
-				}
-			}
-			sig := ""
-			if b.sig != nil {
-				if sb, err := h.github.downloadAsset(ctx, b.sig.URL); err == nil {
-					sig = strings.TrimSpace(string(sb))
-				}
-			}
-			if err := h.upsertSyncedFirmware(ctx, version, variant, b.app.Name, app, factory, sig, rel.Body); err != nil {
-				skipped++
-				continue
-			}
-			synced++
 		}
 	}
+	// 下载很慢（GitHub CDN 慢时 11MB 要几分钟），所以按任务并行下载。
+	// 同一任务的 app/factory/sig 也并行，最多同时 4 个下载；单个请求超时 10 分钟。
+	var mu sync.Mutex
+	synced, skipped := 0, 0
+	sem := make(chan struct{}, 4)
+	var wg sync.WaitGroup
+	for _, t := range tasks {
+		wg.Add(1)
+		go func(t variantTask) {
+			defer wg.Done()
+			type dl struct {
+				a    *ghAsset
+				kind string
+			}
+			dls := []dl{{t.b.app, "app"}, {t.b.factory, "factory"}, {t.b.sig, "sig"}}
+			data := map[string][]byte{}
+			var derr error
+			var dm sync.Mutex
+			var dwg sync.WaitGroup
+			for _, d := range dls {
+				if d.a == nil {
+					continue
+				}
+				dwg.Add(1)
+				go func(d dl) {
+					defer dwg.Done()
+					sem <- struct{}{}
+					defer func() { <-sem }()
+					b, err := h.github.downloadAsset(ctx, d.a.URL)
+					dm.Lock()
+					defer dm.Unlock()
+					if err != nil {
+						if derr == nil {
+							derr = err
+						}
+						return
+					}
+					data[d.kind] = b
+				}(d)
+			}
+			dwg.Wait()
+			if derr != nil || len(data["app"]) == 0 {
+				mu.Lock()
+				skipped++
+				mu.Unlock()
+				return
+			}
+			sig := strings.TrimSpace(string(data["sig"]))
+			if err := h.upsertSyncedFirmware(ctx, t.version, t.variant, t.b.app.Name, data["app"], data["factory"], sig, t.body); err != nil {
+				mu.Lock()
+				skipped++
+				mu.Unlock()
+				return
+			}
+			mu.Lock()
+			synced++
+			mu.Unlock()
+		}(t)
+	}
+	wg.Wait()
+	releaseCount := len(releases)
 	httputil.WriteSuccess(w, map[string]any{
 		"releases": releaseCount, "synced": synced, "skipped": skipped,
 	})
