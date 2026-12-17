@@ -189,7 +189,15 @@ func (h *Handler) evaluateWatch(ctx context.Context, deviceID int64, position st
 	batteryOK := battery != nil && *battery >= 20
 	checks["battery"] = battery
 	checks["battery_ok"] = batteryOK
-	firmwareOK := firmware != ""
+	// 版本控制：设备上报的版本必须是后台固件表里登记过的版本（测试版/正式版都算），
+	// 没上传过的野包不算“固件正常”。
+	firmwareOK := false
+	if firmware != "" {
+		var known int
+		if err := h.pool.QueryRow(ctx, `SELECT COUNT(1) FROM watch_firmware WHERE version = $1`, firmware).Scan(&known); err == nil && known > 0 {
+			firmwareOK = true
+		}
+	}
 	checks["firmware_ok"] = firmwareOK
 	checks["firmware_version"] = firmware
 	if includeUpload {
