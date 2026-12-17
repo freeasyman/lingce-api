@@ -1,3 +1,5 @@
+// logs.go 设备日志：设备回传（pull_logs 指令）与后台查看。
+
 package watch
 
 import (

@@ -1,3 +1,6 @@
+// heartbeat.go 设备心跳：记录遥测（在线/电量/固件版本+类型）、返回绑定关系 / 指令 / OTA 清单，
+// 并在心跳里触发检测超时结算。
+
 package watch
 
 import (

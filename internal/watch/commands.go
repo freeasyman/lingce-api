@@ -1,3 +1,5 @@
+// commands.go 设备指令：后台创建/查看指令，设备回执（ACK）。指令类型与固件 handle_commands 对应。
+
 package watch
 
 import (

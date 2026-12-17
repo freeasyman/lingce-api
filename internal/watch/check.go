@@ -1,3 +1,6 @@
+// check.go 检测（验收）流程：点检测 → pending + record_test 指令 → 设备录 5 秒 → 自测上传 →
+// 唯一结算点 settlePendingCheck → passed/failed。评估四项：在线 / 电量 / 固件版本已登记 / 这次自测录音上传。
+
 package watch
 
 import (
@@ -12,7 +15,6 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// check.go 检测（验收）流程：
 //
 //	点检测 → watch_checks(pending) + record_test 指令 → 设备心跳取指令 → 录 5 秒 →
 //	自测上传（selftest.go）→ settlePendingCheck（唯一结算点）→ passed / failed

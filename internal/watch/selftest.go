@@ -1,3 +1,6 @@
+// selftest.go 检测的自测录音上传：独立于正式录音，不写 recordings、不进转写/分享/业绩；
+// 记到当前 pending 检测上并立即走唯一结算点。
+
 package watch
 
 import (
@@ -7,7 +10,6 @@ import (
 	"github.com/freeasyman/lingce-api/pkg/httputil"
 )
 
-// selftest.go 检测（验收）的自测录音上传：独立于正式录音。
 // 未绑定设备也能验，所以用设备 token（Bearer）直接收一段测试音频；
 // 只证明“这次自测的录音真的传上来了”，不写正式录音、不进转写/分享/业绩。
 

@@ -1,3 +1,5 @@
+// firmware.go 固件表：上传/列表/发布/暂停/整包下载/设备下载/OTA 清单（只下发正式版）。
+
 package watch
 
 import (

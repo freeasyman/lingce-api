@@ -1,3 +1,5 @@
+// recordings.go 后台查看某台手表的录音记录（按 device_id 归属）。
+
 package watch
 
 import (

@@ -1,3 +1,11 @@
+// firmware_github.go 固件的唯一来源：仓库的 GitHub Release（保留所有版本，后台显式选版本）。
+//
+// 一个 release = 一个版本（tag 即版本号）；附件约定：
+//   lingce-watch-<test|release>-app.bin      OTA 用的 app 镜像
+//   lingce-watch-<test|release>-factory.bin  出厂整包（USB 整机烧录用，可选）
+//   lingce-watch-<test|release>-app.sig      OTA 签名（可选）
+// 同步为后台任务（慢网络下附件下载很慢），状态可查；新版本落草稿，已发布/暂停/退役的记录不动。
+
 package watch
 
 import (
@@ -17,7 +25,6 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// firmware_github.go 固件的唯一来源：仓库的 GitHub Release。
 //
 // 一个 release = 一个版本（tag 即版本号，如 v1.0.0）；release 里挂两档的产物：
 //
