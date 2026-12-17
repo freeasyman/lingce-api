@@ -251,6 +251,12 @@ type secretsConfig struct {
 	Aliyun    AliyunSecrets    `toml:"aliyun"`
 	WeCom     WeComSecrets     `toml:"wecom"`
 	Deal      DealSecrets      `toml:"deal"`
+	Watch     WatchSecrets     `toml:"watch"`
+}
+
+// WatchSecrets 是录音设备模块的密钥（GitHub 只读 token 放这里，不写进主配置）。
+type WatchSecrets struct {
+	GitHubToken string `toml:"github_token"`
 }
 
 type DealSecrets struct {
@@ -454,6 +460,9 @@ func applyDefaults(cfg *Config) {
 }
 
 func mergeSecrets(cfg *Config, secrets *secretsConfig) {
+	if secrets.Watch.GitHubToken != "" {
+		cfg.Watch.GitHubToken = secrets.Watch.GitHubToken
+	}
 	if secrets.Deal.Email.SMTPPass != "" {
 		cfg.Deal.Email.SMTPPass = secrets.Deal.Email.SMTPPass
 	}
