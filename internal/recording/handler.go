@@ -136,6 +136,8 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux, jwtSecret string) {
 		{Method: "PUT", Path: "/api/v1/recordings/{id}", Handler: h.UpdateRecording, Auth: true},
 		{Method: "PATCH", Path: "/api/v1/recordings/{id}", Handler: h.UpdateRecording, Auth: true},
 		{Method: "DELETE", Path: "/api/v1/recordings/{id}", Handler: h.DeleteRecording, Auth: true},
+		{Method: "POST", Path: "/api/v1/ops/recordings/{id}/actions/hide-from-institution", Handler: h.HideRecordingFromInstitution, Auth: true, AllowedUserTypes: []string{"admin"}},
+		{Method: "POST", Path: "/api/v1/ops/recordings/{id}/actions/unhide-from-institution", Handler: h.UnhideRecordingFromInstitution, Auth: true, AllowedUserTypes: []string{"admin"}},
 		{Method: "GET", Path: "/api/v1/recordings/stats/overview", Handler: h.GetStatsOverview, Auth: true},
 		{Method: "GET", Path: "/api/v1/recordings/stats/by-scene", Handler: h.GetStatsByScene, Auth: true},
 		{Method: "GET", Path: "/api/v1/recordings/stats/by-source", Handler: h.GetStatsBySource, Auth: true},
@@ -563,6 +565,9 @@ type doctorRecordingListItem struct {
 	CriticalGap    *bool                  `json:"critical_gap"`
 	RecordedAt     *string                `json:"recorded_at"`
 	ChiefComplaint *string                `json:"chief_complaint,omitempty"`
+	// 平台运营侧列表需要标注对客户端/机构端屏蔽状态；客户端/机构端不会收到该记录。
+	HiddenFromInstitution       bool    `json:"hidden_from_institution"`
+	HiddenFromInstitutionReason *string `json:"hidden_from_institution_reason,omitempty"`
 }
 
 func projectDoctorRecordingListItems(items []*RecordingResponse) []*doctorRecordingListItem {
@@ -576,21 +581,23 @@ func projectDoctorRecordingListItems(items []*RecordingResponse) []*doctorRecord
 			patientName = &v
 		}
 		out = append(out, &doctorRecordingListItem{
-			ID:             item.ID,
-			TenantID:       item.TenantID,
-			TenantName:     item.TenantName,
-			BusinessScope:  item.BusinessScope,
-			EmployeeID:     item.EmployeeID,
-			EmployeeName:   item.EmployeeName,
-			CustomerName:   item.CustomerName,
-			PatientName:    patientName,
-			AnalysisResult: item.AnalysisResult,
-			AnalysisStatus: item.AnalysisStatus,
-			Duration:       item.Duration,
-			SeguePercent:   item.SeguePercent,
-			CriticalGap:    item.CriticalGap,
-			RecordedAt:     item.RecordedAt,
-			ChiefComplaint: item.ChiefComplaint,
+			ID:                          item.ID,
+			TenantID:                    item.TenantID,
+			TenantName:                  item.TenantName,
+			BusinessScope:               item.BusinessScope,
+			EmployeeID:                  item.EmployeeID,
+			EmployeeName:                item.EmployeeName,
+			CustomerName:                item.CustomerName,
+			PatientName:                 patientName,
+			AnalysisResult:              item.AnalysisResult,
+			AnalysisStatus:              item.AnalysisStatus,
+			Duration:                    item.Duration,
+			SeguePercent:                item.SeguePercent,
+			CriticalGap:                 item.CriticalGap,
+			RecordedAt:                  item.RecordedAt,
+			ChiefComplaint:              item.ChiefComplaint,
+			HiddenFromInstitution:       item.HiddenFromInstitution,
+			HiddenFromInstitutionReason: item.HiddenFromInstitutionReason,
 		})
 	}
 	return out
