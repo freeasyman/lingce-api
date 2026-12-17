@@ -35,7 +35,7 @@ func (h *Handler) UploadTestAudio(w http.ResponseWriter, r *http.Request) {
 	// 只有当前有 pending 检测时才记这笔上传证据。
 	tag, err := h.pool.Exec(r.Context(), `
 		UPDATE watch_checks
-		SET test_uploaded = true, test_uploaded_at = NOW(), checks = checks || jsonb_build_object('test_audio_bytes', $2)
+		SET test_uploaded = true, test_uploaded_at = NOW(), checks = checks || jsonb_build_object('test_audio_bytes', $2::bigint)
 		WHERE id = (SELECT id FROM watch_checks WHERE device_id = $1 AND state = 'pending' ORDER BY id DESC LIMIT 1)
 	`, deviceID, n)
 	if err != nil {
