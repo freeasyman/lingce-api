@@ -88,6 +88,7 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux, jwtSecret string) {
 		{Method: "POST", Path: "/api/v2/watch-firmware/{id}/actions/publish", Handler: h.PublishFirmware, Auth: true, AllowedUserTypes: []string{"admin"}},
 		{Method: "POST", Path: "/api/v2/watch-firmware/{id}/actions/pause", Handler: h.PauseFirmware, Auth: true, AllowedUserTypes: []string{"admin"}},
 		{Method: "GET", Path: "/api/v2/watch-firmware/{id}/factory", Handler: h.DownloadFactory, Auth: true, AllowedUserTypes: []string{"admin"}},
+		{Method: "POST", Path: "/api/v2/watch-devices/actions/reset-credential", Handler: h.ResetDeviceCredential, Auth: true, AllowedUserTypes: []string{"admin"}},
 		{Method: "GET", Path: "/api/v1/watch/firmware/{id}/download", Handler: h.DownloadFirmware},
 	}, router.RouteDeps{JWTSecret: jwtSecret})
 }
@@ -181,6 +182,9 @@ func (h *Handler) Import(w http.ResponseWriter, r *http.Request) {
 				slog.Warn("watch import revive failed", "device", code, "error", uerr)
 				continue
 			}
+			// 重新入库 = 重新配网/烧录：清掉旧设备凭证，设备下次联网用新 secret 重新登记
+			_, _ = tx.Exec(ctx, `DELETE FROM watch_device_secrets WHERE device_id = $1`, exists)
+			_, _ = tx.Exec(ctx, `UPDATE watch_device_tokens SET revoked_at = NOW() WHERE device_id = $1 AND revoked_at IS NULL`, exists)
 			_, _ = tx.Exec(ctx, `
 				INSERT INTO badge_device_lifecycle_logs
 					(device_id, action, operation_type, to_status, operator_id, extra_data, created_at)
@@ -484,4 +488,45 @@ func bearerToken(r *http.Request) string {
 		return strings.TrimSpace(h[7:])
 	}
 	return ""
+}
+
+// ResetDeviceCredential 后台重新烧录设备后清掉设备凭证（secret + token）：
+// 设备下次联网用新生成的 secret 重新登记（否则旧 secret 不匹配会一直 409）。
+func (h *Handler) ResetDeviceCredential(w http.ResponseWriter, r *http.Request) {
+	claims := middleware.GetUserClaims(r.Context())
+	if claims == nil || claims.UserType != authpkg.UserTypeAdmin {
+		httputil.WriteForbidden(w, "only admin can reset device credential")
+		return
+	}
+	var req struct {
+		DeviceCode string `json:"device_code"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		httputil.WriteBadRequest(w, "invalid request body")
+		return
+	}
+	code := strings.ToUpper(strings.TrimSpace(req.DeviceCode))
+	if code == "" {
+		httputil.WriteBadRequest(w, "device_code is required")
+		return
+	}
+	ctx := r.Context()
+	var id int64
+	err := h.pool.QueryRow(ctx, `
+		SELECT id FROM badge_devices WHERE device_no = $1 AND device_type = 'watch' AND deleted_at IS NULL LIMIT 1
+	`, code).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		httputil.WriteNotFound(w, "device not found")
+		return
+	}
+	if err != nil {
+		httputil.WriteInternalError(w, err.Error())
+		return
+	}
+	if _, err := h.pool.Exec(ctx, `DELETE FROM watch_device_secrets WHERE device_id = $1`, id); err != nil {
+		httputil.WriteInternalError(w, err.Error())
+		return
+	}
+	_, _ = h.pool.Exec(ctx, `UPDATE watch_device_tokens SET revoked_at = NOW() WHERE device_id = $1 AND revoked_at IS NULL`, id)
+	httputil.WriteSuccess(w, map[string]any{"ok": true, "device_code": code})
 }

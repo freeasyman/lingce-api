@@ -72,6 +72,8 @@ func (h *Handler) Register(w http.ResponseWriter, r *http.Request) {
 		}
 		status, position, availability = "pending_acceptance", "warehouse", "pending_check"
 		tenantID, tenantName, employeeID, employeeName = nil, nil, nil, nil
+		// 复活出来的设备：旧 secret 作废，本次登记写入新 secret
+		_, _ = h.pool.Exec(ctx, `DELETE FROM watch_device_secrets WHERE device_id = $1`, deviceID)
 	}
 	if errors.Is(err, pgx.ErrNoRows) {
 		// 首次登记：建行 + 记 secret。
