@@ -105,6 +105,9 @@ type MedicalRecording struct {
 	CreatedAt          time.Time        `json:"created_at"`
 	UpdatedAt          time.Time        `json:"updated_at"`
 	DeletedAt          *time.Time       `json:"deleted_at,omitempty"`
+	// 对客户端/机构端屏蔽：deleted_at 同时非空；平台运营后台仍可查看并解除。
+	HiddenFromInstitution       bool    `json:"hidden_from_institution"`
+	HiddenFromInstitutionReason *string `json:"hidden_from_institution_reason,omitempty"`
 	// 赢客专家消费的成交事实：接待引用、人工确认结果、成交与退款金额。
 	EncounterID         *int64   `json:"encounter_id,omitempty"`
 	ConfirmedDealStatus *string  `json:"confirmed_deal_status,omitempty"`

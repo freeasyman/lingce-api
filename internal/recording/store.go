@@ -765,6 +765,7 @@ func (s *Store) ListRecordings(ctx context.Context, req RecordingListRequest) ([
 	}
 
 	whereClause := strings.Join(conditions, " AND ")
+	visibilityClause := recordingVisibilityClause(ctx, "r")
 
 	countQuery := fmt.Sprintf(`
 		SELECT COUNT(*)
@@ -779,8 +780,8 @@ func (s *Store) ListRecordings(ctx context.Context, req RecordingListRequest) ([
 			ORDER BY sae.updated_at DESC NULLS LAST, sae.created_at DESC NULLS LAST, sae.id DESC
 			LIMIT 1
 		) sbe ON TRUE
-		WHERE r.deleted_at IS NULL AND %s
-	`, whereClause)
+		WHERE %s AND %s
+	`, visibilityClause, whereClause)
 	var total int
 	if err := s.pool.QueryRow(ctx, countQuery, args...).Scan(&total); err != nil {
 		return nil, 0, fmt.Errorf("failed to count recordings: %w", err)
@@ -850,7 +851,9 @@ func (s *Store) ListRecordings(ctx context.Context, req RecordingListRequest) ([
 			r.encounter_id,
 			NULLIF(r.confirmed_deal_status, ''),
 			r.converted_amount::float8,
-			r.refund_amount::float8
+			r.refund_amount::float8,
+			r.hidden_from_institution,
+			r.hidden_from_institution_reason
 		FROM recordings r
 		LEFT JOIN customers c ON c.id = r.customer_id
 		LEFT JOIN employees e ON e.id = r.employee_id
@@ -864,10 +867,10 @@ func (s *Store) ListRecordings(ctx context.Context, req RecordingListRequest) ([
 			LIMIT 1
 		) sbe ON TRUE
 		LEFT JOIN tenants t ON t.id = r.tenant_id
-		WHERE r.deleted_at IS NULL AND %s
+		WHERE %s AND %s
 		ORDER BY %s
 		LIMIT $%d OFFSET $%d
-	`, whereClause, orderBy, argIndex, argIndex+1)
+	`, visibilityClause, whereClause, orderBy, argIndex, argIndex+1)
 
 	args = append(args, req.PageSize, offset)
 
@@ -916,6 +919,8 @@ func (s *Store) ListRecordings(ctx context.Context, req RecordingListRequest) ([
 			&r.ConfirmedDealStatus,
 			&r.ConvertedAmount,
 			&r.RefundAmount,
+			&r.HiddenFromInstitution,
+			&r.HiddenFromInstitutionReason,
 		); err != nil {
 			return nil, 0, fmt.Errorf("failed to scan recording: %w", err)
 		}
@@ -1816,12 +1821,13 @@ func (s *Store) GetRecordingMinimalByID(ctx context.Context, id int64) (*Medical
 			END AS status,
 			r.recorded_at, r.created_at, COALESCE(r.updated_at, r.created_at, NOW()) AS updated_at,
 			r.encounter_id, NULLIF(r.confirmed_deal_status, ''),
-			r.converted_amount::float8, r.refund_amount::float8
+			r.converted_amount::float8, r.refund_amount::float8,
+			r.hidden_from_institution, r.hidden_from_institution_reason
 		FROM recordings r
 		LEFT JOIN customers c ON c.id = r.customer_id
 		LEFT JOIN employees e ON e.id = r.employee_id
 		LEFT JOIN tenants t ON t.id = r.tenant_id
-		WHERE r.id = $1 AND r.deleted_at IS NULL
+		WHERE r.id = $1 AND ` + recordingVisibilityClause(ctx, "r") + `
 	`
 	var r MedicalRecording
 	err := s.pool.QueryRow(ctx, query, id).Scan(
@@ -1830,6 +1836,7 @@ func (s *Store) GetRecordingMinimalByID(ctx context.Context, id int64) (*Medical
 		&r.RecordingURL, &r.RecordingDuration, &r.TranscriptText, &r.BusinessScope,
 		&r.AnalysisResult, &r.AnalysisStatus, &r.Status, &r.RecordingStartedAt, &r.CreatedAt, &r.UpdatedAt,
 		&r.EncounterID, &r.ConfirmedDealStatus, &r.ConvertedAmount, &r.RefundAmount,
+		&r.HiddenFromInstitution, &r.HiddenFromInstitutionReason,
 	)
 	if err != nil {
 		return nil, err
@@ -1890,7 +1897,9 @@ func (s *Store) GetRecordingByID(ctx context.Context, id int64) (*MedicalRecordi
 			r.encounter_id,
 			NULLIF(r.confirmed_deal_status, ''),
 			r.converted_amount::float8,
-			r.refund_amount::float8
+			r.refund_amount::float8,
+			r.hidden_from_institution,
+			r.hidden_from_institution_reason
 		FROM recordings r
 		LEFT JOIN customers c ON c.id = r.customer_id
 		LEFT JOIN employees e ON e.id = r.employee_id
@@ -1904,7 +1913,7 @@ func (s *Store) GetRecordingByID(ctx context.Context, id int64) (*MedicalRecordi
 		) sbe ON TRUE
 		LEFT JOIN tenants t ON t.id = r.tenant_id
 		WHERE r.id = $1
-		  AND r.deleted_at IS NULL
+		  AND ` + recordingVisibilityClause(ctx, "r") + `
 	`
 
 	var r MedicalRecording
@@ -1943,6 +1952,8 @@ func (s *Store) GetRecordingByID(ctx context.Context, id int64) (*MedicalRecordi
 		&r.ConfirmedDealStatus,
 		&r.ConvertedAmount,
 		&r.RefundAmount,
+		&r.HiddenFromInstitution,
+		&r.HiddenFromInstitutionReason,
 	)
 
 	if err == pgx.ErrNoRows {
@@ -1956,11 +1967,11 @@ func (s *Store) GetRecordingByID(ctx context.Context, id int64) (*MedicalRecordi
 }
 
 func (s *Store) GetRecordingMediaRef(ctx context.Context, id int64) (*RecordingMediaRef, error) {
-	const query = `
+	query := `
 		SELECT id, tenant_id, COALESCE(file_url, ''), COALESCE(file_name, ''), COALESCE(oss_key, '')
 		FROM recordings
 		WHERE id = $1
-		  AND deleted_at IS NULL
+		  AND ` + recordingVisibilityClause(ctx, "") + `
 		LIMIT 1
 	`
 	var ref RecordingMediaRef
@@ -1974,11 +1985,11 @@ func (s *Store) GetRecordingMediaRef(ctx context.Context, id int64) (*RecordingM
 }
 
 func (s *Store) GetRecordingAccessRef(ctx context.Context, id int64) (*RecordingAccessRef, error) {
-	const query = `
+	query := `
 		SELECT id, tenant_id, COALESCE(business_scope, ''), COALESCE(employee_id, 0), COALESCE(recorded_at, created_at)
 		FROM recordings
 		WHERE id = $1
-		  AND deleted_at IS NULL
+		  AND ` + recordingVisibilityClause(ctx, "") + `
 		LIMIT 1
 	`
 	var ref RecordingAccessRef
@@ -2254,7 +2265,17 @@ func (s *Store) UpdateRecording(ctx context.Context, id int64, req UpdateRecordi
 
 // DeleteRecording deletes a recording
 func (s *Store) DeleteRecording(ctx context.Context, id int64) error {
-	query := `UPDATE recordings SET deleted_at = COALESCE(deleted_at, NOW()), updated_at = NOW() WHERE id = $1 AND deleted_at IS NULL`
+	// 允许平台运营把“对机构屏蔽”的录音再升级为全局删除；全局删除后平台也不再可见。
+	query := `
+		UPDATE recordings
+		SET deleted_at = COALESCE(deleted_at, NOW()),
+			hidden_from_institution = FALSE,
+			hidden_from_institution_at = NULL,
+			hidden_from_institution_by = NULL,
+			hidden_from_institution_reason = NULL,
+			updated_at = NOW()
+		WHERE id = $1 AND (deleted_at IS NULL OR hidden_from_institution = TRUE)
+	`
 
 	result, err := s.pool.Exec(ctx, query, id)
 	if err != nil {
@@ -2265,6 +2286,51 @@ func (s *Store) DeleteRecording(ctx context.Context, id int64) error {
 		return fmt.Errorf("recording not found")
 	}
 
+	return nil
+}
+
+// HideRecordingFromInstitution 对客户端和机构端屏蔽录音，平台运营后台仍可见。
+// 沿用 deleted_at 作为所有非平台读取路径的可见性开关，同时记录屏蔽来源。
+func (s *Store) HideRecordingFromInstitution(ctx context.Context, id, adminID int64, reason string) error {
+	query := `
+		UPDATE recordings
+		SET deleted_at = COALESCE(deleted_at, NOW()),
+			hidden_from_institution = TRUE,
+			hidden_from_institution_at = NOW(),
+			hidden_from_institution_by = $2,
+			hidden_from_institution_reason = $3,
+			updated_at = NOW()
+		WHERE id = $1 AND (deleted_at IS NULL OR hidden_from_institution = TRUE)
+	`
+	result, err := s.pool.Exec(ctx, query, id, adminID, reason)
+	if err != nil {
+		return fmt.Errorf("failed to hide recording from institution: %w", err)
+	}
+	if result.RowsAffected() == 0 {
+		return fmt.Errorf("recording not found")
+	}
+	return nil
+}
+
+// UnhideRecordingFromInstitution 解除对客户端和机构端的屏蔽。
+func (s *Store) UnhideRecordingFromInstitution(ctx context.Context, id int64) error {
+	query := `
+		UPDATE recordings
+		SET deleted_at = NULL,
+			hidden_from_institution = FALSE,
+			hidden_from_institution_at = NULL,
+			hidden_from_institution_by = NULL,
+			hidden_from_institution_reason = NULL,
+			updated_at = NOW()
+		WHERE id = $1 AND hidden_from_institution = TRUE AND deleted_at IS NOT NULL
+	`
+	result, err := s.pool.Exec(ctx, query, id)
+	if err != nil {
+		return fmt.Errorf("failed to unhide recording from institution: %w", err)
+	}
+	if result.RowsAffected() == 0 {
+		return fmt.Errorf("recording not hidden")
+	}
 	return nil
 }
 

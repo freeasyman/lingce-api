@@ -117,6 +117,19 @@ func (s *Store) RebuildListBadgeDevices(ctx context.Context, req RebuildBadgeDev
 		args = append(args, "%"+strings.TrimSpace(*req.DeviceNo)+"%")
 		argIndex++
 	}
+	// 不传 device_type 或传 all = 全部（工牌 + 手表）；传 badge/watch 只筛该类型。
+	deviceType := ""
+	if req.DeviceType != nil {
+		dt := strings.ToLower(strings.TrimSpace(*req.DeviceType))
+		if dt != "" && dt != "all" {
+			deviceType = dt
+		}
+	}
+	if deviceType != "" {
+		conditions = append(conditions, fmt.Sprintf("device_type = $%d", argIndex))
+		args = append(args, deviceType)
+		argIndex++
+	}
 
 	whereClause := strings.Join(conditions, " AND ")
 	countSQL := fmt.Sprintf("SELECT COUNT(*) FROM badge_devices WHERE %s", whereClause)
@@ -128,8 +141,8 @@ func (s *Store) RebuildListBadgeDevices(ctx context.Context, req RebuildBadgeDev
 	offset := (req.Page - 1) * req.PageSize
 	listSQL := fmt.Sprintf(`
 		SELECT id, device_no, manufacturer_id, manufacturer_code, manufacturer_name, app_id, device_uid,
-		       hardware_model, status, position, availability, tenant_id, tenant_name, employee_id, employee_name, employee_phone,
-		       assigned_at, health_status, battery_level, last_online_at, last_check_at, health_check_result,
+		       hardware_model, device_type, status, position, availability, tenant_id, tenant_name, employee_id, employee_name, employee_phone,
+		       assigned_at, health_status, battery_level, firmware_version, firmware_variant, last_online_at, last_check_at, health_check_result,
 		       import_batch_no, acceptance_batch_no, accepted_at, metadata, created_at, updated_at, deleted_at
 		FROM badge_devices
 		WHERE %s
@@ -158,8 +171,8 @@ func (s *Store) RebuildListBadgeDevices(ctx context.Context, req RebuildBadgeDev
 func (s *Store) RebuildGetBadgeDeviceByID(ctx context.Context, id int64) (*BadgeDeviceV2, error) {
 	row := s.pool.QueryRow(ctx, `
 		SELECT id, device_no, manufacturer_id, manufacturer_code, manufacturer_name, app_id, device_uid,
-		       hardware_model, status, position, availability, tenant_id, tenant_name, employee_id, employee_name, employee_phone,
-		       assigned_at, health_status, battery_level, last_online_at, last_check_at, health_check_result,
+		       hardware_model, device_type, status, position, availability, tenant_id, tenant_name, employee_id, employee_name, employee_phone,
+		       assigned_at, health_status, battery_level, firmware_version, firmware_variant, last_online_at, last_check_at, health_check_result,
 		       import_batch_no, acceptance_batch_no, accepted_at, metadata, created_at, updated_at, deleted_at
 		FROM badge_devices
 		WHERE id = $1 AND deleted_at IS NULL
@@ -225,6 +238,7 @@ func scanRebuildBadgeDevice(row pgx.Row) (*BadgeDeviceV2, error) {
 		&item.AppID,
 		&item.DeviceUID,
 		&item.HardwareModel,
+		&item.DeviceType,
 		&item.BadgeStatus,
 		&item.Position,
 		&item.Availability,
@@ -236,6 +250,8 @@ func scanRebuildBadgeDevice(row pgx.Row) (*BadgeDeviceV2, error) {
 		&item.AssignedAt,
 		&item.HealthLevel,
 		&item.BatteryLevel,
+		&item.FirmwareVersion,
+		&item.FirmwareVariant,
 		&item.LastOnlineAt,
 		&item.LastHealthCheckAt,
 		&item.HealthCheckResult,
@@ -253,6 +269,7 @@ func scanRebuildBadgeDevice(row pgx.Row) (*BadgeDeviceV2, error) {
 	item.BadgeStatus = normalizeBadgeStatus(item.BadgeStatus)
 	item.HealthLevel = normalizeHealthStatus(item.HealthLevel)
 	normalizeBadgeDeviceV2Times(&item)
+	normalizeBadgeDeviceV2Fields(&item)
 	return &item, nil
 }
 
@@ -356,6 +373,31 @@ func (s *Store) RebuildImportBadgeDevices(ctx context.Context, req RebuildBadgeI
 		return nil, fmt.Errorf("devices is required")
 	}
 
+	// 厂家行：导入需要 manufacturer_id / app_id / device_uid（老库这几列是 NOT NULL）。
+	var manufacturerID int64
+	var manufacturerAppID string
+	err := s.pool.QueryRow(ctx, `
+		SELECT id, COALESCE(NULLIF(TRIM(app_id), ''), '')
+		FROM badge_manufacturers WHERE code = $1 LIMIT 1
+	`, manufacturerCode).Scan(&manufacturerID, &manufacturerAppID)
+	if err != nil {
+		return nil, fmt.Errorf("manufacturer not found: %s", manufacturerCode)
+	}
+	if manufacturerAppID == "" {
+		manufacturerAppID = manufacturerCode
+	}
+	deviceType := strings.ToLower(strings.TrimSpace(req.DeviceType))
+	if deviceType == "" {
+		if manufacturerCode == "lingce" {
+			deviceType = "watch"
+		} else {
+			deviceType = "badge"
+		}
+	}
+	if deviceType != "badge" && deviceType != "watch" {
+		return nil, fmt.Errorf("invalid device_type: %s", deviceType)
+	}
+
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to begin tx: %w", err)
@@ -375,8 +417,47 @@ func (s *Store) RebuildImportBadgeDevices(ctx context.Context, req RebuildBadgeI
 			continue
 		}
 
+		// 同编号（含已软删的）一起查：未删 → 重复；已删 → 复活成待验收。
 		var exists int64
-		err := tx.QueryRow(ctx, `SELECT id FROM badge_devices WHERE device_no = $1 AND deleted_at IS NULL LIMIT 1`, deviceNo).Scan(&exists)
+		var isDeleted bool
+		err := tx.QueryRow(ctx, `
+			SELECT id, deleted_at IS NOT NULL FROM badge_devices
+			WHERE device_no = $1
+			ORDER BY (deleted_at IS NULL) DESC, id DESC
+			LIMIT 1
+		`, deviceNo).Scan(&exists, &isDeleted)
+		if err == nil && isDeleted {
+			if _, uerr := tx.Exec(ctx, `
+				UPDATE badge_devices
+				SET deleted_at = NULL, manufacturer_id = $2, app_id = $3, manufacturer_code = $4,
+				    manufacturer_name = NULLIF($5, ''), hardware_model = NULLIF($6, ''), device_type = $7,
+				    status = 'pending_acceptance', health_status = 'unknown', position = 'warehouse',
+				    availability = 'pending_check', tenant_id = NULL, tenant_name = NULL,
+				    employee_id = NULL, employee_name = NULL, import_batch_no = $8, updated_at = NOW()
+				WHERE id = $1
+			`, exists, manufacturerID, manufacturerAppID, manufacturerCode, strings.TrimSpace(req.ManufacturerName),
+				strings.TrimSpace(device.HardwareModel), deviceType, batchNo); uerr != nil {
+				resp.FailedCount++
+				continue
+			}
+			resp.SuccessCount++
+			if err := s.insertRebuildLifecycleLogTx(ctx, tx, rebuildLifecycleLogPayload{
+				DeviceID:   exists,
+				Action:     "import",
+				ToStatus:   strPtr(BadgeStatusPendingAcceptance),
+				OperatorID: &operatorID,
+				ExtraData: JSONObject{
+					"import_batch_no":   batchNo,
+					"manufacturer_code": manufacturerCode,
+					"manufacturer_name": strings.TrimSpace(req.ManufacturerName),
+					"hardware_model":    strings.TrimSpace(device.HardwareModel),
+					"revived":           true,
+				},
+			}); err != nil {
+				return nil, fmt.Errorf("failed to insert import log: %w", err)
+			}
+			continue
+		}
 		if err == nil {
 			resp.Duplicates = append(resp.Duplicates, deviceNo)
 			continue
@@ -385,17 +466,23 @@ func (s *Store) RebuildImportBadgeDevices(ctx context.Context, req RebuildBadgeI
 			return nil, fmt.Errorf("failed to check duplicate: %w", err)
 		}
 
+		deviceUID := fmt.Sprintf("%s:%s:%s", manufacturerCode, manufacturerAppID, deviceNo)
 		var createdID int64
 		err = tx.QueryRow(ctx, `
 			INSERT INTO badge_devices (
-				device_no, manufacturer_code, manufacturer_name, hardware_model,
-				status, health_status, import_batch_no, metadata, created_at, updated_at
+				manufacturer_id, app_id, device_no, device_uid,
+				manufacturer_code, manufacturer_name, hardware_model,
+				device_type, status, health_status, position, availability,
+				import_batch_no, metadata, created_at, updated_at
 			) VALUES (
-				$1, $2, NULLIF($3, ''), NULLIF($4, ''),
-				'pending_acceptance', 'unknown', $5, '{}'::jsonb, NOW(), NOW()
+				$1, $2, $3, $4,
+				$5, NULLIF($6, ''), NULLIF($7, ''),
+				$8, 'pending_acceptance', 'unknown', 'warehouse', 'pending_check',
+				$9, '{}'::jsonb, NOW(), NOW()
 			)
 			RETURNING id
-		`, deviceNo, manufacturerCode, strings.TrimSpace(req.ManufacturerName), strings.TrimSpace(device.HardwareModel), batchNo).Scan(&createdID)
+		`, manufacturerID, manufacturerAppID, deviceNo, deviceUID, manufacturerCode,
+			strings.TrimSpace(req.ManufacturerName), strings.TrimSpace(device.HardwareModel), deviceType, batchNo).Scan(&createdID)
 		if err != nil {
 			resp.FailedCount++
 			continue
@@ -694,8 +781,9 @@ func (s *Store) RebuildAssignBadgeDevice(ctx context.Context, id int64, tenantID
 		  AND status = 'assigned'
 		  AND deleted_at IS NULL
 		  AND id <> $2
+		  AND device_type = $3
 		LIMIT 1
-	`, employeeID, id).Scan(&occupiedID)
+	`, employeeID, id, device.DeviceType).Scan(&occupiedID)
 	if err == nil {
 		return fmt.Errorf("employee already has an assigned badge")
 	}
@@ -969,8 +1057,8 @@ func optionalString(value string) *string {
 func (s *Store) rebuildGetBadgeDeviceForUpdate(ctx context.Context, tx pgx.Tx, id int64) (*BadgeDeviceV2, error) {
 	row := tx.QueryRow(ctx, `
 		SELECT id, device_no, manufacturer_id, manufacturer_code, manufacturer_name, app_id, device_uid,
-		       hardware_model, status, position, availability, tenant_id, tenant_name, employee_id, employee_name, employee_phone,
-		       assigned_at, health_status, battery_level, last_online_at, last_check_at, health_check_result,
+		       hardware_model, device_type, status, position, availability, tenant_id, tenant_name, employee_id, employee_name, employee_phone,
+		       assigned_at, health_status, battery_level, firmware_version, firmware_variant, last_online_at, last_check_at, health_check_result,
 		       import_batch_no, acceptance_batch_no, accepted_at, metadata, created_at, updated_at, deleted_at
 		FROM badge_devices
 		WHERE id = $1 AND deleted_at IS NULL

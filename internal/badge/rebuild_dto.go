@@ -9,8 +9,10 @@ type RebuildBadgeDeviceListRequest struct {
 	Availability *string
 	HealthLevel  *string
 	DeviceNo     *string
-	Page         int
-	PageSize     int
+	DeviceType   *string
+
+	Page     int
+	PageSize int
 }
 
 type RebuildBadgeDeviceActionRequest struct {
@@ -36,6 +38,7 @@ type RebuildBadgeSwapRequest struct {
 
 type RebuildBadgeImportRequest struct {
 	ManufacturerCode string `json:"manufacturer_code"`
+	DeviceType       string `json:"device_type,omitempty"`
 	ManufacturerName string `json:"manufacturer_name,omitempty"`
 	ImportBatchNo    string `json:"import_batch_no,omitempty"`
 	Devices          []struct {

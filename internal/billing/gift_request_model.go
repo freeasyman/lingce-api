@@ -29,16 +29,16 @@ const (
 
 // GiftRequest 是一张赠量单据。
 type GiftRequest struct {
-	ID           int64   `json:"id"`
-	RequestNo    string  `json:"request_no"`
-	TenantID     int64   `json:"tenant_id"`
-	TenantName   string  `json:"tenant_name,omitempty"`
-	ProductCode  string  `json:"product_code"`
-	ProductName  string  `json:"product_name,omitempty"`
-	Unit         string  `json:"unit"`
-	UnitLabel    string  `json:"unit_label,omitempty"`
-	Packs        int     `json:"packs"`
-	Quantity     Decimal `json:"quantity"`
+	ID          int64   `json:"id"`
+	RequestNo   string  `json:"request_no"`
+	TenantID    int64   `json:"tenant_id"`
+	TenantName  string  `json:"tenant_name,omitempty"`
+	ProductCode string  `json:"product_code"`
+	ProductName string  `json:"product_name,omitempty"`
+	Unit        string  `json:"unit"`
+	UnitLabel   string  `json:"unit_label,omitempty"`
+	Packs       int     `json:"packs"`
+	Quantity    Decimal `json:"quantity"`
 	// Amount 是单据金额 = Σ(包数 × 包价)（D-7：赠量按增量包定价记账）。
 	// 提交时固化，发放订单的 gift_amount 与报表都取这个值，三处口径一致。
 	Amount       Decimal `json:"amount"`

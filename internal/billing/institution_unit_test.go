@@ -146,14 +146,14 @@ func TestDistributeItemPrices(t *testing.T) {
 
 func TestNormalizeCreateInstitutionRequest(t *testing.T) {
 	base := CreateInstitutionRequest{
-		Name:        " 测试口腔 ",
-		Legal:       " 测试口腔有限公司 ",
-		Industry:    "口腔",
-		Region:      InstitutionRegion{Province: "310000", City: "310100", District: "310104"},
-		Contact:     "张三",
-		Phone:       "13800000000",
-		Channel:     "看医界",
-		Sales:       "朱媛媛",
+		Name:     " 测试口腔 ",
+		Legal:    " 测试口腔有限公司 ",
+		Industry: "口腔",
+		Region:   InstitutionRegion{Province: "310000", City: "310100", District: "310104"},
+		Contact:  "张三",
+		Phone:    "13800000000",
+		Channel:  "看医界",
+		Sales:    "朱媛媛",
 	}
 	normalized, err := base.normalize()
 	if err != nil {

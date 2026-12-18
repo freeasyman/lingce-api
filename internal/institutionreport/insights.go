@@ -11,31 +11,31 @@ import (
 
 // InsightCandidate 选材候选（一条灵感 + 打分理由）。
 type InsightCandidate struct {
-	ID        int64  `json:"id"`
-	Type      string `json:"type"`
-	Topic     string `json:"topic"`
-	Value     string `json:"value_level"`
-	Quote     string `json:"quote"`
-	Hook      string `json:"hook"`
-	HookKind  string `json:"hook_kind"`
-	Caution   string `json:"caution,omitempty"`
-	Score     int    `json:"score"`
-	Reasons   string `json:"reasons"`
-	Selected  bool   `json:"selected"`
+	ID       int64  `json:"id"`
+	Type     string `json:"type"`
+	Topic    string `json:"topic"`
+	Value    string `json:"value_level"`
+	Quote    string `json:"quote"`
+	Hook     string `json:"hook"`
+	HookKind string `json:"hook_kind"`
+	Caution  string `json:"caution,omitempty"`
+	Score    int    `json:"score"`
+	Reasons  string `json:"reasons"`
+	Selected bool   `json:"selected"`
 }
 
 type insightRow struct {
-	ID    int64
-	Type  string
-	Topic string
+	ID      int64
+	Type    string
+	Topic   string
 	Payload string
 }
 
 // insightPayload 只取打分需要的字段。
 type insightPayload struct {
-	ValueLevel           string `json:"value_level"`
-	ValueJudgment        string `json:"value_judgment"`
-	Quotes               []struct {
+	ValueLevel    string `json:"value_level"`
+	ValueJudgment string `json:"value_judgment"`
+	Quotes        []struct {
 		Text    string `json:"text"`
 		Speaker string `json:"speaker"`
 	} `json:"quotes"`
@@ -252,12 +252,12 @@ type ComplianceCandidate struct {
 
 // FollowupCandidate 回访体验段候选。
 type FollowupCandidate struct {
-	ID        int64  `json:"id"`
-	Title     string `json:"title"`
-	Script    string `json:"script"`
-	Score     int    `json:"score"`
-	Reasons   string `json:"reasons"`
-	Selected  bool   `json:"selected"`
+	ID       int64  `json:"id"`
+	Title    string `json:"title"`
+	Script   string `json:"script"`
+	Score    int    `json:"score"`
+	Reasons  string `json:"reasons"`
+	Selected bool   `json:"selected"`
 }
 
 func complianceRiskLabel(rule string) string {

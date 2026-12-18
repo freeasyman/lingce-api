@@ -215,6 +215,9 @@ type RecordingResponse struct {
 	ConfirmedDealStatus *string  `json:"confirmed_deal_status,omitempty"`
 	ConvertedAmount     *float64 `json:"converted_amount,omitempty"`
 	RefundAmount        *float64 `json:"refund_amount,omitempty"`
+	// HiddenFromInstitution 为 true 时，客户端和机构端不可见；平台运营后台仍可见。
+	HiddenFromInstitution       bool    `json:"hidden_from_institution"`
+	HiddenFromInstitutionReason *string `json:"hidden_from_institution_reason,omitempty"`
 }
 
 // RecordingEMRResponse 是录音详情页读取电子病历草稿时使用的兼容响应。

@@ -2949,7 +2949,11 @@ func (s *Service) GetRecordingMinimal(ctx context.Context, id int64) (*Recording
 	if raw, loadErr := s.loadRawTranscriptionSegments(ctx, id); loadErr == nil && len(raw) > 0 {
 		resp.TranscriptionSegments = raw
 	}
-	recordingMinimalCache.Store(id, recordingMinimalCacheEntry{at: time.Now(), resp: resp})
+	// 被机构屏蔽的录音只允许平台运营查看，不能进入跨请求共享缓存，避免随后
+	// 同租户的客户端/机构端请求命中缓存绕过可见性判断。
+	if !resp.HiddenFromInstitution {
+		recordingMinimalCache.Store(id, recordingMinimalCacheEntry{at: time.Now(), resp: resp})
+	}
 	return resp, nil
 }
 
@@ -3632,7 +3636,29 @@ func (s *Service) persistFollowupDispatch(ctx context.Context, rec *MedicalRecor
 
 // DeleteRecording deletes a medical recording
 func (s *Service) DeleteRecording(ctx context.Context, id int64) error {
-	return s.store.DeleteRecording(ctx, id)
+	if err := s.store.DeleteRecording(ctx, id); err != nil {
+		return err
+	}
+	recordingMinimalCache.Delete(id)
+	return nil
+}
+
+// HideRecordingFromInstitution 对客户端/机构端屏蔽录音，平台运营后台仍可查看。
+func (s *Service) HideRecordingFromInstitution(ctx context.Context, id, adminID int64, reason string) error {
+	if err := s.store.HideRecordingFromInstitution(ctx, id, adminID, reason); err != nil {
+		return err
+	}
+	recordingMinimalCache.Delete(id)
+	return nil
+}
+
+// UnhideRecordingFromInstitution 解除对客户端/机构端的屏蔽。
+func (s *Service) UnhideRecordingFromInstitution(ctx context.Context, id int64) error {
+	if err := s.store.UnhideRecordingFromInstitution(ctx, id); err != nil {
+		return err
+	}
+	recordingMinimalCache.Delete(id)
+	return nil
 }
 
 // toRecordingResponse converts a MedicalRecording to RecordingResponse
@@ -3674,6 +3700,9 @@ func toRecordingResponse(r *MedicalRecording) *RecordingResponse {
 		ConfirmedDealStatus: r.ConfirmedDealStatus,
 		ConvertedAmount:     r.ConvertedAmount,
 		RefundAmount:        r.RefundAmount,
+
+		HiddenFromInstitution:       r.HiddenFromInstitution,
+		HiddenFromInstitutionReason: r.HiddenFromInstitutionReason,
 	}
 	if len(r.AnalysisResult) > 0 {
 		resp.AnalysisResult = map[string]interface{}(r.AnalysisResult)

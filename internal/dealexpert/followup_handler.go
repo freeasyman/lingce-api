@@ -24,10 +24,10 @@ import (
 // admin/employee，不对 mobile 开放。
 func (h *Handler) RegisterUserRoutes(mux *http.ServeMux, jwtSecret string) {
 	router.Register(mux, []router.Route{
-		{Method: "GET", Path: "/api/v1/deal-expert/encounters", Handler: h.ListEncounters, Auth: true, AllowedUserTypes: []string{"admin", "employee", "mobile"}},
-		{Method: "GET", Path: "/api/v1/deal-expert/follow-ups", Handler: h.ListSalesTasks, Auth: true, AllowedUserTypes: []string{"admin", "employee", "mobile"}},
+		{Method: "GET", Path: "/api/v1/deal-expert/encounters", Handler: h.ListEncounters, Auth: true, AllowedUserTypes: []string{"admin", "employee", "mobile", "share"}},
+		{Method: "GET", Path: "/api/v1/deal-expert/follow-ups", Handler: h.ListSalesTasks, Auth: true, AllowedUserTypes: []string{"admin", "employee", "mobile", "share"}},
 		{Method: "POST", Path: "/api/v1/deal-expert/follow-ups", Handler: h.CreateSalesTask, Auth: true, AllowedUserTypes: []string{"admin", "employee", "mobile"}},
-		{Method: "GET", Path: "/api/v1/deal-expert/follow-ups/{id}", Handler: h.GetSalesTask, Auth: true, AllowedUserTypes: []string{"admin", "employee", "mobile"}},
+		{Method: "GET", Path: "/api/v1/deal-expert/follow-ups/{id}", Handler: h.GetSalesTask, Auth: true, AllowedUserTypes: []string{"admin", "employee", "mobile", "share"}},
 		{Method: "POST", Path: "/api/v1/deal-expert/follow-ups/{id}/actions/complete", Handler: h.CompleteSalesTask, Auth: true, AllowedUserTypes: []string{"admin", "employee", "mobile"}},
 		{Method: "POST", Path: "/api/v1/deal-expert/follow-ups/{id}/actions/confirm", Handler: h.ConfirmSalesTaskDraft, Auth: true, AllowedUserTypes: []string{"admin", "employee", "mobile"}},
 		{Method: "POST", Path: "/api/v1/deal-expert/recordings/{id}/action-drafts", Handler: h.CreateActionDraft, Auth: true, AllowedUserTypes: []string{"admin", "employee", "mobile"}},
@@ -42,12 +42,12 @@ func (h *Handler) RegisterUserRoutes(mux *http.ServeMux, jwtSecret string) {
 		{Method: "GET", Path: "/api/v1/deal-expert/claims/unreported", Handler: h.ListUnreportedClaims, Auth: true, AllowedUserTypes: []string{"admin", "employee", "mobile"}},
 		{Method: "GET", Path: "/api/v1/deal-expert/recordings/{id}/recording-record.docx", Handler: h.ExportRecordingRecord, Auth: true, AllowedUserTypes: []string{"admin", "employee", "mobile"}},
 		{Method: "PUT", Path: "/api/v1/deal-expert/recordings/{id}/customer-name", Handler: h.RenameRecordingCustomer, Auth: true, AllowedUserTypes: []string{"admin", "employee", "mobile"}},
-		{Method: "GET", Path: "/api/v1/deal-expert/recordings/{id}/analysis", Handler: h.GetConsultationAnalysis, Auth: true, AllowedUserTypes: []string{"admin", "employee", "mobile"}},
-		{Method: "GET", Path: "/api/v1/deal-expert/recordings/{id}/outcome", Handler: h.GetRecordingOutcome, Auth: true, AllowedUserTypes: []string{"admin", "employee", "mobile"}},
+		{Method: "GET", Path: "/api/v1/deal-expert/recordings/{id}/analysis", Handler: h.GetConsultationAnalysis, Auth: true, AllowedUserTypes: []string{"admin", "employee", "mobile", "share"}},
+		{Method: "GET", Path: "/api/v1/deal-expert/recordings/{id}/outcome", Handler: h.GetRecordingOutcome, Auth: true, AllowedUserTypes: []string{"admin", "employee", "mobile", "share"}},
 		{Method: "POST", Path: "/api/v1/deal-expert/recordings/{id}/analyze", Handler: h.AnalyzeRecording, Auth: true, AllowedUserTypes: []string{"admin", "employee", "mobile"}},
 		{Method: "GET", Path: "/api/v1/deal-expert/analyses", Handler: h.ListConsultationAnalyses, Auth: true, AllowedUserTypes: []string{"admin", "employee", "mobile"}},
 		{Method: "GET", Path: "/api/v1/deal-expert/golden-quotes", Handler: h.ListGoldenQuotes, Auth: true, AllowedUserTypes: []string{"admin", "employee", "mobile"}},
-		{Method: "GET", Path: "/api/v1/deal-expert/recordings/{id}/analysis-actions", Handler: h.ListAnalysisActions, Auth: true, AllowedUserTypes: []string{"admin", "employee", "mobile"}},
+		{Method: "GET", Path: "/api/v1/deal-expert/recordings/{id}/analysis-actions", Handler: h.ListAnalysisActions, Auth: true, AllowedUserTypes: []string{"admin", "employee", "mobile", "share"}},
 		{Method: "POST", Path: "/api/v1/deal-expert/recordings/{id}/analysis-actions", Handler: h.CreateAnalysisAction, Auth: true, AllowedUserTypes: []string{"admin", "employee", "mobile"}},
 		{Method: "GET", Path: "/api/v1/deal-expert/overview", Handler: h.Overview, Auth: true, AllowedUserTypes: []string{"admin", "employee", "mobile"}},
 		{Method: "GET", Path: "/api/v1/deal-expert/my-actions", Handler: h.ListMyActions, Auth: true, AllowedUserTypes: []string{"admin", "employee", "mobile"}},
@@ -468,8 +468,31 @@ func (h *Handler) GetConsultationAnalysis(w http.ResponseWriter, r *http.Request
 	}
 	item, err := h.consultation.Get(r.Context(), scope.TenantID, recordingID)
 	if err != nil {
-		httputil.WriteSuccess(w, map[string]any{"status": "none"})
+		// 转写失败时不要一直回 none（设备要等 20 分钟）：直接回 failed，让设备快速失败。
+		status := "none"
+		if h.pool != nil {
+			var ts string
+			if qErr := h.pool.QueryRow(r.Context(),
+				`SELECT COALESCE(transcription_status, '') FROM recordings WHERE id = $1 AND tenant_id = $2`,
+				recordingID, scope.TenantID).Scan(&ts); qErr == nil {
+				if ts == "failed" || ts == "error" {
+					status = "failed"
+				}
+			}
+		}
+		httputil.WriteSuccess(w, map[string]any{"status": status})
 		return
+	}
+	// 没有分析记录（status=none）但转写已失败时，直接给 failed，让设备立刻失败而不是等 20 分钟。
+	if item != nil && h.pool != nil {
+		if st, _ := item["status"].(string); st == "" || st == "none" {
+			var ts string
+			if qErr := h.pool.QueryRow(r.Context(),
+				`SELECT COALESCE(transcription_status, '') FROM recordings WHERE id = $1 AND tenant_id = $2`,
+				recordingID, scope.TenantID).Scan(&ts); qErr == nil && (ts == "failed" || ts == "error") {
+				item["status"] = "failed"
+			}
+		}
 	}
 	// 手表 P4 二维码要的“手机扫码看全文”链接：复用/新建短链，前端不用自己拼。
 	if shareURL := h.shareURLFor(r.Context(), scope.TenantID, recordingID); shareURL != "" {

@@ -23,7 +23,20 @@ type Config struct {
 	DashScope DashScopeConfig `toml:"dashscope"`
 	Aliyun    AliyunConfig    `toml:"aliyun"`
 	WeCom     WeComConfig     `toml:"wecom"`
+	Watch     WatchConfig     `toml:"watch"`
 	Log       LogConfig       `toml:"log"`
+}
+
+// WatchConfig 是录音设备（手表）模块的配置：固件来源（GitHub Release）。
+// 固件只有一个来源：仓库的 GitHub Release；服务端同步后保留所有版本，后台显式选版本。
+type WatchConfig struct {
+	// GitHubOwner / GitHubRepo 是固件仓库（如 freeasyman/lingce-recorder-watch）。
+	GitHubOwner string `toml:"github_owner"`
+	GitHubRepo  string `toml:"github_repo"`
+	// GitHubToken 是只读仓库用的 token（私有仓库必需；公开仓库可空）。
+	GitHubToken string `toml:"github_token"`
+	// GitHubAPI 默认 https://api.github.com（测试时可指向 mock）。
+	GitHubAPI string `toml:"github_api"`
 }
 
 type AppConfig struct {
@@ -238,6 +251,12 @@ type secretsConfig struct {
 	Aliyun    AliyunSecrets    `toml:"aliyun"`
 	WeCom     WeComSecrets     `toml:"wecom"`
 	Deal      DealSecrets      `toml:"deal"`
+	Watch     WatchSecrets     `toml:"watch"`
+}
+
+// WatchSecrets 是录音设备模块的密钥（GitHub 只读 token 放这里，不写进主配置）。
+type WatchSecrets struct {
+	GitHubToken string `toml:"github_token"`
 }
 
 type DealSecrets struct {
@@ -441,6 +460,9 @@ func applyDefaults(cfg *Config) {
 }
 
 func mergeSecrets(cfg *Config, secrets *secretsConfig) {
+	if secrets.Watch.GitHubToken != "" {
+		cfg.Watch.GitHubToken = secrets.Watch.GitHubToken
+	}
 	if secrets.Deal.Email.SMTPPass != "" {
 		cfg.Deal.Email.SMTPPass = secrets.Deal.Email.SMTPPass
 	}

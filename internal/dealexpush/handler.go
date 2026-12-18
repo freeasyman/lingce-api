@@ -80,8 +80,8 @@ type H5SessionRequest struct {
 	Code string `json:"code"`
 }
 
-// CreateH5Session 用短链员工身份签发 7 天 H5 JWT；短链不存在 404、过期 410。
-// 只含 employee/tenant，UserType 为 employee，不提升管理员。
+// CreateH5Session 用短链换只读单条 share token（1 天，D-36）；短链不存在 404、过期 410。
+// 不是员工登录：只带机构/员工展示信息 + 这一条接待，写接口不认 share。
 func (h *Handler) CreateH5Session(w http.ResponseWriter, r *http.Request) {
 	var body H5SessionRequest
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
@@ -114,7 +114,8 @@ func (h *Handler) CreateH5Session(w http.ResponseWriter, r *http.Request) {
 		httputil.WriteNotFound(w, "短链对应员工不存在")
 		return
 	}
-	token, expiresUnix, err := auth.GenerateToken(h.jwtSecret, employeeID, auth.UserTypeEmployee, &tenantID, sessionVersion, 24*7)
+	// D-36：短链换的是只读单条 share token（1 天），不是员工 JWT；写接口不认 share。
+	token, expiresUnix, err := auth.GenerateShareToken(h.jwtSecret, employeeID, tenantID, item.RecordingID, item.Code, sessionVersion, 24)
 	if err != nil {
 		httputil.WriteInternalError(w, err.Error())
 		return
@@ -127,6 +128,7 @@ func (h *Handler) CreateH5Session(w http.ResponseWriter, r *http.Request) {
 		},
 		"expires_at":   expiresAt,
 		"recording_id": item.RecordingID,
+		"read_only":    true,
 	})
 }
 

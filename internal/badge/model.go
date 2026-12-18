@@ -109,8 +109,8 @@ type BadgeTicket struct {
 	RecipientPhone   *string `json:"recipient_phone,omitempty"`
 	RecipientAddress *string `json:"recipient_address,omitempty"`
 
-	CreatedAt          time.Time  `json:"created_at"`
-	UpdatedAt          time.Time  `json:"updated_at"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
 }
 
 // BadgeTicketMessage 是工单里与客户的往来消息（回复会同时发邮件）。

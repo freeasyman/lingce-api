@@ -57,21 +57,21 @@ var adminOnlyRe = regexp.MustCompile(`AllowedUserTypes:\s*\[\]string\{\s*"admin"
 // exceptions 是「服务层/内部信任边界已校验，handler 层无显式守卫」的豁免清单。
 // 每一条必须有理由；新增豁免需要评审。
 var exceptions = map[string]string{
-	"GET /api/v1/recordings/prompts/codes/{code}":               "平台级提示词目录，全员只读",
-	"POST /api/v1/recordings/prompts/codes/{code}/actions/test": "平台级提示词调试（handler 内限定 debug 录音范围）",
-	"GET /api/v1/frontdesk/knowledge-bases/{kb_type}":           "经 getFrontdeskTenantID 取租户（kb_type 非 id）",
-	"PUT /api/v1/frontdesk/knowledge-bases/{kb_type}":           "同上",
-	"GET /api/v1/analysis/routes/{id}":                          "内部分析路由管理，仅平台运营使用（见审计文档待复核）",
-	"PUT /api/v1/analysis/routes/{id}":                          "同上",
-	"POST /api/v1/analysis/routes/{id}/publish":                 "同上",
-	"POST /api/v1/analysis/routes/{id}/rollback":                "同上",
-	"GET /api/v1/analysis/runs/{id}":                            "同上",
-	"GET /api/v1/analysis/runs/{id}/steps":                      "同上",
+	"GET /api/v1/recordings/prompts/codes/{code}":                         "平台级提示词目录，全员只读",
+	"POST /api/v1/recordings/prompts/codes/{code}/actions/test":           "平台级提示词调试（handler 内限定 debug 录音范围）",
+	"GET /api/v1/frontdesk/knowledge-bases/{kb_type}":                     "经 getFrontdeskTenantID 取租户（kb_type 非 id）",
+	"PUT /api/v1/frontdesk/knowledge-bases/{kb_type}":                     "同上",
+	"GET /api/v1/analysis/routes/{id}":                                    "内部分析路由管理，仅平台运营使用（见审计文档待复核）",
+	"PUT /api/v1/analysis/routes/{id}":                                    "同上",
+	"POST /api/v1/analysis/routes/{id}/publish":                           "同上",
+	"POST /api/v1/analysis/routes/{id}/rollback":                          "同上",
+	"GET /api/v1/analysis/runs/{id}":                                      "同上",
+	"GET /api/v1/analysis/runs/{id}/steps":                                "同上",
 	"POST /api/v1/employees/learning-tasks/{push_id}/actions/acknowledge": "push 任务按员工 token 关联",
-	"GET /api/v1/mobile/recordings/{id}":                        "mobile/service.go:209 校验 TenantID 与 EmployeeID",
-	"GET /api/v1/mobile/tasks/{id}":                             "mobile service 校验所属租户与归属员工",
-	"GET /api/v1/tenants/{id}/medical-specialties":              "平台级科室字典，无租户维度",
-	"POST /api/v1/internal/deal-expert/recordings/{id}/analyze": "X-Internal-Token 服务间信任边界",
+	"GET /api/v1/mobile/recordings/{id}":                                  "mobile/service.go:209 校验 TenantID 与 EmployeeID",
+	"GET /api/v1/mobile/tasks/{id}":                                       "mobile service 校验所属租户与归属员工",
+	"GET /api/v1/tenants/{id}/medical-specialties":                        "平台级科室字典，无租户维度",
+	"POST /api/v1/internal/deal-expert/recordings/{id}/analyze":           "X-Internal-Token 服务间信任边界",
 }
 
 func repoRoot(t *testing.T) string {

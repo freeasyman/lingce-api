@@ -283,6 +283,14 @@ func (s *Service) RebuildRunAcceptanceCheck(ctx context.Context, deviceID int64,
 	if err != nil {
 		return nil, err
 	}
+	// 手表没有厂家中间件：工牌这条"厂家检测"会报 unsupported vendor，别写脏 health_check_result。
+	if s.store != nil && s.store.pool != nil {
+		var deviceType string
+		_ = s.store.pool.QueryRow(ctx, `SELECT COALESCE(device_type, 'badge') FROM badge_devices WHERE id = $1`, deviceID).Scan(&deviceType)
+		if deviceType == "watch" {
+			return nil, fmt.Errorf("手表设备请用『检测』（手表验收接口 /api/v2/watch-devices/%d/actions/check）", deviceID)
+		}
+	}
 	health, err := s.v2RunAcceptanceCheck(ctx, device)
 	if err != nil {
 		return nil, err

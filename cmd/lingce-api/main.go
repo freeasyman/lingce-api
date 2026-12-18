@@ -59,6 +59,7 @@ import (
 	"github.com/freeasyman/lingce-api/internal/sysconfig"
 	"github.com/freeasyman/lingce-api/internal/tenant"
 	"github.com/freeasyman/lingce-api/internal/testcleanup"
+	"github.com/freeasyman/lingce-api/internal/watch"
 	wecomdelegated "github.com/freeasyman/lingce-api/internal/wecomv2/delegated"
 	"github.com/freeasyman/lingce-api/pkg/httputil"
 	"github.com/freeasyman/lingce-api/pkg/llmgateway"
@@ -450,6 +451,10 @@ func main() {
 		PublicBaseURL:   cfg.Aliyun.OSSPublicBaseURL,
 	})
 	recHandler.SetFollowupPermissionService(followupPermissionService)
+	recHandler.SetPool(pool)
+	recHandler.SetWatchUploadHook(func(ctx context.Context, deviceID int64) {
+		watch.EvaluatePendingCheck(ctx, pool, deviceID)
+	})
 	recHandler.RegisterRoutes(mux, cfg.JWT.Secret)
 	mobileService := mobile.NewService(pool, recService)
 	mobileHandler := mobile.NewHandler(mobileService)
@@ -541,6 +546,23 @@ func main() {
 	badgeHandler := badge.NewHandler(badgeService)
 	badgeHandler.SetCallbackGatewayToken(cfg.External.BadgeCallbackGatewayToken)
 	badgeHandler.RegisterRoutes(mux, cfg.JWT.Secret)
+
+	// Register watch device module (watch is a device_type in the badge ledger)
+	watchHandler := watch.NewHandler(pool)
+	watchHandler.SetUnbindFunc(func(ctx context.Context, deviceID, operatorID int64) error {
+		return badgeService.RebuildReclaimBadgeDevice(ctx, deviceID, "unbind", operatorID, "")
+	})
+	ghToken := cfg.Watch.GitHubToken
+	if ghToken == "" {
+		ghToken = os.Getenv("GITHUB_TOKEN") // 部署时可用环境变量提供只读 token
+	}
+	watchHandler.SetGitHubSync(watch.GitHubConfig{
+		Owner: cfg.Watch.GitHubOwner,
+		Repo:  cfg.Watch.GitHubRepo,
+		Token: ghToken,
+		API:   cfg.Watch.GitHubAPI,
+	})
+	watchHandler.RegisterRoutes(mux, cfg.JWT.Secret)
 
 	// Register content module
 	contentStore := content.NewStore(pool)
