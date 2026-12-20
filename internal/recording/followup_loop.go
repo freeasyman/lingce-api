@@ -266,6 +266,7 @@ func followupParseDate(value string) (string, bool) {
 // SignalCandidateItem 医助「+ 新信号」提出的候选信号（默认红级，待医生/管理确认）。
 type SignalCandidateItem struct {
 	ID           int64   `json:"id"`
+	Kind         string  `json:"kind,omitempty"`
 	Label        string  `json:"label"`
 	Status       string  `json:"status"`
 	Level        string  `json:"level"`
@@ -393,7 +394,7 @@ func (h *Handler) ListDoctorEscalations(w http.ResponseWriter, r *http.Request) 
 			taskIDs = append(taskIDs, item.TaskID)
 		}
 		candidateRows, err := h.service.store.pool.Query(r.Context(), `
-			SELECT id, label, status, level, COALESCE(source_task_id, 0), created_at, reviewed_at
+			SELECT id, COALESCE(NULLIF(kind, ''), 'risk_signal'), label, status, level, COALESCE(source_task_id, 0), created_at, reviewed_at
 			FROM followup_signal_candidates
 			WHERE tenant_id = $1 AND source_task_id = ANY($2)
 			ORDER BY id
@@ -407,7 +408,7 @@ func (h *Handler) ListDoctorEscalations(w http.ResponseWriter, r *http.Request) 
 			var candidate SignalCandidateItem
 			var createdAt time.Time
 			var reviewedAt *time.Time
-			if err := candidateRows.Scan(&candidate.ID, &candidate.Label, &candidate.Status, &candidate.Level, &candidate.SourceTaskID, &createdAt, &reviewedAt); err != nil {
+			if err := candidateRows.Scan(&candidate.ID, &candidate.Kind, &candidate.Label, &candidate.Status, &candidate.Level, &candidate.SourceTaskID, &createdAt, &reviewedAt); err != nil {
 				candidateRows.Close()
 				httputil.WriteInternalError(w, err.Error())
 				return

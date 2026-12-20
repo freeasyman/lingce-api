@@ -21,6 +21,7 @@ import (
 type signalCandidateRow struct {
 	ID           int64
 	TenantID     int64
+	Kind         string
 	Label        string
 	Status       string
 	Level        string
@@ -76,10 +77,10 @@ func (h *Handler) ReviewSignalCandidate(w http.ResponseWriter, r *http.Request) 
 
 	var candidate signalCandidateRow
 	err := h.service.store.pool.QueryRow(r.Context(), `
-		SELECT id, tenant_id, label, status, level, COALESCE(source_task_id, 0)
+		SELECT id, tenant_id, COALESCE(NULLIF(kind, ''), 'risk_signal'), label, status, level, COALESCE(source_task_id, 0)
 		FROM followup_signal_candidates
 		WHERE id = $1 AND tenant_id = $2
-	`, candidateID, tenantID).Scan(&candidate.ID, &candidate.TenantID, &candidate.Label, &candidate.Status, &candidate.Level, &candidate.SourceTaskID)
+	`, candidateID, tenantID).Scan(&candidate.ID, &candidate.TenantID, &candidate.Kind, &candidate.Label, &candidate.Status, &candidate.Level, &candidate.SourceTaskID)
 	if err != nil {
 		httputil.WriteNotFound(w, "候选信号不存在")
 		return
@@ -102,8 +103,17 @@ func (h *Handler) ReviewSignalCandidate(w http.ResponseWriter, r *http.Request) 
 	}
 	defer tx.Rollback(r.Context())
 
+	dictKind := "risk_signal"
+	if candidate.Kind == "situation" {
+		dictKind = "situation"
+		if status == "yellow" {
+			status = "confirmed"
+		}
+	}
 	level := "red"
-	if status == "yellow" {
+	if dictKind == "situation" {
+		level = ""
+	} else if status == "yellow" {
 		level = "yellow"
 	}
 	if status == "confirmed" || status == "yellow" {
@@ -111,10 +121,10 @@ func (h *Handler) ReviewSignalCandidate(w http.ResponseWriter, r *http.Request) 
 		code := fmt.Sprintf("cand_%d", candidate.ID)
 		if _, err := tx.Exec(r.Context(), `
 			INSERT INTO followup_dictionaries(tenant_id, kind, intent_code, code, label, outcome, level, specialty, sort, active, created_at, updated_at)
-			VALUES ($1, 'risk_signal', '', $2, $3, '', $4, '机构自定义', 900, true, NOW(), NOW())
+			VALUES ($1, $2, '', $3, $4, '', $5, '机构自定义', 900, true, NOW(), NOW())
 			ON CONFLICT (tenant_id, kind, intent_code, code) DO UPDATE
 			SET label = EXCLUDED.label, level = EXCLUDED.level, specialty = EXCLUDED.specialty, active = true, updated_at = NOW()
-		`, tenantID, code, candidate.Label, level); err != nil {
+		`, tenantID, dictKind, code, candidate.Label, level); err != nil {
 			httputil.WriteInternalError(w, err.Error())
 			return
 		}
@@ -164,7 +174,7 @@ func (h *Handler) ListSignalCandidates(w http.ResponseWriter, r *http.Request) {
 	}
 	status := strings.TrimSpace(r.URL.Query().Get("status"))
 	query := `
-		SELECT c.id, c.label, c.status, c.level, COALESCE(c.source_task_id, 0),
+		SELECT c.id, COALESCE(NULLIF(c.kind, ''), 'risk_signal'), c.label, c.status, c.level, COALESCE(c.source_task_id, 0),
 		       COALESCE(NULLIF(rt.customer_name, ''), ''), COALESCE(rt.doctor_name, ''), c.created_at, c.reviewed_at
 		FROM followup_signal_candidates c
 		LEFT JOIN recording_tasks rt ON rt.id = c.source_task_id AND rt.tenant_id = c.tenant_id

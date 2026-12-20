@@ -1256,6 +1256,8 @@ type CompleteTaskRequest struct {
 	ReasonCode *string `json:"reason_code,omitempty"`
 	// 候选信号：执行页「+ 新信号」加的字典外名称（默认红级，进本机构候选池，医生/管理确认后转正）。
 	CandidateSignals []string `json:"candidate_signals,omitempty"`
+	// 候选沟通情况：执行页「+ 新情况」加的字典外名称（进本机构候选池，医生/管理确认后转正）。
+	CandidateSituations []string `json:"candidate_situations,omitempty"`
 }
 
 // CancelTaskRequest represents the request for cancelling a task

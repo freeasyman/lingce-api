@@ -127,6 +127,39 @@ func (s *Store) appendFollowupContact(ctx context.Context, tx pgx.Tx, taskID, ac
 	if issueTags == nil {
 		issueTags = []string{}
 	}
+	// 候选沟通情况（「+ 新情况」）：字典外名称，去重、限长、最多 10 条；并入本次 issue_tags 显示。
+	candidateSituations := []string{}
+	for _, raw := range req.CandidateSituations {
+		label := strings.TrimSpace(raw)
+		if label == "" || len([]rune(label)) > 32 {
+			continue
+		}
+		duplicate := false
+		for _, existing := range candidateSituations {
+			if existing == label {
+				duplicate = true
+				break
+			}
+		}
+		if !duplicate {
+			candidateSituations = append(candidateSituations, label)
+		}
+		if len(candidateSituations) >= 10 {
+			break
+		}
+	}
+	for _, label := range candidateSituations {
+		present := false
+		for _, existing := range issueTags {
+			if existing == label {
+				present = true
+				break
+			}
+		}
+		if !present {
+			issueTags = append(issueTags, label)
+		}
+	}
 	signalsJSON, _ := json.Marshal(signals)
 	tagsJSON, _ := json.Marshal(issueTags)
 	channel := ""
@@ -234,11 +267,20 @@ func (s *Store) appendFollowupContact(ctx context.Context, tx pgx.Tx, taskID, ac
 	// 候选信号进本机构候选池（同机构同名沿用已有记录与审核状态）。
 	for _, candidateLabel := range candidates {
 		if _, err := tx.Exec(ctx, `
-			INSERT INTO followup_signal_candidates(tenant_id, label, status, level, source_task_id, created_by, created_at, updated_at)
-			VALUES ($1, $2, 'pending', 'red', $3, $4, NOW(), NOW())
+			INSERT INTO followup_signal_candidates(tenant_id, kind, label, status, level, source_task_id, created_by, created_at, updated_at)
+			VALUES ($1, 'risk_signal', $2, 'pending', 'red', $3, $4, NOW(), NOW())
 			ON CONFLICT (tenant_id, label) DO NOTHING
 		`, tenantID, candidateLabel, taskID, actorID); err != nil {
 			return fmt.Errorf("followup save signal candidate: %w", err)
+		}
+	}
+	for _, candidateLabel := range candidateSituations {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO followup_signal_candidates(tenant_id, kind, label, status, level, source_task_id, created_by, created_at, updated_at)
+			VALUES ($1, 'situation', $2, 'pending', 'none', $3, $4, NOW(), NOW())
+			ON CONFLICT (tenant_id, label) DO NOTHING
+		`, tenantID, candidateLabel, taskID, actorID); err != nil {
+			return fmt.Errorf("followup save situation candidate: %w", err)
 		}
 	}
 	if _, err := tx.Exec(ctx, `UPDATE recording_tasks SET last_contact_round = $2, updated_at = NOW() WHERE id = $1`, taskID, round); err != nil {

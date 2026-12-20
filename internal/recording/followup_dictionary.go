@@ -37,7 +37,7 @@ type FollowupDictionaryItem struct {
 }
 
 var (
-	dictionaryKinds     = map[string]bool{"intent": true, "result": true, "reason": true, "risk_signal": true}
+	dictionaryKinds     = map[string]bool{"intent": true, "result": true, "reason": true, "risk_signal": true, "situation": true}
 	dictionaryOutcomes  = map[string]bool{"reached": true, "not_reached": true, "escalate": true, "unknown": true}
 	dictionaryLevels    = map[string]bool{"red": true, "yellow": true, "none": true}
 	dictionaryCodeRe    = regexp.MustCompile(`^[a-z][a-z0-9_]{1,47}$`)
@@ -212,8 +212,10 @@ func (h *Handler) validateDictionaryRequest(ctx context.Context, tenantID int64,
 		if !dictionaryLevels[req.Level] {
 			req.Level = "none"
 		}
-	default:
-		req.Specialty = ""
+	case "situation":
+		req.IntentCode = ""
+		req.Outcome = ""
+		req.Level = ""
 	}
 	// 归属意图必须存在。
 	if req.IntentCode != "" {
