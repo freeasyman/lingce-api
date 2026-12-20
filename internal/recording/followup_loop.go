@@ -315,10 +315,12 @@ type EscalationContact struct {
 	// 触发本次升级的红 / 黄级信号（医生看“为什么标红”用）。
 	RedSignals    []string `json:"red_signals,omitempty"`
 	YellowSignals []string `json:"yellow_signals,omitempty"`
-	KeyFacts      string   `json:"key_facts"`
-	Note          string   `json:"note"`
-	ContactedAt   string   `json:"contacted_at,omitempty"`
-	CreatedByName string   `json:"created_by_name,omitempty"`
+	// 医助自己填的词（「+ 新信号」输入，不在字典里），用来区分“点出来的”和“打字的”。
+	SelfAddedSignals []string `json:"self_added_signals,omitempty"`
+	KeyFacts         string   `json:"key_facts"`
+	Note             string   `json:"note"`
+	ContactedAt      string   `json:"contacted_at,omitempty"`
+	CreatedByName    string   `json:"created_by_name,omitempty"`
 }
 
 type DoctorEscalationItem struct {
@@ -569,6 +571,7 @@ func (h *Handler) ListDoctorEscalations(w http.ResponseWriter, r *http.Request) 
 			}
 			for _, label := range candidateLabels {
 				appendUnique(&contact.SignalLabels, label)
+				contact.SelfAddedSignals = append(contact.SelfAddedSignals, label)
 				if !redSeen[label] {
 					redSeen[label] = true
 					contact.RedSignals = append(contact.RedSignals, label)
