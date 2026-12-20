@@ -567,6 +567,22 @@ func (s *Service) preparePrompt(ctx context.Context, req GenerateRequest) (*prom
 //
 // 署名：Codex
 // 时间：2026-12-11
+// normalizePatientGender 把客户档案里的性别统一成中文：部分客户档案是 male/female 等英文值，
+// 随访任务与界面只认中文（男/女/其他/未知），避免界面出现英文。
+func normalizePatientGender(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "male", "m", "man":
+		return "男"
+	case "female", "f", "woman":
+		return "女"
+	case "other":
+		return "其他"
+	case "unknown":
+		return "未知"
+	}
+	return strings.TrimSpace(raw)
+}
+
 func (s *Service) loadCustomerProfileForPrompt(ctx context.Context, req GenerateRequest) (name, gender, age string) {
 	if s.pool == nil || req.TenantID <= 0 || req.CustomerID <= 0 {
 		return "", "", ""
@@ -578,9 +594,9 @@ func (s *Service) loadCustomerProfileForPrompt(ctx context.Context, req Generate
 		WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL
 	`, req.TenantID, req.CustomerID).Scan(&rawName, &rawGender, &rawAge)
 	name = greetingCustomerName(rawName)
-	switch strings.TrimSpace(rawGender) {
+	switch normalizePatientGender(rawGender) {
 	case "男", "女":
-		gender = strings.TrimSpace(rawGender)
+		gender = normalizePatientGender(rawGender)
 	}
 	return name, gender, strings.TrimSpace(rawAge)
 }
@@ -1237,6 +1253,11 @@ func (s *Service) persistGeneratedTasks(ctx context.Context, req GenerateRequest
 	var anonymousPatient bool
 	if err := tx.QueryRow(ctx, `SELECT COALESCE(phone, ''), age, gender, COALESCE(extra_data->>'anonymous','false')='true' OR trim(COALESCE(name,'')) IN ('','匿名患者','匿名客户','未命名患者','未命名客户','未知患者') FROM customers WHERE tenant_id=$1 AND id=$2`, req.TenantID, req.CustomerID).Scan(&customerPhone, &patientAge, &patientGender, &anonymousPatient); err != nil {
 		return fmt.Errorf("load customer phone: %w", err)
+	}
+	// 客户档案性别可能是 male/female 等英文值：落库前统一成中文，界面/报告不再出现英文。
+	if patientGender != nil {
+		normalizedGender := normalizePatientGender(*patientGender)
+		patientGender = &normalizedGender
 	}
 
 	for index, task := range tasks {
