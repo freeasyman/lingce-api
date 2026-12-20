@@ -143,11 +143,12 @@ func (s *Store) productMetrics(ctx context.Context, startDate, endDate string) (
 	}
 
 	type unitAgg struct {
-		unit    string
-		used    float64
-		balance float64
-		granted float64
-		tenants int
+		unit        string
+		used        float64
+		balance     float64
+		granted     float64
+		tenants     int
+		usedTenants int
 	}
 	aggs := map[string]*unitAgg{}
 	getAgg := func(product, unit string) *unitAgg {
@@ -211,9 +212,7 @@ func (s *Store) productMetrics(ctx context.Context, startDate, endDate string) (
 		}
 		agg := getAgg(product, unit)
 		agg.used = used
-		if agg.tenants == 0 {
-			agg.tenants = tenants
-		}
+		agg.usedTenants = tenants
 	}
 	usageRows.Close()
 
@@ -230,7 +229,7 @@ func (s *Store) productMetrics(ctx context.Context, startDate, endDate string) (
 		}
 		productsByCode[product][unit] = &UnitSummary{
 			Unit: unit, Label: label, Used: agg.used, Balance: agg.balance,
-			Granted: agg.granted, Tenants: agg.tenants,
+			Granted: agg.granted, Tenants: agg.tenants, UsedTenants: agg.usedTenants,
 		}
 	}
 	products := make([]ProductSummary, 0, len(productsByCode))

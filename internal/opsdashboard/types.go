@@ -104,12 +104,13 @@ type ProductSummary struct {
 }
 
 type UnitSummary struct {
-	Unit    string  `json:"unit"`
-	Label   string  `json:"label"`
-	Used    float64 `json:"used"`
-	Balance float64 `json:"balance"`
-	Granted float64 `json:"granted"`
-	Tenants int     `json:"tenants"`
+	Unit        string  `json:"unit"`
+	Label       string  `json:"label"`
+	Used        float64 `json:"used"`
+	Balance     float64 `json:"balance"`
+	Granted     float64 `json:"granted"`
+	Tenants     int     `json:"tenants"`
+	UsedTenants int     `json:"used_tenants"`
 }
 
 type ProductRanking struct {
