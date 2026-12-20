@@ -7,7 +7,11 @@ import (
 )
 
 func (s *Store) costMetrics(ctx context.Context, startDate, endDate string) (*CostSummary, error) {
-	cost := &CostSummary{}
+	cost := &CostSummary{
+		ByProduct:  make([]CostProductRow, 0),
+		ByFunction: make([]CostFunctionRow, 0),
+		TopTenants: make([]CostTenantRow, 0),
+	}
 	if err := s.pool.QueryRow(ctx, `
 		SELECT COUNT(*)::int, COALESCE(SUM(total_cost), 0)::float8
 		FROM gateway_call_records
