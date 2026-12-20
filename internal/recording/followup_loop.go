@@ -317,10 +317,15 @@ type EscalationContact struct {
 	YellowSignals []string `json:"yellow_signals,omitempty"`
 	// 医助自己填的词（「+ 新信号」输入，不在字典里），用来区分“点出来的”和“打字的”。
 	SelfAddedSignals []string `json:"self_added_signals,omitempty"`
-	KeyFacts         string   `json:"key_facts"`
-	Note             string   `json:"note"`
-	ContactedAt      string   `json:"contacted_at,omitempty"`
-	CreatedByName    string   `json:"created_by_name,omitempty"`
+	// 这次联系的结果（顺利/有情况/没联系上等）与渠道、联系结果、原因。
+	Label           string `json:"label,omitempty"`
+	ExecutionResult string `json:"execution_result,omitempty"`
+	Channel         string `json:"channel,omitempty"`
+	Reason          string `json:"reason,omitempty"`
+	KeyFacts        string `json:"key_facts"`
+	Note            string `json:"note"`
+	ContactedAt     string `json:"contacted_at,omitempty"`
+	CreatedByName   string `json:"created_by_name,omitempty"`
 }
 
 type DoctorEscalationItem struct {
@@ -502,16 +507,18 @@ func (h *Handler) ListDoctorEscalations(w http.ResponseWriter, r *http.Request) 
 			dictRows.Close()
 		}
 		type contactRow struct {
-			taskID, round                  int64
-			signals, candidates, issueTags []byte
-			keyFacts, note                 string
-			contactedAt                    time.Time
-			createdByName                  string
+			taskID, round                           int64
+			signals, candidates, issueTags          []byte
+			keyFacts, note                          string
+			contactedAt                             time.Time
+			createdByName                           string
+			label, executionResult, channel, reason string
 		}
 		contactMap := map[string]contactRow{}
 		contactRows, contactErr := h.service.store.pool.Query(r.Context(), `
 			SELECT c.task_id, c.round, c.signals, c.candidate_signals, c.issue_tags, c.key_facts, c.note, c.contacted_at,
-			       COALESCE(NULLIF(emp.full_name, ''), COALESCE(emp.name, ''), '')
+			       COALESCE(NULLIF(emp.full_name, ''), COALESCE(emp.name, ''), ''),
+			       COALESCE(c.label, ''), COALESCE(c.execution_result, ''), COALESCE(c.channel, ''), COALESCE(c.reason, '')
 			FROM followup_task_contacts c
 			LEFT JOIN employees emp ON emp.id = c.created_by AND emp.tenant_id = c.tenant_id
 			WHERE c.tenant_id = $1 AND c.task_id = ANY($2)
@@ -519,7 +526,7 @@ func (h *Handler) ListDoctorEscalations(w http.ResponseWriter, r *http.Request) 
 		if contactErr == nil {
 			for contactRows.Next() {
 				var row contactRow
-				if scanErr := contactRows.Scan(&row.taskID, &row.round, &row.signals, &row.candidates, &row.issueTags, &row.keyFacts, &row.note, &row.contactedAt, &row.createdByName); scanErr != nil {
+				if scanErr := contactRows.Scan(&row.taskID, &row.round, &row.signals, &row.candidates, &row.issueTags, &row.keyFacts, &row.note, &row.contactedAt, &row.createdByName, &row.label, &row.executionResult, &row.channel, &row.reason); scanErr != nil {
 					break
 				}
 				contactMap[fmt.Sprintf("%d|%d", row.taskID, row.round)] = row
@@ -531,7 +538,12 @@ func (h *Handler) ListDoctorEscalations(w http.ResponseWriter, r *http.Request) 
 			if !ok {
 				continue
 			}
-			contact := &EscalationContact{Round: int(row.round), KeyFacts: row.keyFacts, Note: row.note, ContactedAt: followupTime(row.contactedAt), CreatedByName: row.createdByName}
+			contact := &EscalationContact{Round: int(row.round), KeyFacts: row.keyFacts, Note: row.note, ContactedAt: followupTime(row.contactedAt), CreatedByName: row.createdByName, ExecutionResult: row.executionResult, Channel: row.channel, Reason: row.reason}
+			if label, ok := followupContactLabels[row.label]; ok {
+				contact.Label = label
+			} else {
+				contact.Label = row.label
+			}
 			var signalCodes, candidateLabels, issueCodes []string
 			_ = json.Unmarshal(row.signals, &signalCodes)
 			_ = json.Unmarshal(row.candidates, &candidateLabels)
