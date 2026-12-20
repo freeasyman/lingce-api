@@ -1370,6 +1370,9 @@ func (s *Service) persistGeneratedTasks(ctx context.Context, req GenerateRequest
 		`, req.TenantID, req.RecordingID); err != nil {
 			return fmt.Errorf("bind followup doctor: %w", err)
 		}
+		if err := applyVisitSnapshotFromAnalysis(ctx, tx, req.TenantID, req.RecordingID); err != nil {
+			return fmt.Errorf("apply visit snapshot: %w", err)
+		}
 		if err := deleteLegacyPendingWorkerTasks(ctx, tx, req.TenantID, req.RecordingID); err != nil {
 			return err
 		}
@@ -1778,4 +1781,59 @@ func (s *Service) writeLLMLog(req GenerateRequest, systemPrompt, userPrompt stri
 		return fmt.Errorf("write followup llm log: %w", err)
 	}
 	return nil
+}
+
+// applyVisitSnapshotFromAnalysis 把分析结果里的病历字段（诊断/治疗计划/医嘱/用药）写进任务快照，
+// 供医生页「当时的情况」显示；没有 work_record 或字段缺失就留空，不编造。
+func applyVisitSnapshotFromAnalysis(ctx context.Context, tx pgx.Tx, tenantID, recordingID int64) error {
+	var raw []byte
+	err := tx.QueryRow(ctx, `
+		SELECT result_data::jsonb->'work_record'->'fields'
+		FROM recording_analysis_results
+		WHERE tenant_id = $1 AND recording_id = $2 AND prompt_code = 'doctor_patient_supporting_details_v1'
+		  AND (result_data::jsonb ? 'work_record')
+		ORDER BY id DESC LIMIT 1
+	`, tenantID, recordingID).Scan(&raw)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		return err
+	}
+	var fields []struct {
+		Key   string `json:"key"`
+		Value string `json:"value"`
+	}
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return nil
+	}
+	pick := func(keys ...string) string {
+		for _, key := range keys {
+			for _, field := range fields {
+				if field.Key == key {
+					if value := strings.TrimSpace(field.Value); value != "" {
+						return value
+					}
+				}
+			}
+		}
+		return ""
+	}
+	diagnosis := pick("diagnosis")
+	treatment := pick("treatment_plan")
+	orders := pick("medical_orders")
+	meds := pick("medications", "prescription", "用药")
+	if diagnosis == "" && treatment == "" && orders == "" && meds == "" {
+		return nil
+	}
+	_, err = tx.Exec(ctx, `
+		UPDATE recording_tasks SET
+			diagnosis = COALESCE(NULLIF(diagnosis, ''), $3),
+			treatment_summary = COALESCE(NULLIF(treatment_summary, ''), $4),
+			doctor_orders = COALESCE(NULLIF(doctor_orders, ''), $5),
+			medications = COALESCE(NULLIF(medications, ''), $6),
+			updated_at = NOW()
+		WHERE tenant_id = $1 AND recording_id = $2 AND source_type IN ('follow_up', 'followup')
+	`, tenantID, recordingID, diagnosis, treatment, orders, meds)
+	return err
 }
