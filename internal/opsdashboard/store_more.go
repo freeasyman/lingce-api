@@ -149,6 +149,7 @@ func (s *Store) productMetrics(ctx context.Context, startDate, endDate string) (
 		granted     float64
 		tenants     int
 		usedTenants int
+		legacy      bool
 	}
 	aggs := map[string]*unitAgg{}
 	getAgg := func(product, unit string) *unitAgg {
@@ -159,6 +160,37 @@ func (s *Store) productMetrics(ctx context.Context, startDate, endDate string) (
 		agg := &unitAgg{unit: unit}
 		aggs[key] = agg
 		return agg
+	}
+
+	// Current catalog units are the units customers can be provisioned with.
+	// Anything only present in an older catalog version is legacy usage and must
+	// not be shown as a current quota alongside a zero balance.
+	catalogLegacy := map[string]bool{}
+	catalogRows, err := s.pool.Query(ctx, `
+		SELECT DISTINCT ON (product_code, unit) product_code, unit, price_model
+		FROM product_catalog_units
+		ORDER BY product_code, unit,
+		         CASE WHEN price_model = 'legacy' THEN 1 ELSE 0 END,
+		         price_version DESC
+	`)
+	if err != nil {
+		return nil, nil, 0, 0, fmt.Errorf("catalog units: %w", err)
+	}
+	for catalogRows.Next() {
+		var product, unit, priceModel string
+		if err := catalogRows.Scan(&product, &unit, &priceModel); err != nil {
+			catalogRows.Close()
+			return nil, nil, 0, 0, err
+		}
+		catalogLegacy[product+"|"+unit] = priceModel == "legacy"
+	}
+	catalogRows.Close()
+	isLegacy := func(product, unit string) bool {
+		legacy, ok := catalogLegacy[product+"|"+unit]
+		if !ok {
+			return true
+		}
+		return legacy
 	}
 
 	balanceRows, err := s.pool.Query(ctx, `
@@ -183,6 +215,7 @@ func (s *Store) productMetrics(ctx context.Context, startDate, endDate string) (
 		agg.balance = balance
 		agg.granted = granted
 		agg.tenants = tenants
+		agg.legacy = isLegacy(product, unit)
 	}
 	balanceRows.Close()
 
@@ -213,6 +246,7 @@ func (s *Store) productMetrics(ctx context.Context, startDate, endDate string) (
 		agg := getAgg(product, unit)
 		agg.used = used
 		agg.usedTenants = tenants
+		agg.legacy = isLegacy(product, unit)
 	}
 	usageRows.Close()
 
@@ -230,6 +264,7 @@ func (s *Store) productMetrics(ctx context.Context, startDate, endDate string) (
 		productsByCode[product][unit] = &UnitSummary{
 			Unit: unit, Label: label, Used: agg.used, Balance: agg.balance,
 			Granted: agg.granted, Tenants: agg.tenants, UsedTenants: agg.usedTenants,
+			Legacy: agg.legacy,
 		}
 	}
 	products := make([]ProductSummary, 0, len(productsByCode))
@@ -298,7 +333,8 @@ func (s *Store) productMetrics(ctx context.Context, startDate, endDate string) (
 		}
 		rankings = append(rankings, ProductRanking{
 			ProductCode: meta.productCode, ProductName: nameFor(meta.productCode),
-			Unit: meta.unit, UnitLabel: label, Top: top, Bottom: bottom,
+			Unit: meta.unit, UnitLabel: label, Legacy: isLegacy(meta.productCode, meta.unit),
+			Top: top, Bottom: bottom,
 		})
 	}
 	sort.Slice(rankings, func(i, j int) bool {

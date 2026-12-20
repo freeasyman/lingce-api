@@ -111,6 +111,7 @@ type UnitSummary struct {
 	Granted     float64 `json:"granted"`
 	Tenants     int     `json:"tenants"`
 	UsedTenants int     `json:"used_tenants"`
+	Legacy      bool    `json:"legacy"`
 }
 
 type ProductRanking struct {
@@ -118,6 +119,7 @@ type ProductRanking struct {
 	ProductName string        `json:"product_name"`
 	Unit        string        `json:"unit"`
 	UnitLabel   string        `json:"unit_label"`
+	Legacy      bool          `json:"legacy"`
 	Top         []TenantUsage `json:"top"`
 	Bottom      []TenantUsage `json:"bottom"`
 }
