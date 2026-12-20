@@ -26,11 +26,13 @@ type IncompletePatient struct {
 	SourceDetail  string     `json:"source_detail"`
 	DoctorName    string     `json:"doctor_name"`
 	RecordedAt    *time.Time `json:"recorded_at,omitempty"`
-	CreatedAt     time.Time  `json:"created_at"`
+	// DueAt：这条随访任务的应联系日；已过即为待补全逾期（补全前就应提醒）。
+	DueAt     *time.Time `json:"due_at,omitempty"`
+	CreatedAt time.Time  `json:"created_at"`
 }
 
 func (s *Store) ListIncompletePatients(ctx context.Context, tenants []int64, viewerID *int64) ([]IncompletePatient, error) {
-	query := `SELECT rt.id,rt.tenant_id,COALESCE(rt.customer_name,''),COALESCE(rt.customer_phone,''),rt.anonymous_patient,rt.patient_age,rt.patient_gender,COALESCE(rt.title,''),COALESCE(rt.background,''),COALESCE(rt.evidence,''),COALESCE(rt.phone_script,''),COALESCE(rt.wechat_content,''),COALESCE(rt.contact_method,''),COALESCE(rt.source_type,''),COALESCE(rt.source_detail,''),COALESCE(e.full_name,e.name,''),COALESCE(r.recorded_at,r.created_at),rt.created_at FROM recording_tasks rt LEFT JOIN recordings r ON r.id=rt.recording_id AND r.tenant_id=rt.tenant_id LEFT JOIN employees e ON e.id=r.employee_id WHERE rt.tenant_id=ANY($1) AND rt.source_type IN ('follow_up','followup') AND (rt.anonymous_patient=true OR NULLIF(trim(rt.customer_name),'') IS NULL) AND COALESCE(rt.execution_status, rt.status) NOT IN ('completed','cancelled')`
+	query := `SELECT rt.id,rt.tenant_id,COALESCE(rt.customer_name,''),COALESCE(rt.customer_phone,''),rt.anonymous_patient,rt.patient_age,rt.patient_gender,COALESCE(rt.title,''),COALESCE(rt.background,''),COALESCE(rt.evidence,''),COALESCE(rt.phone_script,''),COALESCE(rt.wechat_content,''),COALESCE(rt.contact_method,''),COALESCE(rt.source_type,''),COALESCE(rt.source_detail,''),COALESCE(e.full_name,e.name,''),COALESCE(r.recorded_at,r.created_at),rt.created_at,rt.due_at FROM recording_tasks rt LEFT JOIN recordings r ON r.id=rt.recording_id AND r.tenant_id=rt.tenant_id LEFT JOIN employees e ON e.id=r.employee_id WHERE rt.tenant_id=ANY($1) AND rt.source_type IN ('follow_up','followup') AND (rt.anonymous_patient=true OR NULLIF(trim(rt.customer_name),'') IS NULL) AND COALESCE(rt.execution_status, rt.status) NOT IN ('completed','cancelled')`
 	args := []any{tenants}
 	if viewerID != nil {
 		query += ` AND (rt.assigned_to=$2 OR EXISTS (SELECT 1 FROM recordings vr JOIN followup_data_scopes vs ON vs.tenant_id=rt.tenant_id AND vs.target_employee_id=vr.employee_id AND vs.viewer_employee_id=$2 WHERE vr.id=rt.recording_id))`
@@ -45,7 +47,7 @@ func (s *Store) ListIncompletePatients(ctx context.Context, tenants []int64, vie
 	out := []IncompletePatient{}
 	for rows.Next() {
 		var v IncompletePatient
-		if err := rows.Scan(&v.ID, &v.TenantID, &v.Name, &v.Phone, &v.Anonymous, &v.Age, &v.Gender, &v.Title, &v.Background, &v.Evidence, &v.PhoneScript, &v.WechatContent, &v.ContactMethod, &v.SourceType, &v.SourceDetail, &v.DoctorName, &v.RecordedAt, &v.CreatedAt); err != nil {
+		if err := rows.Scan(&v.ID, &v.TenantID, &v.Name, &v.Phone, &v.Anonymous, &v.Age, &v.Gender, &v.Title, &v.Background, &v.Evidence, &v.PhoneScript, &v.WechatContent, &v.ContactMethod, &v.SourceType, &v.SourceDetail, &v.DoctorName, &v.RecordedAt, &v.CreatedAt, &v.DueAt); err != nil {
 			return nil, err
 		}
 		out = append(out, v)

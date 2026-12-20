@@ -2931,9 +2931,9 @@ func (s *Store) GetTaskStats(ctx context.Context, tenantID int64, tenantIDs []in
 	if followupOnly {
 		// 随访中心统计只包含随访来源任务，避免混入旧分析链路或人工任务。
 		conditions = append(conditions, "t.source_type IN ('follow_up', 'followup')")
-		// 统计必须与随访列表的可执行任务口径一致：匿名或缺少姓名/电话的任务
-		// 进入待补全区域，不计入顶部任务数量。
-		conditions = append(conditions, "t.anonymous_patient = false AND NULLIF(trim(t.customer_name), '') IS NOT NULL AND NULLIF(trim(t.customer_phone), '') IS NOT NULL")
+		// 口径与随访任务列表一致：匿名或缺少姓名的进入待补全区域，不计入顶部任务数量；
+		// 仅缺电话的任务仍在列表里（可在任务内补全）。
+		conditions = append(conditions, "t.anonymous_patient = false AND NULLIF(trim(t.customer_name), '') IS NOT NULL")
 	}
 
 	if assignedTo != nil {
@@ -3091,7 +3091,14 @@ func (s *Store) GetTaskStats(ctx context.Context, tenantID int64, tenantIDs []in
 	if categoryErr != nil {
 		return nil, categoryErr
 	}
-	if err := s.pool.QueryRow(ctx, fmt.Sprintf(`SELECT COUNT(*) FROM recording_tasks t WHERE %s AND t.anonymous_patient=true`, whereClause), args...).Scan(&stats.AnonymousTasks); err != nil {
+	anonymousWhere := whereClause + " AND t.anonymous_patient=true"
+	if followupOnly {
+		// 待补全口径：匿名或缺少姓名，且未完成/未取消（与「待补全患者」列表一致）。
+		anonymousWhere = strings.Replace(whereClause,
+			"t.anonymous_patient = false AND NULLIF(trim(t.customer_name), '') IS NOT NULL",
+			"(t.anonymous_patient = true OR NULLIF(trim(t.customer_name), '') IS NULL) AND COALESCE(t.status, '') NOT IN ('completed', 'cancelled')", 1)
+	}
+	if err := s.pool.QueryRow(ctx, fmt.Sprintf(`SELECT COUNT(*) FROM recording_tasks t WHERE %s`, anonymousWhere), args...).Scan(&stats.AnonymousTasks); err != nil {
 		return nil, err
 	}
 	if err := s.pool.QueryRow(ctx, fmt.Sprintf(`SELECT COUNT(*) FROM recording_tasks t WHERE %s AND t.escalation_status='pending'`, whereClause), args...).Scan(&stats.PendingEscalations); err != nil {
