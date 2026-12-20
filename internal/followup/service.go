@@ -795,6 +795,7 @@ type generatedTasksPayload struct {
 type generatedTask struct {
 	Category        string   `json:"category"`
 	IntentCode      string   `json:"intent_code"`
+	SignalSubset    []string `json:"signal_subset"`
 	PhoneScript     string   `json:"phone_script"`
 	WechatContent   string   `json:"wechat_content"`
 	TimeBasis       string   `json:"time_basis"`
@@ -1190,6 +1191,24 @@ func (s *Service) persistGeneratedTasks(ctx context.Context, req GenerateRequest
 	if err := tx.QueryRow(ctx, `SELECT id FROM customers WHERE tenant_id=$1 AND id=$2 FOR UPDATE`, req.TenantID, req.CustomerID).Scan(&lockedCustomerID); err != nil {
 		return fmt.Errorf("lock followup patient: %w", err)
 	}
+	// 信号字典（平台内置 + 本机构）用于校验模型圈定的 signal_subset。
+	validSignals := map[string]bool{}
+	signalRows, err := tx.Query(ctx, `SELECT code FROM followup_dictionaries WHERE kind='risk_signal' AND active AND tenant_id IN (0, $1)`, req.TenantID)
+	if err != nil {
+		return fmt.Errorf("load signal dictionary: %w", err)
+	}
+	for signalRows.Next() {
+		var code string
+		if err := signalRows.Scan(&code); err != nil {
+			signalRows.Close()
+			return err
+		}
+		validSignals[code] = true
+	}
+	signalRows.Close()
+	if err := signalRows.Err(); err != nil {
+		return err
+	}
 
 	if len(tasks) > 0 {
 		if err := deletePendingFollowupTasks(ctx, tx, req.TenantID, req.RecordingID); err != nil {
@@ -1308,8 +1327,22 @@ func (s *Service) persistGeneratedTasks(ctx context.Context, req GenerateRequest
 		if !isKnownGeneratedIntent(intentCode) {
 			intentCode = inferGeneratedIntent(strings.TrimSpace(task.Title), purpose)
 		}
+		subset := make([]string, 0, len(task.SignalSubset))
+		seenSignal := map[string]bool{}
+		for _, raw := range task.SignalSubset {
+			code := strings.TrimSpace(raw)
+			if code == "" || code == "none" || seenSignal[code] || !validSignals[code] {
+				continue
+			}
+			seenSignal[code] = true
+			subset = append(subset, code)
+			if len(subset) >= 12 {
+				break
+			}
+		}
+		subsetJSON, _ := json.Marshal(subset)
 		if err == nil {
-			_, err = tx.Exec(ctx, `UPDATE recording_tasks SET task_category=$1, intent_code=COALESCE(NULLIF(intent_code,''),$2) WHERE tenant_id=$3 AND recording_id=$4 AND title=$5 AND id=(SELECT MAX(id) FROM recording_tasks WHERE tenant_id=$3 AND recording_id=$4 AND title=$5)`, category, intentCode, req.TenantID, req.RecordingID, strings.TrimSpace(task.Title))
+			_, err = tx.Exec(ctx, `UPDATE recording_tasks SET task_category=$1, intent_code=COALESCE(NULLIF(intent_code,''),$2), signal_subset=$6::jsonb WHERE tenant_id=$3 AND recording_id=$4 AND title=$5 AND id=(SELECT MAX(id) FROM recording_tasks WHERE tenant_id=$3 AND recording_id=$4 AND title=$5)`, category, intentCode, req.TenantID, req.RecordingID, strings.TrimSpace(task.Title), string(subsetJSON))
 		}
 		if err != nil {
 			return fmt.Errorf("insert generated task %d: %w", index, err)
