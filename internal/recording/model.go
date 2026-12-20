@@ -181,6 +181,8 @@ type RecordingTask struct {
 	LastContactRound      int        `json:"last_contact_round"`
 	LastEscalationRound   int        `json:"last_escalation_round"`
 	ReopenedFromRound     *int       `json:"reopened_from_round,omitempty"`
+	IntentCode            *string    `json:"intent_code,omitempty"`
+	SignalSubset          []string   `json:"signal_subset,omitempty"`
 	CreatedAt             time.Time  `json:"created_at"`
 	UpdatedAt             time.Time  `json:"updated_at"`
 }

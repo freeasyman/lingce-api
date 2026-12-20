@@ -11044,9 +11044,9 @@ func toTaskResponse(t *RecordingTask) *TaskResponse {
 		ReturnReason: t.ReturnReason,
 		Diagnosis:    t.Diagnosis, TreatmentSummary: t.TreatmentSummary, DoctorOrders: t.DoctorOrders, Medications: t.Medications,
 		DoctorEmployeeID: t.DoctorEmployeeID, LastContactRound: t.LastContactRound, LastEscalationRound: t.LastEscalationRound,
-		ReopenedFromRound: t.ReopenedFromRound,
-		CreatedAt:    t.CreatedAt.Format("2006-01-02T15:04:05Z07:00"),
-		UpdatedAt:    t.UpdatedAt.Format("2006-01-02T15:04:05Z07:00"),
+		ReopenedFromRound: t.ReopenedFromRound, IntentCode: t.IntentCode, SignalSubset: t.SignalSubset,
+		CreatedAt: t.CreatedAt.Format("2006-01-02T15:04:05Z07:00"),
+		UpdatedAt: t.UpdatedAt.Format("2006-01-02T15:04:05Z07:00"),
 	}
 	if t.VisitAt != nil {
 		formatted := hospitalLocalDueTime(*t.VisitAt).Format("2006-01-02T15:04:05+08:00")

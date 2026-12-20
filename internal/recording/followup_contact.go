@@ -10,23 +10,34 @@ import (
 )
 
 // appendFollowupContact 在完成一次联系的同一事务里：
-//  1. 记一条联系记录（第 N 次）；2. 若任务属于医生交办后的重开，则办结上一轮升级；
-//  3. 红/黄信号创建新一轮升级（轮次 = 本次联系轮次）。
+//  1. 记一条联系记录（第 N 次）——含意图 / 结果 / 原因枚举与达成判定；
+//  2. 若任务属于医生交办后的重开，则办结上一轮升级；
+//  3. 按风险信号级别（字典）+ 结果枚举（需医生）决定是否升级，红/黄创建新一轮升级。
+//
+// 枚举约定（界面不得写死选项）：
+//   - result_code 必须属于任务意图（task.intent_code），outcome 由结果枚举决定（reached/not_reached/escalate/unknown）；
+//   - reason_code 可空，必须命中通用或本意图的原因枚举；
+//   - signals 命中风险信号枚举，级别 red → 需升级，yellow → 提醒留意；
+//   - 兼容旧的快捷动作（改期 / 已办结）与旧调用：没有 result_code 时按 label 归属 outcome。
 func (s *Store) appendFollowupContact(ctx context.Context, tx pgx.Tx, taskID, actorID int64, req CompleteTaskRequest) error {
 	var tenantID int64
 	var sourceType string
 	var contactMethod *string
 	var lastRound int
 	var reopenedFrom *int
+	var intentCode string
 	if err := tx.QueryRow(ctx, `
 		SELECT tenant_id, COALESCE(source_type, ''), contact_method,
-		       COALESCE(last_contact_round, 0), reopened_from_round
+		       COALESCE(last_contact_round, 0), reopened_from_round, COALESCE(intent_code, '')
 		FROM recording_tasks WHERE id = $1 FOR UPDATE
-	`, taskID).Scan(&tenantID, &sourceType, &contactMethod, &lastRound, &reopenedFrom); err != nil {
-		return err
+	`, taskID).Scan(&tenantID, &sourceType, &contactMethod, &lastRound, &reopenedFrom, &intentCode); err != nil {
+		return fmt.Errorf("followup lock task: %w", err)
 	}
 	if sourceType != "follow_up" && sourceType != "followup" {
 		return nil
+	}
+	if intentCode == "" {
+		intentCode = "other"
 	}
 
 	execResult := ""
@@ -37,14 +48,75 @@ func (s *Store) appendFollowupContact(ctx context.Context, tx pgx.Tx, taskID, ac
 	if req.Label != nil {
 		label = strings.TrimSpace(*req.Label)
 	}
-	if label == "" {
-		switch execResult {
-		case "connected":
+	resultCode := ""
+	if req.ResultCode != nil {
+		resultCode = strings.TrimSpace(*req.ResultCode)
+	}
+	reasonCode := ""
+	if req.ReasonCode != nil {
+		reasonCode = strings.TrimSpace(*req.ReasonCode)
+	}
+
+	// 结果枚举 → 达成判定 → 联系主标签（用于列表/医生页的通用展示）。
+	outcome := ""
+	if resultCode != "" {
+		if err := tx.QueryRow(ctx, `
+			SELECT outcome FROM followup_dictionaries
+			WHERE kind = 'result' AND code = $3 AND intent_code = $2 AND active AND tenant_id IN (0, $1)
+			ORDER BY tenant_id DESC LIMIT 1
+		`, tenantID, intentCode, resultCode).Scan(&outcome); err != nil {
+			return fmt.Errorf("无效的结果选项")
+		}
+		switch outcome {
+		case "reached":
 			label = "smooth"
-		case "no_answer":
+		case "unknown":
 			label = "unreachable"
+		default:
+			label = "issue"
+		}
+		if reasonCode != "" {
+			var exists bool
+			if err := tx.QueryRow(ctx, `
+				SELECT EXISTS(
+					SELECT 1 FROM followup_dictionaries
+					WHERE kind = 'reason' AND code = $3 AND active AND tenant_id IN (0, $1) AND intent_code IN ('', $2)
+				)
+			`, tenantID, intentCode, reasonCode).Scan(&exists); err != nil {
+				return err
+			}
+			if !exists {
+				return fmt.Errorf("无效的原因选项")
+			}
+		}
+	} else {
+		// 兼容旧调用 / 快捷动作：没有结果枚举时按 label 归属 outcome。
+		if label == "" {
+			switch execResult {
+			case "connected":
+				label = "smooth"
+				outcome = "reached"
+			case "no_answer":
+				label = "unreachable"
+				outcome = "unknown"
+			}
+		}
+		switch label {
+		case "smooth", "closed", "rescheduled", "recontacted":
+			if outcome == "" {
+				outcome = "reached"
+			}
+		case "issue":
+			if outcome == "" {
+				outcome = "not_reached"
+			}
+		case "unreachable":
+			if outcome == "" {
+				outcome = "unknown"
+			}
 		}
 	}
+
 	round := lastRound + 1
 
 	signals := req.Signals
@@ -72,11 +144,102 @@ func (s *Store) appendFollowupContact(ctx context.Context, tx pgx.Tx, taskID, ac
 		note = strings.TrimSpace(*req.Note)
 	}
 
+	// 候选信号（「+ 新信号」）：字典外名称，默认红级；去重、限长、最多 10 条。
+	candidates := []string{}
+	for _, raw := range req.CandidateSignals {
+		label := strings.TrimSpace(raw)
+		if label == "" {
+			continue
+		}
+		if len([]rune(label)) > 32 {
+			return fmt.Errorf("候选信号名称过长")
+		}
+		duplicate := false
+		for _, existing := range candidates {
+			if existing == label {
+				duplicate = true
+				break
+			}
+		}
+		if !duplicate {
+			candidates = append(candidates, label)
+		}
+		if len(candidates) >= 10 {
+			break
+		}
+	}
+	candidatesJSON, _ := json.Marshal(candidates)
+
+	// 风险信号按字典级别判定（red → 需升级；yellow → 提醒留意）。
+	severity := ""
+	if req.Severity != nil {
+		severity = strings.TrimSpace(*req.Severity)
+	}
+	if len(signals) > 0 {
+		levels := map[string]string{}
+		rows, err := tx.Query(ctx, `
+			SELECT code, level FROM followup_dictionaries
+			WHERE kind = 'risk_signal' AND active AND tenant_id IN (0, $1)
+			ORDER BY tenant_id ASC
+		`, tenantID)
+		if err != nil {
+			return fmt.Errorf("followup load risk signals: %w", err)
+		}
+		for rows.Next() {
+			var code, level string
+			if err := rows.Scan(&code, &level); err != nil {
+				rows.Close()
+				return err
+			}
+			levels[code] = level
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		hasRed, hasYellow := false, false
+		for _, signal := range signals {
+			level, ok := levels[signal]
+			if !ok {
+				return fmt.Errorf("无效的风险信号：%s", signal)
+			}
+			if level == "red" {
+				hasRed = true
+			}
+			if level == "yellow" {
+				hasYellow = true
+			}
+		}
+		if hasRed {
+			severity = "red"
+		} else if hasYellow && severity == "" {
+			severity = "yellow"
+		}
+	}
+	// 结果枚举的"需医生"（需医生解读 / 需医生解释）自动进入医生待办。
+	if outcome == "escalate" && severity == "" {
+		severity = "yellow"
+	}
+	// 候选信号默认按红色处理（宁升级勿漏；评审后可在字典里降级）。
+	if len(candidates) > 0 {
+		severity = "red"
+	}
+
 	if _, err := tx.Exec(ctx, `
-		INSERT INTO followup_task_contacts(tenant_id, task_id, round, label, execution_result, signals, issue_tags, key_facts, reason, note, channel, contacted_at, created_by)
-		VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8, $9, $10, $11, NOW(), $12)
-	`, tenantID, taskID, round, label, execResult, string(signalsJSON), string(tagsJSON), keyFacts, reason, note, channel, actorID); err != nil {
+		INSERT INTO followup_task_contacts(tenant_id, task_id, round, label, execution_result, signals, candidate_signals, issue_tags, key_facts, reason, note, result_code, reason_code, outcome, channel, contacted_at, created_by)
+		VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8::jsonb, $9, $10, $11, $12, $13, $14, $15, NOW(), $16)
+	`, tenantID, taskID, round, label, execResult, string(signalsJSON), string(candidatesJSON), string(tagsJSON), keyFacts, reason, note, resultCode, reasonCode, outcome, channel, actorID); err != nil {
 		return fmt.Errorf("followup insert contact: %w", err)
+	}
+	// 候选信号进本机构候选池（同机构同名沿用已有记录与审核状态）。
+	for _, candidateLabel := range candidates {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO followup_signal_candidates(tenant_id, label, status, level, source_task_id, created_by, created_at, updated_at)
+			VALUES ($1, $2, 'pending', 'red', $3, $4, NOW(), NOW())
+			ON CONFLICT (tenant_id, label) DO NOTHING
+		`, tenantID, candidateLabel, taskID, actorID); err != nil {
+			return fmt.Errorf("followup save signal candidate: %w", err)
+		}
 	}
 	if _, err := tx.Exec(ctx, `UPDATE recording_tasks SET last_contact_round = $2, updated_at = NOW() WHERE id = $1`, taskID, round); err != nil {
 		return err
@@ -106,10 +269,6 @@ func (s *Store) appendFollowupContact(ctx context.Context, tx pgx.Tx, taskID, ac
 		}
 	}
 
-	severity := ""
-	if req.Severity != nil {
-		severity = strings.TrimSpace(*req.Severity)
-	}
 	if severity == "red" || severity == "yellow" {
 		report := ""
 		if req.DoctorEscalation != nil {

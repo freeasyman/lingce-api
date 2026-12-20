@@ -2727,7 +2727,7 @@ func (s *Store) GetTaskByID(ctx context.Context, id int64, followupOnly bool) (*
 		       rt.returned_at, rt.returned_by, rt.return_reason,
 		       rt.reopened_from_round, rt.last_contact_round, rt.last_escalation_round,
 		       COALESCE(rt.visit_at, visit_recording.recorded_at) AS visit_at,
-		       rt.diagnosis, rt.treatment_summary, rt.doctor_orders, rt.medications, rt.doctor_employee_id,
+		       rt.diagnosis, rt.treatment_summary, rt.doctor_orders, rt.medications, rt.doctor_employee_id, rt.intent_code, rt.signal_subset,
 		       rt.created_at, rt.updated_at
 		FROM recording_tasks rt
 		LEFT JOIN customers c ON c.id = rt.customer_id AND c.tenant_id = rt.tenant_id
@@ -2748,13 +2748,14 @@ func (s *Store) GetTaskByID(ctx context.Context, id int64, followupOnly bool) (*
 	`
 
 	var t RecordingTask
+	var signalSubsetJSON []byte
 	err := s.pool.QueryRow(ctx, query, id).Scan(
 		&t.ID, &t.TenantID, &t.RecordingID, &t.TaskType, &t.Title, &t.Description,
 		&t.CustomerName, &t.RecordingCustomerName, &t.CustomerPhone, &t.Priority, &t.Script, &t.ContactReason, &t.Background, &t.Evidence, &t.ContactMethod, &t.DoctorName, &t.DepartmentName, &t.TaskCategory, &t.AnonymousPatient, &t.PatientAge, &t.PatientGender, &t.PhoneScript, &t.WechatContent, &t.ExecutionResult, &t.ExecutionDifficulty, &t.DoctorEscalation, &t.EscalationStatus, &t.EscalationResolution, &t.NextContactAt, &t.PatientReplied, &t.RevisitAttended, &t.IssueResolved, &t.PatientUnderstanding, &t.TimeBasis, &t.QuestionFocus, &t.EscalationHint, &t.RiskLevel, &t.RiskNotes, &t.ComplianceNotes, &t.SourceType, &t.SourceDetail,
 		&t.AssignedTo, &t.AssignedBy, &t.AssignmentStatus, &t.ExecutionStatus, &t.Status, &t.DueDate, &t.CompletedAt,
 		&t.CompletedBy, &t.CancelledAt, &t.CancelReason, &t.ReturnedAt, &t.ReturnedBy, &t.ReturnReason,
 		&t.ReopenedFromRound, &t.LastContactRound, &t.LastEscalationRound, &t.VisitAt,
-		&t.Diagnosis, &t.TreatmentSummary, &t.DoctorOrders, &t.Medications, &t.DoctorEmployeeID,
+		&t.Diagnosis, &t.TreatmentSummary, &t.DoctorOrders, &t.Medications, &t.DoctorEmployeeID, &t.IntentCode, &signalSubsetJSON,
 		&t.CreatedAt, &t.UpdatedAt,
 	)
 
@@ -2763,6 +2764,9 @@ func (s *Store) GetTaskByID(ctx context.Context, id int64, followupOnly bool) (*
 	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to query task: %w", err)
+	}
+	if len(signalSubsetJSON) > 0 {
+		_ = json.Unmarshal(signalSubsetJSON, &t.SignalSubset)
 	}
 
 	return &t, nil

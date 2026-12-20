@@ -18,19 +18,23 @@ import (
 
 // TaskContact 是一次联系记录（followup_task_contacts 一行）。
 type TaskContact struct {
-	ID              int64    `json:"id"`
-	Round           int      `json:"round"`
-	Label           string   `json:"label"`
-	ExecutionResult string   `json:"execution_result"`
-	Signals         []string `json:"signals"`
-	IssueTags       []string `json:"issue_tags"`
-	KeyFacts        string   `json:"key_facts"`
-	Reason          string   `json:"reason"`
-	Note            string   `json:"note"`
-	Channel         string   `json:"channel"`
-	ContactedAt     string   `json:"contacted_at"`
-	CreatedBy       int64    `json:"created_by"`
-	CreatedByName   string   `json:"created_by_name,omitempty"`
+	ID               int64    `json:"id"`
+	Round            int      `json:"round"`
+	Label            string   `json:"label"`
+	ExecutionResult  string   `json:"execution_result"`
+	Signals          []string `json:"signals"`
+	CandidateSignals []string `json:"candidate_signals,omitempty"`
+	IssueTags        []string `json:"issue_tags"`
+	KeyFacts         string   `json:"key_facts"`
+	Reason           string   `json:"reason"`
+	Note             string   `json:"note"`
+	ResultCode       string   `json:"result_code"`
+	ReasonCode       string   `json:"reason_code"`
+	Outcome          string   `json:"outcome"`
+	Channel          string   `json:"channel"`
+	ContactedAt      string   `json:"contacted_at"`
+	CreatedBy        int64    `json:"created_by"`
+	CreatedByName    string   `json:"created_by_name,omitempty"`
 }
 
 // TaskEscalation 是一轮升级医生（followup_task_escalations 一行）。
@@ -101,8 +105,8 @@ func (s *Service) enrichFollowupTask(ctx context.Context, task *TaskResponse) er
 
 func (s *Service) loadTaskContacts(ctx context.Context, tenantID, taskID int64) ([]TaskContact, error) {
 	rows, err := s.store.pool.Query(ctx, `
-		SELECT c.id, c.round, c.label, c.execution_result, c.signals, c.issue_tags, c.key_facts, c.reason, c.note,
-		       c.channel, c.contacted_at, c.created_by,
+		SELECT c.id, c.round, c.label, c.execution_result, c.signals, c.candidate_signals, c.issue_tags, c.key_facts, c.reason, c.note,
+		       c.result_code, c.reason_code, c.outcome, c.channel, c.contacted_at, c.created_by,
 		       COALESCE(NULLIF(e.full_name, ''), COALESCE(e.name, ''), '')
 		FROM followup_task_contacts c
 		LEFT JOIN employees e ON e.id = c.created_by AND e.tenant_id = c.tenant_id
@@ -116,15 +120,17 @@ func (s *Service) loadTaskContacts(ctx context.Context, tenantID, taskID int64) 
 	items := []TaskContact{}
 	for rows.Next() {
 		var item TaskContact
-		var signalsJSON, tagsJSON []byte
+		var signalsJSON, candidatesJSON, tagsJSON []byte
 		var contactedAt time.Time
-		if err := rows.Scan(&item.ID, &item.Round, &item.Label, &item.ExecutionResult, &signalsJSON, &tagsJSON,
-			&item.KeyFacts, &item.Reason, &item.Note, &item.Channel, &contactedAt, &item.CreatedBy, &item.CreatedByName); err != nil {
+		if err := rows.Scan(&item.ID, &item.Round, &item.Label, &item.ExecutionResult, &signalsJSON, &candidatesJSON, &tagsJSON,
+			&item.KeyFacts, &item.Reason, &item.Note, &item.ResultCode, &item.ReasonCode, &item.Outcome,
+			&item.Channel, &contactedAt, &item.CreatedBy, &item.CreatedByName); err != nil {
 			return nil, err
 		}
 		item.Signals = []string{}
 		item.IssueTags = []string{}
 		_ = json.Unmarshal(signalsJSON, &item.Signals)
+		_ = json.Unmarshal(candidatesJSON, &item.CandidateSignals)
 		_ = json.Unmarshal(tagsJSON, &item.IssueTags)
 		if item.Signals == nil {
 			item.Signals = []string{}
@@ -257,6 +263,17 @@ func followupParseDate(value string) (string, bool) {
 
 // ---------- 医生：需要我处理 ----------
 
+// SignalCandidateItem 医助「+ 新信号」提出的候选信号（默认红级，待医生/管理确认）。
+type SignalCandidateItem struct {
+	ID           int64   `json:"id"`
+	Label        string  `json:"label"`
+	Status       string  `json:"status"`
+	Level        string  `json:"level"`
+	SourceTaskID int64   `json:"source_task_id,omitempty"`
+	CreatedAt    string  `json:"created_at,omitempty"`
+	ReviewedAt   *string `json:"reviewed_at,omitempty"`
+}
+
 type DoctorEscalationItem struct {
 	ID             int64   `json:"id"`
 	TaskID         int64   `json:"task_id"`
@@ -284,6 +301,8 @@ type DoctorEscalationItem struct {
 	DoctorOrders   *string `json:"doctor_orders,omitempty"`
 	Medications    *string `json:"medications,omitempty"`
 	DueAt          *string `json:"due_at,omitempty"`
+	// 本轮联系里医助新加的候选信号（待医生确认/改级别）。
+	Candidates []SignalCandidateItem `json:"candidates,omitempty"`
 }
 
 // ListDoctorEscalations 医生「需要我处理」列表；status=pending(默认)/handled/all。
@@ -367,6 +386,44 @@ func (h *Handler) ListDoctorEscalations(w http.ResponseWriter, r *http.Request) 
 	if err := rows.Err(); err != nil {
 		httputil.WriteInternalError(w, err.Error())
 		return
+	}
+	if len(items) > 0 {
+		taskIDs := make([]int64, 0, len(items))
+		for _, item := range items {
+			taskIDs = append(taskIDs, item.TaskID)
+		}
+		candidateRows, err := h.service.store.pool.Query(r.Context(), `
+			SELECT id, label, status, level, COALESCE(source_task_id, 0), created_at, reviewed_at
+			FROM followup_signal_candidates
+			WHERE tenant_id = $1 AND source_task_id = ANY($2)
+			ORDER BY id
+		`, tenantID, taskIDs)
+		if err != nil {
+			httputil.WriteInternalError(w, err.Error())
+			return
+		}
+		byTask := map[int64][]SignalCandidateItem{}
+		for candidateRows.Next() {
+			var candidate SignalCandidateItem
+			var createdAt time.Time
+			var reviewedAt *time.Time
+			if err := candidateRows.Scan(&candidate.ID, &candidate.Label, &candidate.Status, &candidate.Level, &candidate.SourceTaskID, &createdAt, &reviewedAt); err != nil {
+				candidateRows.Close()
+				httputil.WriteInternalError(w, err.Error())
+				return
+			}
+			candidate.CreatedAt = followupTime(createdAt)
+			candidate.ReviewedAt = followupTimePtr(reviewedAt)
+			byTask[candidate.SourceTaskID] = append(byTask[candidate.SourceTaskID], candidate)
+		}
+		candidateRows.Close()
+		if err := candidateRows.Err(); err != nil {
+			httputil.WriteInternalError(w, err.Error())
+			return
+		}
+		for index := range items {
+			items[index].Candidates = byTask[items[index].TaskID]
+		}
 	}
 	httputil.WriteSuccess(w, map[string]any{"items": items})
 }
@@ -753,6 +810,8 @@ type ExecutionSummary struct {
 	Viewed    int `json:"viewed"`
 	Replied   int `json:"replied"`
 	Closed    int `json:"closed"`
+	// Achieved：意图达成（最近一次联系的结果枚举判定为 reached）；达成率 = Achieved ÷ Done。
+	Achieved int `json:"achieved"`
 }
 
 type ExecutionDepartment struct {
@@ -816,6 +875,7 @@ func (h *Handler) GetExecutionStats(w http.ResponseWriter, r *http.Request) {
 		lastContactRound int
 		lastLabel        string
 		lastResult       string
+		lastOutcome      string
 		lastReplyKind    string
 		lastEscRound     int
 	}
@@ -828,7 +888,7 @@ func (h *Handler) GetExecutionStats(w http.ResponseWriter, r *http.Request) {
 		LEFT JOIN departments dept ON dept.id = rec_emp.department_id
 		LEFT JOIN employees ae ON ae.id = rt.assigned_to AND ae.tenant_id = rt.tenant_id
 		LEFT JOIN LATERAL (
-			SELECT label, execution_result, contacted_at
+			SELECT label, execution_result, contacted_at, outcome
 			FROM followup_task_contacts WHERE tenant_id = rt.tenant_id AND task_id = rt.id
 			ORDER BY round DESC LIMIT 1
 		) lc ON true
@@ -860,7 +920,7 @@ func (h *Handler) GetExecutionStats(w http.ResponseWriter, r *http.Request) {
 		SELECT rt.id, COALESCE(NULLIF(c.name, ''), COALESCE(rt.customer_name, ''), ''), rt.patient_age, rt.patient_gender,
 		       COALESCE(rt.doctor_name, ''), COALESCE(dept.name, ''), rt.status, rt.due_at, rt.returned_at, rt.return_reason,
 		       rt.next_contact_at, COALESCE(NULLIF(ae.full_name, ''), COALESCE(ae.name, ''), ''),
-		       rt.last_contact_round, COALESCE(lc.label, ''), COALESCE(lc.execution_result, ''),
+		       rt.last_contact_round, COALESCE(lc.label, ''), COALESCE(lc.execution_result, ''), COALESCE(lc.outcome, ''),
 		       COALESCE(les.reply_kind, ''), COALESCE(les.round, 0)
 	` + baseJoin + filter + " ORDER BY rt.due_at ASC NULLS LAST LIMIT 5000"
 
@@ -874,7 +934,7 @@ func (h *Handler) GetExecutionStats(w http.ResponseWriter, r *http.Request) {
 		var item statsTask
 		if err := rows.Scan(&item.id, &item.patientName, &item.age, &item.gender, &item.doctorName, &item.departmentName,
 			&item.status, &item.dueAt, &item.returnedAt, &item.returnReason, &item.nextContactAt, &item.executorName,
-			&item.lastContactRound, &item.lastLabel, &item.lastResult, &item.lastReplyKind, &item.lastEscRound); err != nil {
+			&item.lastContactRound, &item.lastLabel, &item.lastResult, &item.lastOutcome, &item.lastReplyKind, &item.lastEscRound); err != nil {
 			rows.Close()
 			httputil.WriteInternalError(w, err.Error())
 			return
@@ -954,6 +1014,10 @@ func (h *Handler) GetExecutionStats(w http.ResponseWriter, r *http.Request) {
 		case "completed":
 			summary.Done++
 			bucket.Done++
+			if task.lastOutcome == "reached" {
+				summary.Achieved++
+				bucket.Achieved++
+			}
 		case "returned":
 			summary.Returned++
 			bucket.Returned++

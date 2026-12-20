@@ -794,6 +794,7 @@ type generatedTasksPayload struct {
 
 type generatedTask struct {
 	Category        string   `json:"category"`
+	IntentCode      string   `json:"intent_code"`
 	PhoneScript     string   `json:"phone_script"`
 	WechatContent   string   `json:"wechat_content"`
 	TimeBasis       string   `json:"time_basis"`
@@ -1303,14 +1304,39 @@ func (s *Service) persistGeneratedTasks(ctx context.Context, req GenerateRequest
 			strings.TrimSpace(task.QuestionFocus), strings.TrimSpace(task.EscalationHint),
 			strings.TrimSpace(task.RiskLevel), strings.TrimSpace(task.RiskNotes), strings.TrimSpace(task.ComplianceNotes),
 		)
+		intentCode := strings.TrimSpace(task.IntentCode)
+		if !isKnownGeneratedIntent(intentCode) {
+			intentCode = inferGeneratedIntent(strings.TrimSpace(task.Title), purpose)
+		}
 		if err == nil {
-			_, err = tx.Exec(ctx, `UPDATE recording_tasks SET task_category=$1 WHERE tenant_id=$2 AND recording_id=$3 AND title=$4 AND id=(SELECT MAX(id) FROM recording_tasks WHERE tenant_id=$2 AND recording_id=$3 AND title=$4)`, category, req.TenantID, req.RecordingID, strings.TrimSpace(task.Title))
+			_, err = tx.Exec(ctx, `UPDATE recording_tasks SET task_category=$1, intent_code=COALESCE(NULLIF(intent_code,''),$2) WHERE tenant_id=$3 AND recording_id=$4 AND title=$5 AND id=(SELECT MAX(id) FROM recording_tasks WHERE tenant_id=$3 AND recording_id=$4 AND title=$5)`, category, intentCode, req.TenantID, req.RecordingID, strings.TrimSpace(task.Title))
 		}
 		if err != nil {
 			return fmt.Errorf("insert generated task %d: %w", index, err)
 		}
 	}
 	if len(tasks) > 0 {
+		// 定格就诊快照（就诊时间 = 录音时间兜底）并绑定归属医生（同租户按姓名唯一匹配）。
+		if _, err := tx.Exec(ctx, `
+			UPDATE recording_tasks rt
+			SET visit_at = COALESCE(rt.visit_at, r.recorded_at)
+			FROM recordings r
+			WHERE r.id = rt.recording_id AND r.tenant_id = rt.tenant_id
+			  AND rt.tenant_id = $1 AND rt.recording_id = $2
+			  AND rt.source_type IN ('follow_up', 'followup') AND rt.visit_at IS NULL
+		`, req.TenantID, req.RecordingID); err != nil {
+			return fmt.Errorf("set followup visit snapshot: %w", err)
+		}
+		if _, err := tx.Exec(ctx, `
+			UPDATE recording_tasks rt
+			SET doctor_employee_id = e.id
+			FROM employees e
+			WHERE e.tenant_id = rt.tenant_id AND e.name = rt.doctor_name AND e.deleted_at IS NULL
+			  AND rt.tenant_id = $1 AND rt.recording_id = $2
+			  AND rt.source_type IN ('follow_up', 'followup') AND rt.doctor_employee_id IS NULL
+		`, req.TenantID, req.RecordingID); err != nil {
+			return fmt.Errorf("bind followup doctor: %w", err)
+		}
 		if err := deleteLegacyPendingWorkerTasks(ctx, tx, req.TenantID, req.RecordingID); err != nil {
 			return err
 		}

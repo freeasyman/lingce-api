@@ -220,6 +220,13 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux, jwtSecret string) {
 		{Method: "GET", Path: "/api/v1/recording-tasks/doctor-patients", Handler: h.ListDoctorPatients, Auth: true},
 		{Method: "GET", Path: "/api/v1/recording-tasks/doctor-patients/{id}", Handler: h.GetDoctorPatient, Auth: true},
 		{Method: "GET", Path: "/api/v1/recording-tasks/execution-stats", Handler: h.GetExecutionStats, Auth: true},
+		// 意图 / 结果 / 原因 / 风险信号枚举字典（界面不得写死选项）。
+		{Method: "GET", Path: "/api/v1/recording-tasks/dictionaries", Handler: h.ListFollowupDictionaries, Auth: true},
+		{Method: "POST", Path: "/api/v1/recording-tasks/dictionaries", Handler: h.CreateFollowupDictionary, Auth: true},
+		{Method: "PUT", Path: "/api/v1/recording-tasks/dictionaries/{id}", Handler: h.UpdateFollowupDictionary, Auth: true},
+		// 候选信号：医助「+ 新信号」进候选池；医生/管理确认转正 / 降为黄 / 不通过。
+		{Method: "POST", Path: "/api/v1/recording-tasks/signal-candidates/{id}/review", Handler: h.ReviewSignalCandidate, Auth: true},
+		{Method: "GET", Path: "/api/v1/recording-tasks/signal-candidates", Handler: h.ListSignalCandidates, Auth: true},
 		{Method: "GET", Path: "/api/v1/recording-tasks/email-settings", Handler: h.GetFollowupEmailSettings, Auth: true},
 		{Method: "PUT", Path: "/api/v1/recording-tasks/email-routes/{owner_employee_id}/{event_type}", Handler: h.UpdateFollowupEmailRoute, Auth: true},
 		{Method: "GET", Path: "/api/v1/recording-tasks/email-deliveries", Handler: h.ListFollowupEmailDeliveries, Auth: true},
