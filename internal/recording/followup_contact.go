@@ -264,23 +264,48 @@ func (s *Store) appendFollowupContact(ctx context.Context, tx pgx.Tx, taskID, ac
 	`, tenantID, taskID, round, label, execResult, string(signalsJSON), string(candidatesJSON), string(tagsJSON), keyFacts, reason, note, resultCode, reasonCode, outcome, channel, actorID); err != nil {
 		return fmt.Errorf("followup insert contact: %w", err)
 	}
-	// 候选信号进本机构候选池（同机构同名沿用已有记录与审核状态）。
+	// 医助自己加的词：直接留成本机构（租户级）字典条目，不需要任何人确认。
+	// 信号默认按红色（宁升级勿漏）；情况无级别。平台内置层不受影响。
 	for _, candidateLabel := range candidates {
-		if _, err := tx.Exec(ctx, `
-			INSERT INTO followup_signal_candidates(tenant_id, kind, label, status, level, source_task_id, created_by, created_at, updated_at)
-			VALUES ($1, 'risk_signal', $2, 'pending', 'red', $3, $4, NOW(), NOW())
-			ON CONFLICT (tenant_id, label) DO NOTHING
-		`, tenantID, candidateLabel, taskID, actorID); err != nil {
+		var candidateID int64
+		if err := tx.QueryRow(ctx, `
+			INSERT INTO followup_signal_candidates(tenant_id, kind, label, status, level, source_task_id, created_by, reviewed_by, reviewed_at, created_at, updated_at)
+			VALUES ($1, 'risk_signal', $2, 'confirmed', 'red', $3, $4, $4, NOW(), NOW(), NOW())
+			ON CONFLICT (tenant_id, label) DO UPDATE
+			SET status = CASE WHEN followup_signal_candidates.status = 'rejected' THEN 'confirmed' ELSE followup_signal_candidates.status END,
+			    updated_at = NOW()
+			RETURNING id
+		`, tenantID, candidateLabel, taskID, actorID).Scan(&candidateID); err != nil {
 			return fmt.Errorf("followup save signal candidate: %w", err)
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO followup_dictionaries(tenant_id, kind, intent_code, code, label, outcome, level, specialty, sort, active, created_at, updated_at)
+			VALUES ($1, 'risk_signal', '', $2, $3, '', 'red', '机构自定义', 900, true, NOW(), NOW())
+			ON CONFLICT (tenant_id, kind, intent_code, code) DO UPDATE
+			SET label = EXCLUDED.label, level = EXCLUDED.level, specialty = EXCLUDED.specialty, active = true, updated_at = NOW()
+		`, tenantID, fmt.Sprintf("cand_%d", candidateID), candidateLabel); err != nil {
+			return fmt.Errorf("followup keep tenant signal: %w", err)
 		}
 	}
 	for _, candidateLabel := range candidateSituations {
-		if _, err := tx.Exec(ctx, `
-			INSERT INTO followup_signal_candidates(tenant_id, kind, label, status, level, source_task_id, created_by, created_at, updated_at)
-			VALUES ($1, 'situation', $2, 'pending', 'none', $3, $4, NOW(), NOW())
-			ON CONFLICT (tenant_id, label) DO NOTHING
-		`, tenantID, candidateLabel, taskID, actorID); err != nil {
+		var candidateID int64
+		if err := tx.QueryRow(ctx, `
+			INSERT INTO followup_signal_candidates(tenant_id, kind, label, status, level, source_task_id, created_by, reviewed_by, reviewed_at, created_at, updated_at)
+			VALUES ($1, 'situation', $2, 'confirmed', 'none', $3, $4, $4, NOW(), NOW(), NOW())
+			ON CONFLICT (tenant_id, label) DO UPDATE
+			SET status = CASE WHEN followup_signal_candidates.status = 'rejected' THEN 'confirmed' ELSE followup_signal_candidates.status END,
+			    updated_at = NOW()
+			RETURNING id
+		`, tenantID, candidateLabel, taskID, actorID).Scan(&candidateID); err != nil {
 			return fmt.Errorf("followup save situation candidate: %w", err)
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO followup_dictionaries(tenant_id, kind, intent_code, code, label, outcome, level, specialty, sort, active, created_at, updated_at)
+			VALUES ($1, 'situation', '', $2, $3, '', '', '机构自定义', 900, true, NOW(), NOW())
+			ON CONFLICT (tenant_id, kind, intent_code, code) DO UPDATE
+			SET label = EXCLUDED.label, specialty = EXCLUDED.specialty, active = true, updated_at = NOW()
+		`, tenantID, fmt.Sprintf("cand_%d", candidateID), candidateLabel); err != nil {
+			return fmt.Errorf("followup keep tenant situation: %w", err)
 		}
 	}
 	if _, err := tx.Exec(ctx, `UPDATE recording_tasks SET last_contact_round = $2, updated_at = NOW() WHERE id = $1`, taskID, round); err != nil {
