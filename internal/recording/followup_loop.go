@@ -98,9 +98,41 @@ func (s *Service) enrichFollowupTask(ctx context.Context, task *TaskResponse) er
 	if err != nil {
 		return err
 	}
+	candidates, err := s.loadTaskCandidates(ctx, task.TenantID, task.ID)
+	if err != nil {
+		return err
+	}
 	task.Contacts = contacts
 	task.Escalations = escalations
+	task.Candidates = candidates
 	return nil
+}
+
+// loadTaskCandidates 本任务「+ 新信号 / + 新情况」提出的候选（含医生确认状态）。
+func (s *Service) loadTaskCandidates(ctx context.Context, tenantID, taskID int64) ([]SignalCandidateItem, error) {
+	rows, err := s.store.pool.Query(ctx, `
+		SELECT id, COALESCE(NULLIF(kind, ''), 'risk_signal'), label, status, level, COALESCE(source_task_id, 0), created_at, reviewed_at
+		FROM followup_signal_candidates
+		WHERE tenant_id = $1 AND source_task_id = $2
+		ORDER BY id
+	`, tenantID, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []SignalCandidateItem{}
+	for rows.Next() {
+		var item SignalCandidateItem
+		var createdAt time.Time
+		var reviewedAt *time.Time
+		if err := rows.Scan(&item.ID, &item.Kind, &item.Label, &item.Status, &item.Level, &item.SourceTaskID, &createdAt, &reviewedAt); err != nil {
+			return nil, err
+		}
+		item.CreatedAt = followupTime(createdAt)
+		item.ReviewedAt = followupTimePtr(reviewedAt)
+		items = append(items, item)
+	}
+	return items, rows.Err()
 }
 
 func (s *Service) loadTaskContacts(ctx context.Context, tenantID, taskID int64) ([]TaskContact, error) {
@@ -759,7 +791,51 @@ func (h *Handler) ListDoctorPatients(w http.ResponseWriter, r *http.Request) {
 		httputil.WriteInternalError(w, err.Error())
 		return
 	}
-	httputil.WritePaginated(w, items, total, page, pageSize)
+	// 状态计数（同一套筛选，不含 status）：给 Tabs 显示“全部 / 待随访 / 已随访 / 逾期 / 已退回”。
+	counts := map[string]int64{"all": 0, "pending": 0, "done": 0, "overdue": 0, "returned": 0}
+	countQuery := `
+		SELECT ` + followupStatusSQL("rt") + ` AS st, COUNT(*)
+		FROM recording_tasks rt
+		LEFT JOIN customers c ON c.id = rt.customer_id AND c.tenant_id = rt.tenant_id
+		WHERE rt.tenant_id = $1 AND rt.source_type IN ('follow_up', 'followup') AND rt.status <> 'cancelled'
+	`
+	countArgs := []any{tenantID}
+	countIndex := 2
+	if !scope.All {
+		countQuery += fmt.Sprintf(" AND (rt.doctor_employee_id = $%d OR rt.doctor_name = $%d)", countIndex, countIndex+1)
+		countArgs = append(countArgs, scope.DoctorEmployeeID, scope.DoctorName)
+		countIndex += 2
+	}
+	if hasFrom {
+		countQuery += fmt.Sprintf(" AND rt.due_at >= $%d::date", countIndex)
+		countArgs = append(countArgs, dueFrom)
+		countIndex++
+	}
+	if hasTo {
+		countQuery += fmt.Sprintf(" AND rt.due_at < $%d::date + INTERVAL '1 day'", countIndex)
+		countArgs = append(countArgs, dueTo)
+		countIndex++
+	}
+	if keyword != "" {
+		countQuery += fmt.Sprintf(` AND (COALESCE(NULLIF(c.name, ''), COALESCE(rt.customer_name, ''), '') ILIKE $%d OR rt.title ILIKE $%d OR COALESCE(rt.customer_phone, '') ILIKE $%d)`, countIndex, countIndex, countIndex)
+		countArgs = append(countArgs, "%"+keyword+"%")
+		countIndex++
+	}
+	countQuery += " GROUP BY 1"
+	countRows, err := h.service.store.pool.Query(r.Context(), countQuery, countArgs...)
+	if err == nil {
+		for countRows.Next() {
+			var st string
+			var cnt int64
+			if scanErr := countRows.Scan(&st, &cnt); scanErr != nil {
+				break
+			}
+			counts[st] = cnt
+			counts["all"] += cnt
+		}
+		countRows.Close()
+	}
+	httputil.WriteSuccess(w, map[string]any{"items": items, "total": total, "page": page, "page_size": pageSize, "counts": counts})
 }
 
 // GetDoctorPatient 医生侧患者随访详情（复用任务详情，补齐每次联系与升级）。
