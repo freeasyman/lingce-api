@@ -1058,6 +1058,8 @@ var (
 	markdownQuoteRe         = regexp.MustCompile(`(?m)^[ \t]{0,3}>[ \t]?`)
 	markdownOrderedListRe   = regexp.MustCompile(`(?m)^[ \t]{0,3}([0-9]+)[.)][ \t]+`)
 	markdownUnorderedListRe = regexp.MustCompile(`(?m)^[ \t]{0,3}[-*+][ \t]+`)
+	// bracketLabelRe 匹配【关怀】【事项】【问题与帮助】这类内部结构标签（行首或句中）。
+	bracketLabelRe = regexp.MustCompile(`【([^【】]{1,12})】`)
 )
 
 // channelLabelWhitelist 是模型历史输出中出现过的内部结构标签。
@@ -1087,11 +1089,36 @@ func sanitizeChannelContent(content string) string {
 	s = markdownUnorderedListRe.ReplaceAllString(s, "• ")
 	lines := strings.Split(s, "\n")
 	for index, line := range lines {
-		lines[index] = stripLeadingLabel(stripDecorativeSymbols(line))
+		lines[index] = stripLeadingLabel(stripInlineLabels(stripDecorativeSymbols(line)))
 	}
 	s = strings.Join(lines, "\n")
 	s = strings.ReplaceAll(s, "\n\n\n", "\n\n")
 	return strings.TrimSpace(s)
+}
+
+// stripInlineLabels 去掉句中与行首的【关怀】【事项】【问题与帮助】等内部结构标签。
+// 只删已知的内部标签（白名单或含“关怀/事项/问题/帮助/提醒/注意…”等结构词），
+// 药品名等普通括号（如【粉葛】）保持原样。
+func stripInlineLabels(line string) string {
+	return bracketLabelRe.ReplaceAllStringFunc(line, func(match string) string {
+		inner := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(match, "【"), "】"))
+		if isInternalChannelLabel(inner) {
+			return ""
+		}
+		return match
+	})
+}
+
+func isInternalChannelLabel(inner string) bool {
+	if channelLabelWhitelist[inner] {
+		return true
+	}
+	for _, keyword := range []string{"关怀", "事项", "问题", "帮助", "提醒", "注意", "提示", "建议", "说明", "目的", "背景", "复诊", "复查", "联系", "准备", "时间", "医生"} {
+		if strings.Contains(inner, keyword) {
+			return true
+		}
+	}
+	return false
 }
 
 // stripLeadingLabel 去掉行首的【关怀】等内部结构标签；句中括号不受影响。
