@@ -45,6 +45,7 @@ import (
 	"github.com/freeasyman/lingce-api/internal/middleware"
 	"github.com/freeasyman/lingce-api/internal/mobile"
 	"github.com/freeasyman/lingce-api/internal/opportunityalert"
+	"github.com/freeasyman/lingce-api/internal/opsdashboard"
 	"github.com/freeasyman/lingce-api/internal/organization"
 	"github.com/freeasyman/lingce-api/internal/patientops"
 	"github.com/freeasyman/lingce-api/internal/product"
@@ -480,6 +481,9 @@ func main() {
 	supportHandler := support.NewHandler(supportService)
 	supportHandler.RegisterRoutes(mux, cfg.JWT.Secret)
 	supportHandler.RegisterInternalRoutes(mux, cfg.External.InternalWorkerToken)
+
+	opsDashboardHandler := opsdashboard.NewHandler(pool)
+	opsDashboardHandler.RegisterRoutes(mux, cfg.JWT.Secret)
 
 	splitDemoRunStore := splitdemo.NewRunStore("")
 	splitDemoAnnotationStore := splitdemo.NewAnnotationStore("")
