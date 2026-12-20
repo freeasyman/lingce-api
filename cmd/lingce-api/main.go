@@ -45,6 +45,7 @@ import (
 	"github.com/freeasyman/lingce-api/internal/middleware"
 	"github.com/freeasyman/lingce-api/internal/mobile"
 	"github.com/freeasyman/lingce-api/internal/opportunityalert"
+	"github.com/freeasyman/lingce-api/internal/opsdashboard"
 	"github.com/freeasyman/lingce-api/internal/organization"
 	"github.com/freeasyman/lingce-api/internal/patientops"
 	"github.com/freeasyman/lingce-api/internal/product"
@@ -424,6 +425,8 @@ func main() {
 		llmClient,
 		opportunityAlertService,
 	)
+	// 随访邮件提醒：复用赢客专家的 SMTP 通道与 send 能力；[followup.email] 只管开关、干跑与发件人。
+	recService.SetFollowupEmailConfig(cfg.Followup.Email, cfg.Deal.Email, cfg.External.TicketNotify)
 	followupAPIURL := strings.TrimRight(strings.TrimSpace(cfg.External.FollowupAPIURL), "/")
 	if followupAPIURL == "" {
 		followupAPIURL = "http://127.0.0.1:" + cfg.Server.Port
@@ -478,6 +481,9 @@ func main() {
 	supportHandler := support.NewHandler(supportService)
 	supportHandler.RegisterRoutes(mux, cfg.JWT.Secret)
 	supportHandler.RegisterInternalRoutes(mux, cfg.External.InternalWorkerToken)
+
+	opsDashboardHandler := opsdashboard.NewHandler(pool)
+	opsDashboardHandler.RegisterRoutes(mux, cfg.JWT.Secret)
 
 	splitDemoRunStore := splitdemo.NewRunStore("")
 	splitDemoAnnotationStore := splitdemo.NewAnnotationStore("")

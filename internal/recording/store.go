@@ -2724,12 +2724,17 @@ func (s *Store) GetTaskByID(ctx context.Context, id int64, followupOnly bool) (*
 		       rt.assigned_to, NULL::bigint AS assigned_by, rt.assignment_status, rt.execution_status,
 		       rt.status, rt.due_at AS due_date, rt.completed_at, NULL::bigint AS completed_by,
 		       NULL::timestamp AS cancelled_at, NULL::text AS cancel_reason,
-		       rt.returned_at, rt.returned_by, rt.return_reason, rt.created_at, rt.updated_at
+		       rt.returned_at, rt.returned_by, rt.return_reason,
+		       rt.reopened_from_round, rt.last_contact_round, rt.last_escalation_round,
+		       COALESCE(rt.visit_at, visit_recording.recorded_at) AS visit_at,
+		       rt.diagnosis, rt.treatment_summary, rt.doctor_orders, rt.medications, rt.doctor_employee_id, rt.intent_code, rt.signal_subset,
+		       rt.created_at, rt.updated_at
 		FROM recording_tasks rt
 		LEFT JOIN customers c ON c.id = rt.customer_id AND c.tenant_id = rt.tenant_id
 		LEFT JOIN recordings dept_recording ON dept_recording.id = rt.recording_id AND dept_recording.tenant_id = rt.tenant_id
 		LEFT JOIN employees dept_employee ON dept_employee.id = dept_recording.employee_id
 		LEFT JOIN departments dept ON dept.id = dept_employee.department_id
+		LEFT JOIN recordings visit_recording ON visit_recording.id = rt.recording_id AND visit_recording.tenant_id = rt.tenant_id
 		WHERE rt.id = $1` + sourceCondition + `
 		  AND EXISTS (
 			SELECT 1 FROM recordings doctor_recording
@@ -2743,11 +2748,15 @@ func (s *Store) GetTaskByID(ctx context.Context, id int64, followupOnly bool) (*
 	`
 
 	var t RecordingTask
+	var signalSubsetJSON []byte
 	err := s.pool.QueryRow(ctx, query, id).Scan(
 		&t.ID, &t.TenantID, &t.RecordingID, &t.TaskType, &t.Title, &t.Description,
 		&t.CustomerName, &t.RecordingCustomerName, &t.CustomerPhone, &t.Priority, &t.Script, &t.ContactReason, &t.Background, &t.Evidence, &t.ContactMethod, &t.DoctorName, &t.DepartmentName, &t.TaskCategory, &t.AnonymousPatient, &t.PatientAge, &t.PatientGender, &t.PhoneScript, &t.WechatContent, &t.ExecutionResult, &t.ExecutionDifficulty, &t.DoctorEscalation, &t.EscalationStatus, &t.EscalationResolution, &t.NextContactAt, &t.PatientReplied, &t.RevisitAttended, &t.IssueResolved, &t.PatientUnderstanding, &t.TimeBasis, &t.QuestionFocus, &t.EscalationHint, &t.RiskLevel, &t.RiskNotes, &t.ComplianceNotes, &t.SourceType, &t.SourceDetail,
 		&t.AssignedTo, &t.AssignedBy, &t.AssignmentStatus, &t.ExecutionStatus, &t.Status, &t.DueDate, &t.CompletedAt,
-		&t.CompletedBy, &t.CancelledAt, &t.CancelReason, &t.ReturnedAt, &t.ReturnedBy, &t.ReturnReason, &t.CreatedAt, &t.UpdatedAt,
+		&t.CompletedBy, &t.CancelledAt, &t.CancelReason, &t.ReturnedAt, &t.ReturnedBy, &t.ReturnReason,
+		&t.ReopenedFromRound, &t.LastContactRound, &t.LastEscalationRound, &t.VisitAt,
+		&t.Diagnosis, &t.TreatmentSummary, &t.DoctorOrders, &t.Medications, &t.DoctorEmployeeID, &t.IntentCode, &signalSubsetJSON,
+		&t.CreatedAt, &t.UpdatedAt,
 	)
 
 	if err == pgx.ErrNoRows {
@@ -2755,6 +2764,9 @@ func (s *Store) GetTaskByID(ctx context.Context, id int64, followupOnly bool) (*
 	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to query task: %w", err)
+	}
+	if len(signalSubsetJSON) > 0 {
+		_ = json.Unmarshal(signalSubsetJSON, &t.SignalSubset)
 	}
 
 	return &t, nil
@@ -2804,8 +2816,8 @@ func (s *Store) CompleteTask(ctx context.Context, id int64, completedBy int64, n
 			return err
 		}
 		if req.DoctorEscalation != nil && strings.TrimSpace(*req.DoctorEscalation) != "" {
-			if _, err := tx.Exec(ctx, `INSERT INTO followup_task_audits(tenant_id,task_id,action,detail) SELECT tenant_id,id,'escalation_created',jsonb_build_object('question',$1,'actor_id',$2) FROM recording_tasks WHERE id=$3`, strings.TrimSpace(*req.DoctorEscalation), completedBy, id); err != nil {
-				return err
+			if _, err := tx.Exec(ctx, `INSERT INTO followup_task_audits(tenant_id,task_id,action,detail) SELECT tenant_id,id,'escalation_created',jsonb_build_object('question',$1::text,'actor_id',$2::bigint) FROM recording_tasks WHERE id=$3`, strings.TrimSpace(*req.DoctorEscalation), completedBy, id); err != nil {
+				return fmt.Errorf("complete escalation audit: %w", err)
 			}
 		}
 		if req.ExecutionResult != nil && *req.ExecutionResult == "no_answer" && req.NextContactAt != nil {
@@ -2813,9 +2825,12 @@ func (s *Store) CompleteTask(ctx context.Context, id int64, completedBy int64, n
 				return err
 			}
 		}
-		_, auditErr := tx.Exec(ctx, `INSERT INTO followup_task_audits(tenant_id,task_id,action,detail) SELECT tenant_id,id,'execution_recorded',jsonb_build_object('execution_result',$1,'difficulty',$2,'doctor_escalation',$3,'next_contact_at',$4,'requeued',($1::text='no_answer' AND $4::timestamptz IS NOT NULL),'patient_replied',$5,'revisit_attended',$6,'issue_resolved',$7) FROM recording_tasks WHERE id=$8`, req.ExecutionResult, req.ExecutionDifficulty, req.DoctorEscalation, req.NextContactAt, req.PatientReplied, req.RevisitAttended, req.IssueResolved, id)
+		_, auditErr := tx.Exec(ctx, `INSERT INTO followup_task_audits(tenant_id,task_id,action,detail) SELECT tenant_id,id,'execution_recorded',jsonb_build_object('execution_result',$1::text,'difficulty',$2::text,'doctor_escalation',$3::text,'next_contact_at',$4::timestamptz,'requeued',($1::text='no_answer' AND $4::timestamptz IS NOT NULL),'patient_replied',$5::boolean,'revisit_attended',$6::boolean,'issue_resolved',$7::boolean) FROM recording_tasks WHERE id=$8`, req.ExecutionResult, req.ExecutionDifficulty, req.DoctorEscalation, req.NextContactAt, req.PatientReplied, req.RevisitAttended, req.IssueResolved, id)
 		if auditErr != nil {
-			return auditErr
+			return fmt.Errorf("complete execution audit: %w", auditErr)
+		}
+		if err := s.appendFollowupContact(ctx, tx, id, completedBy, req); err != nil {
+			return err
 		}
 	}
 	return tx.Commit(ctx)
@@ -2856,7 +2871,7 @@ func (s *Store) CancelTask(ctx context.Context, id int64, reason string) error {
 	if result.RowsAffected() == 0 {
 		return fmt.Errorf("task not found or cannot be cancelled")
 	}
-
+	_, _ = s.pool.Exec(ctx, `INSERT INTO followup_task_audits(tenant_id, task_id, action, detail) SELECT tenant_id, id, 'task_cancelled', jsonb_build_object('reason', $1::text) FROM recording_tasks WHERE id = $2`, reason, id)
 	return nil
 }
 
@@ -2882,6 +2897,7 @@ func (s *Store) ReturnTask(ctx context.Context, id int64, returnedBy int64, reas
 	if result.RowsAffected() == 0 {
 		return fmt.Errorf("task not found or cannot be returned")
 	}
+	_, _ = s.pool.Exec(ctx, `INSERT INTO followup_task_audits(tenant_id, task_id, action, detail) SELECT tenant_id, id, 'task_returned', jsonb_build_object('reason', $1::text, 'actor_id', $2::bigint) FROM recording_tasks WHERE id = $3`, reason, returnedBy, id)
 	return nil
 }
 

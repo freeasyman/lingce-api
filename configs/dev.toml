@@ -73,8 +73,8 @@ consultant_sms_enabled = false
 enabled = false
 dry_run = true
 whitelist = ["18610815948"]
-h5_base_url = "http://127.0.0.1:3012"
-short_link_base = "https://khgl.xyz/s"
+h5_base_url = "http://192.168.18.22:3012"
+short_link_base = "http://192.168.18.22:18080/s"
 sms_sign_name = "天津灵策科技"
 sms_template_consultant = "SMS_512628042"
 sms_template_manager = "SMS_512538140"
@@ -93,3 +93,16 @@ smtp_host = "smtpdm.aliyun.com"
 smtp_port = 465
 smtp_user = "no-reply@notify.khgl.xyz"
 smtp_pass = ""
+
+# 录音设备（手表）固件来源：仓库的 GitHub Release（保留所有版本，后台显式选版本）
+[watch]
+github_owner = "freeasyman"
+github_repo = "lingce-recorder-watch"
+# 私有仓库需要只读 token；也可用环境变量 GITHUB_TOKEN 提供
+github_token = ""
+
+# 随访顾问邮件提醒：复用赢客专家同一套 SMTP 通道（[deal.email] + secrets），这里只控制开关、干跑与发件人。
+[followup.email]
+enabled = true
+dry_run = false
+from = "no-reply@notify.khgl.xyz"

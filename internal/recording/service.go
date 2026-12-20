@@ -19,6 +19,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/freeasyman/lingce-api/internal/config"
+	"github.com/freeasyman/lingce-api/internal/dealexpush"
 	"github.com/freeasyman/lingce-api/internal/employee"
 	"github.com/freeasyman/lingce-api/internal/tenancy"
 	authpkg "github.com/freeasyman/lingce-api/pkg/auth"
@@ -41,6 +43,11 @@ type Service struct {
 	httpClient                 *http.Client
 	llmClient                  *llmgateway.Client
 	opportunityAlertDispatcher OpportunityAlertDispatcher
+	// 随访邮件提醒：开关/发件人来自 [followup.email]；SMTP 复用赢客专家的 [deal.email] + secrets。
+	followupEmailCfg config.DealEmailConfig
+	dealEmailCfg     config.DealEmailConfig
+	ticketNotifyCfg  config.TicketNotifyConfig
+	followupMailer   dealexpush.EmailMailer
 }
 
 type workerUnavailableError struct {
@@ -5264,7 +5271,11 @@ func (s *Service) getTask(ctx context.Context, id int64, followupOnly bool) (*Ta
 		return nil, err
 	}
 
-	return toTaskResponse(task), nil
+	resp := toTaskResponse(task)
+	if err := s.enrichFollowupTask(ctx, resp); err != nil {
+		return nil, err
+	}
+	return resp, nil
 }
 
 // ListFollowupTaskFilterOptions 返回随访任务列表可用的科室与医生筛选值。
@@ -5290,6 +5301,12 @@ func (s *Service) CompleteTask(ctx context.Context, id int64, completedBy int64,
 	}
 	if err := s.store.CompleteTask(ctx, id, completedBy, req.Notes, req); err != nil {
 		return err
+	}
+	if req.Severity != nil && strings.TrimSpace(*req.Severity) == "red" && task != nil {
+		var escalationID int64
+		if err := s.store.pool.QueryRow(ctx, `SELECT e.id FROM followup_task_escalations e JOIN recording_tasks rt ON rt.id = e.task_id AND rt.tenant_id = e.tenant_id WHERE e.tenant_id = $1 AND e.task_id = $2 AND e.round = rt.last_contact_round AND e.severity = 'red' AND e.reply IS NULL ORDER BY e.id DESC LIMIT 1`, task.TenantID, id).Scan(&escalationID); err == nil && escalationID > 0 {
+			go s.sendFollowupEscalationEmail(ctx, task.TenantID, id, escalationID)
+		}
 	}
 	if req.ExecutionResult != nil && *req.ExecutionResult == "no_answer" {
 		message := "未接通，本次任务已结束"
@@ -11025,8 +11042,15 @@ func toTaskResponse(t *RecordingTask) *TaskResponse {
 		CancelReason: t.CancelReason,
 		ReturnedBy:   t.ReturnedBy,
 		ReturnReason: t.ReturnReason,
-		CreatedAt:    t.CreatedAt.Format("2006-01-02T15:04:05Z07:00"),
-		UpdatedAt:    t.UpdatedAt.Format("2006-01-02T15:04:05Z07:00"),
+		Diagnosis:    t.Diagnosis, TreatmentSummary: t.TreatmentSummary, DoctorOrders: t.DoctorOrders, Medications: t.Medications,
+		DoctorEmployeeID: t.DoctorEmployeeID, LastContactRound: t.LastContactRound, LastEscalationRound: t.LastEscalationRound,
+		ReopenedFromRound: t.ReopenedFromRound, IntentCode: t.IntentCode, SignalSubset: t.SignalSubset,
+		CreatedAt: t.CreatedAt.Format("2006-01-02T15:04:05Z07:00"),
+		UpdatedAt: t.UpdatedAt.Format("2006-01-02T15:04:05Z07:00"),
+	}
+	if t.VisitAt != nil {
+		formatted := hospitalLocalDueTime(*t.VisitAt).Format("2006-01-02T15:04:05+08:00")
+		resp.VisitAt = &formatted
 	}
 
 	if t.ExecutionStatus != nil {

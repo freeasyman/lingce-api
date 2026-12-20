@@ -3,8 +3,9 @@ package followuppermission
 import "time"
 
 const (
-	RoleAdmin = "followup_admin"
-	RoleStaff = "followup_staff"
+	// 角色跟随系统（机构端）角色：admin / doctor / consultant / doctor_assistant / nurse ...
+	RoleAdmin = "admin"
+	RoleStaff = "consultant"
 
 	AbilityTaskRead    = "followup.task.read"
 	AbilityTaskExecute = "followup.task.execute"
@@ -12,6 +13,10 @@ const (
 	AbilityPartnership = "followup.partnership.manage"
 	AbilityScope       = "followup.scope.manage"
 	AbilityPermission  = "followup.permission.manage"
+	// 医生「需要我处理」「我的患者随访」与管理「执行情况」。
+	AbilityDoctorNeedHandle   = "followup.doctor.need.handle"
+	AbilityDoctorPatientView  = "followup.doctor.patient.view"
+	AbilityExecutionStatsView = "followup.execution.stats.view"
 )
 
 var AllAbilities = []string{
@@ -21,6 +26,9 @@ var AllAbilities = []string{
 	AbilityPartnership,
 	AbilityScope,
 	AbilityPermission,
+	AbilityDoctorNeedHandle,
+	AbilityDoctorPatientView,
+	AbilityExecutionStatsView,
 }
 
 // DefaultAdminAssignment 返回机构管理员的生效权限视图。
@@ -54,13 +62,16 @@ type Assignment struct {
 }
 
 type EmployeePermissionRow struct {
-	EmployeeID int64       `json:"employee_id"`
-	Username   string      `json:"username"`
-	FullName   string      `json:"full_name"`
-	Phone      string      `json:"phone"`
-	Department string      `json:"department_name,omitempty"`
-	IsActive   bool        `json:"is_active"`
-	Permission *Assignment `json:"permission,omitempty"`
+	EmployeeID int64  `json:"employee_id"`
+	Username   string `json:"username"`
+	FullName   string `json:"full_name"`
+	Phone      string `json:"phone"`
+	Department string `json:"department_name,omitempty"`
+	// 系统（机构端）角色：只读显示，随访权限的默认值按它给。
+	SystemRoleCode string      `json:"system_role_code,omitempty"`
+	SystemRoleName string      `json:"system_role_name,omitempty"`
+	IsActive       bool        `json:"is_active"`
+	Permission     *Assignment `json:"permission,omitempty"`
 }
 
 type Access struct {
