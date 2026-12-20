@@ -312,10 +312,13 @@ type EscalationContact struct {
 	Round           int      `json:"round"`
 	SignalLabels    []string `json:"signal_labels"`
 	SituationLabels []string `json:"situation_labels"`
-	KeyFacts        string   `json:"key_facts"`
-	Note            string   `json:"note"`
-	ContactedAt     string   `json:"contacted_at,omitempty"`
-	CreatedByName   string   `json:"created_by_name,omitempty"`
+	// 触发本次升级的红 / 黄级信号（医生看“为什么标红”用）。
+	RedSignals    []string `json:"red_signals,omitempty"`
+	YellowSignals []string `json:"yellow_signals,omitempty"`
+	KeyFacts      string   `json:"key_facts"`
+	Note          string   `json:"note"`
+	ContactedAt   string   `json:"contacted_at,omitempty"`
+	CreatedByName string   `json:"created_by_name,omitempty"`
 }
 
 type DoctorEscalationItem struct {
@@ -474,22 +477,24 @@ func (h *Handler) ListDoctorEscalations(w http.ResponseWriter, r *http.Request) 
 		}
 		// 本次随访的结构化内容：按 (任务, 轮次) 取对应联系记录，并翻译信号/情况标签。
 		riskLabels := map[string]string{}
+		riskLevels := map[string]string{}
 		situationLabels := map[string]string{}
 		dictRows, dictErr := h.service.store.pool.Query(r.Context(), `
-			SELECT kind, code, label FROM followup_dictionaries
+			SELECT kind, code, label, level FROM followup_dictionaries
 			WHERE kind IN ('risk_signal', 'situation') AND active AND tenant_id IN (0, $1)
 			ORDER BY tenant_id ASC
 		`, tenantID)
 		if dictErr == nil {
 			for dictRows.Next() {
-				var kind, code, label string
-				if scanErr := dictRows.Scan(&kind, &code, &label); scanErr != nil {
+				var kind, code, label, level string
+				if scanErr := dictRows.Scan(&kind, &code, &label, &level); scanErr != nil {
 					break
 				}
 				if kind == "situation" {
 					situationLabels[code] = label
 				} else {
 					riskLabels[code] = label
+					riskLevels[code] = level
 				}
 			}
 			dictRows.Close()
@@ -538,18 +543,36 @@ func (h *Handler) ListDoctorEscalations(w http.ResponseWriter, r *http.Request) 
 				seen[value] = true
 				*list = append(*list, value)
 			}
+			redSeen := map[string]bool{}
+			yellowSeen := map[string]bool{}
 			for _, code := range signalCodes {
 				if code == "none" {
 					continue
 				}
-				if label, found := riskLabels[code]; found {
-					appendUnique(&contact.SignalLabels, label)
-				} else {
-					appendUnique(&contact.SignalLabels, code)
+				label := code
+				if found, ok := riskLabels[code]; ok {
+					label = found
+				}
+				appendUnique(&contact.SignalLabels, label)
+				switch riskLevels[code] {
+				case "red":
+					if !redSeen[label] {
+						redSeen[label] = true
+						contact.RedSignals = append(contact.RedSignals, label)
+					}
+				case "yellow":
+					if !yellowSeen[label] {
+						yellowSeen[label] = true
+						contact.YellowSignals = append(contact.YellowSignals, label)
+					}
 				}
 			}
 			for _, label := range candidateLabels {
 				appendUnique(&contact.SignalLabels, label)
+				if !redSeen[label] {
+					redSeen[label] = true
+					contact.RedSignals = append(contact.RedSignals, label)
+				}
 			}
 			for _, tag := range issueCodes {
 				if label, found := situationLabels[tag]; found {
@@ -662,12 +685,13 @@ func (h *Handler) ReplyEscalation(w http.ResponseWriter, r *http.Request) {
 	}
 	reply := strings.TrimSpace(req.Reply)
 	kind := strings.TrimSpace(req.ReplyKind)
-	if reply == "" {
-		httputil.WriteBadRequest(w, "回复内容不能为空")
-		return
-	}
 	if kind != "assigned" && kind != "concluded" {
 		httputil.WriteBadRequest(w, "无效的回复方式")
+		return
+	}
+	// concluded = 「我知道了」：医生只需确认已知晓，可以不写任何内容。
+	if kind == "assigned" && reply == "" {
+		httputil.WriteBadRequest(w, "回复内容不能为空")
 		return
 	}
 	if err := h.replyEscalation(r.Context(), tenantID, taskID, round, claims.UserID, reply, kind); err != nil {
