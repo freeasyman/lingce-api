@@ -12,6 +12,10 @@ const (
 	AbilityPartnership = "followup.partnership.manage"
 	AbilityScope       = "followup.scope.manage"
 	AbilityPermission  = "followup.permission.manage"
+	// 医生「需要我处理」「我的患者随访」与管理「执行情况」。
+	AbilityDoctorNeedHandle    = "followup.doctor.need.handle"
+	AbilityDoctorPatientView   = "followup.doctor.patient.view"
+	AbilityExecutionStatsView  = "followup.execution.stats.view"
 )
 
 var AllAbilities = []string{
@@ -21,6 +25,9 @@ var AllAbilities = []string{
 	AbilityPartnership,
 	AbilityScope,
 	AbilityPermission,
+	AbilityDoctorNeedHandle,
+	AbilityDoctorPatientView,
+	AbilityExecutionStatsView,
 }
 
 // DefaultAdminAssignment 返回机构管理员的生效权限视图。

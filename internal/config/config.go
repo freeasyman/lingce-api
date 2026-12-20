@@ -19,6 +19,7 @@ type Config struct {
 	Recording RecordingConfig `toml:"recording"`
 	Content   ContentConfig   `toml:"content"`
 	Deal      DealConfig      `toml:"deal"`
+	Followup  FollowupConfig  `toml:"followup"`
 	External  ExternalConfig  `toml:"external"`
 	DashScope DashScopeConfig `toml:"dashscope"`
 	Aliyun    AliyunConfig    `toml:"aliyun"`
@@ -92,6 +93,12 @@ func (c ContentConfig) AnalysisOn() bool {
 
 // DealConfig 赢客专家后台分析配置。
 // analysis_version 为空表示沿用默认 v200；dev 可显式切到 v210-rc11（v2.1 新流水线）。
+// FollowupConfig 随访顾问配置：邮件提醒复用赢客专家同一套发信通道（[deal.email] + secrets），
+// 只在这里单独控制开关、干跑与发件人。
+type FollowupConfig struct {
+	Email DealEmailConfig `toml:"email"`
+}
+
 type DealConfig struct {
 	AnalysisVersion      string          `toml:"analysis_version"`
 	InstantEnabled       bool            `toml:"instant_enabled"`

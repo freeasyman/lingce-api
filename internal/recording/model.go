@@ -172,6 +172,15 @@ type RecordingTask struct {
 	ReturnedAt            *time.Time `json:"returned_at,omitempty"`
 	ReturnedBy            *int64     `json:"returned_by,omitempty"`
 	ReturnReason          *string    `json:"return_reason,omitempty"`
+	VisitAt               *time.Time `json:"visit_at,omitempty"`
+	Diagnosis             *string    `json:"diagnosis,omitempty"`
+	TreatmentSummary      *string    `json:"treatment_summary,omitempty"`
+	DoctorOrders          *string    `json:"doctor_orders,omitempty"`
+	Medications           *string    `json:"medications,omitempty"`
+	DoctorEmployeeID      *int64     `json:"doctor_employee_id,omitempty"`
+	LastContactRound      int        `json:"last_contact_round"`
+	LastEscalationRound   int        `json:"last_escalation_round"`
+	ReopenedFromRound     *int       `json:"reopened_from_round,omitempty"`
 	CreatedAt             time.Time  `json:"created_at"`
 	UpdatedAt             time.Time  `json:"updated_at"`
 }

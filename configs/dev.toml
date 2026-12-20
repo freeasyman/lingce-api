@@ -93,3 +93,10 @@ smtp_host = "smtpdm.aliyun.com"
 smtp_port = 465
 smtp_user = "no-reply@notify.khgl.xyz"
 smtp_pass = ""
+
+# 随访顾问邮件提醒：复用赢客专家同一套 SMTP 通道（[deal.email] + secrets），这里只控制开关、干跑与发件人。
+[followup.email]
+enabled = true
+dry_run = false
+from = "no-reply@notify.khgl.xyz"
+

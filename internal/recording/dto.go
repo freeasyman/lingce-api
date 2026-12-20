@@ -1207,6 +1207,17 @@ type TaskResponse struct {
 	ReturnedAt            *string `json:"returned_at,omitempty"`
 	ReturnedBy            *int64  `json:"returned_by,omitempty"`
 	ReturnReason          *string `json:"return_reason,omitempty"`
+	VisitAt               *string `json:"visit_at,omitempty"`
+	Diagnosis             *string `json:"diagnosis,omitempty"`
+	TreatmentSummary      *string `json:"treatment_summary,omitempty"`
+	DoctorOrders          *string `json:"doctor_orders,omitempty"`
+	Medications           *string `json:"medications,omitempty"`
+	DoctorEmployeeID      *int64  `json:"doctor_employee_id,omitempty"`
+	LastContactRound      int     `json:"last_contact_round"`
+	LastEscalationRound   int     `json:"last_escalation_round"`
+	ReopenedFromRound     *int    `json:"reopened_from_round,omitempty"`
+	Contacts              []TaskContact    `json:"contacts,omitempty"`
+	Escalations           []TaskEscalation `json:"escalations,omitempty"`
 	CreatedAt             string  `json:"created_at"`
 	UpdatedAt             string  `json:"updated_at"`
 }
@@ -1229,6 +1240,15 @@ type CompleteTaskRequest struct {
 	RevisitAttended      *bool      `json:"revisit_attended,omitempty"`
 	IssueResolved        *bool      `json:"issue_resolved,omitempty"`
 	PatientUnderstanding *string    `json:"patient_understanding,omitempty"`
+	// 随访闭环（定稿清单 v1）：一次主选择 + 每次联系一条记录 + 红黄升级。
+	Label        *string  `json:"label,omitempty"`
+	Signals      []string `json:"signals,omitempty"`
+	IssueTags    []string `json:"issue_tags,omitempty"`
+	KeyFacts     *string  `json:"key_facts,omitempty"`
+	Reason       *string  `json:"reason,omitempty"`
+	Note         *string  `json:"note,omitempty"`
+	Severity     *string  `json:"severity,omitempty"`
+	IssueSummary *string  `json:"issue_summary,omitempty"`
 }
 
 // CancelTaskRequest represents the request for cancelling a task

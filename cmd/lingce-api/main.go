@@ -424,6 +424,8 @@ func main() {
 		llmClient,
 		opportunityAlertService,
 	)
+	// 随访邮件提醒：复用赢客专家的 SMTP 通道与 send 能力；[followup.email] 只管开关、干跑与发件人。
+	recService.SetFollowupEmailConfig(cfg.Followup.Email, cfg.Deal.Email, cfg.External.TicketNotify)
 	followupAPIURL := strings.TrimRight(strings.TrimSpace(cfg.External.FollowupAPIURL), "/")
 	if followupAPIURL == "" {
 		followupAPIURL = "http://127.0.0.1:" + cfg.Server.Port
