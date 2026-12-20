@@ -780,30 +780,31 @@ func (h *Handler) replyEscalation(ctx context.Context, tenantID, taskID int64, r
 // ---------- 医生：我的患者随访 ----------
 
 type DoctorPatientItem struct {
-	ID              int64   `json:"id"`
-	Title           string  `json:"title"`
-	PatientName     string  `json:"patient_name"`
-	PatientAge      *int    `json:"patient_age,omitempty"`
-	PatientGender   *string `json:"patient_gender,omitempty"`
-	CustomerPhone   *string `json:"customer_phone,omitempty"`
-	DoctorName      string  `json:"doctor_name"`
-	DepartmentName  string  `json:"department_name"`
-	VisitAt         *string `json:"visit_at,omitempty"`
-	Diagnosis       *string `json:"diagnosis,omitempty"`
-	Treatment       *string `json:"treatment_summary,omitempty"`
-	DoctorOrders    *string `json:"doctor_orders,omitempty"`
-	Medications     *string `json:"medications,omitempty"`
-	DueAt           *string `json:"due_at,omitempty"`
-	CompletedAt     *string `json:"completed_at,omitempty"`
-	ReturnedAt      *string `json:"returned_at,omitempty"`
-	ReturnReason    *string `json:"return_reason,omitempty"`
-	Status          string  `json:"status"`
-	FollowLabel     string  `json:"follow_label"`
-	ExecutionResult string  `json:"execution_result"`
-	ContactedAt     *string `json:"contacted_at,omitempty"`
-	ExecutorName    string  `json:"executor_name"`
-	EscalationCount int     `json:"escalation_count"`
-	OpenEscalation  bool    `json:"open_escalation"`
+	ID               int64   `json:"id"`
+	Title            string  `json:"title"`
+	PatientName      string  `json:"patient_name"`
+	PatientAge       *int    `json:"patient_age,omitempty"`
+	PatientGender    *string `json:"patient_gender,omitempty"`
+	CustomerPhone    *string `json:"customer_phone,omitempty"`
+	AnonymousPatient bool    `json:"anonymous_patient"`
+	DoctorName       string  `json:"doctor_name"`
+	DepartmentName   string  `json:"department_name"`
+	VisitAt          *string `json:"visit_at,omitempty"`
+	Diagnosis        *string `json:"diagnosis,omitempty"`
+	Treatment        *string `json:"treatment_summary,omitempty"`
+	DoctorOrders     *string `json:"doctor_orders,omitempty"`
+	Medications      *string `json:"medications,omitempty"`
+	DueAt            *string `json:"due_at,omitempty"`
+	CompletedAt      *string `json:"completed_at,omitempty"`
+	ReturnedAt       *string `json:"returned_at,omitempty"`
+	ReturnReason     *string `json:"return_reason,omitempty"`
+	Status           string  `json:"status"`
+	FollowLabel      string  `json:"follow_label"`
+	ExecutionResult  string  `json:"execution_result"`
+	ContactedAt      *string `json:"contacted_at,omitempty"`
+	ExecutorName     string  `json:"executor_name"`
+	EscalationCount  int     `json:"escalation_count"`
+	OpenEscalation   bool    `json:"open_escalation"`
 }
 
 func followupStatusSQL(alias string) string {
@@ -844,7 +845,7 @@ func (h *Handler) ListDoctorPatients(w http.ResponseWriter, r *http.Request) {
 
 	query := `
 		SELECT rt.id, rt.title, COALESCE(NULLIF(c.name, ''), COALESCE(rt.customer_name, ''), ''),
-		       rt.patient_age, rt.patient_gender, rt.customer_phone,
+		       rt.patient_age, rt.patient_gender, rt.customer_phone, rt.anonymous_patient,
 		       COALESCE(rt.doctor_name, ''), COALESCE(dept.name, ''),
 		       COALESCE(rt.visit_at, r.recorded_at), rt.diagnosis, rt.treatment_summary, rt.doctor_orders, rt.medications,
 		       rt.due_at, rt.completed_at, rt.returned_at, rt.return_reason,
@@ -913,7 +914,7 @@ func (h *Handler) ListDoctorPatients(w http.ResponseWriter, r *http.Request) {
 		var item DoctorPatientItem
 		var visitAt, dueAt, completedAt, returnedAt, contactedAt *time.Time
 		var rowTotal int64
-		if err := rows.Scan(&item.ID, &item.Title, &item.PatientName, &item.PatientAge, &item.PatientGender, &item.CustomerPhone,
+		if err := rows.Scan(&item.ID, &item.Title, &item.PatientName, &item.PatientAge, &item.PatientGender, &item.CustomerPhone, &item.AnonymousPatient,
 			&item.DoctorName, &item.DepartmentName, &visitAt, &item.Diagnosis, &item.Treatment, &item.DoctorOrders, &item.Medications,
 			&dueAt, &completedAt, &returnedAt, &item.ReturnReason, &item.Status,
 			&item.FollowLabel, &item.ExecutionResult, &contactedAt, &item.ExecutorName,
@@ -1031,6 +1032,8 @@ type ExecutionSummary struct {
 	Closed    int `json:"closed"`
 	// Achieved：意图达成（最近一次联系的结果枚举判定为 reached）；达成率 = Achieved ÷ Done。
 	Achieved int `json:"achieved"`
+	// Incomplete：待补全（匿名 / 缺姓名）任务数；不计入应随访与完成率，补全后进入队列。
+	Incomplete int `json:"incomplete"`
 }
 
 type ExecutionDepartment struct {
@@ -1134,6 +1137,10 @@ func (h *Handler) GetExecutionStats(w http.ResponseWriter, r *http.Request) {
 		args = append(args, department)
 		argIndex++
 	}
+	// 执行口径与随访任务列表一致：非匿名、有名有姓。匿名/缺姓名的进「待补全」，单列计数，
+	// 不计入应随访与完成率（补全后自动进入）。
+	executableFilter := filter + " AND rt.anonymous_patient = false AND NULLIF(trim(rt.customer_name), '') IS NOT NULL"
+	incompleteFilter := filter + " AND (rt.anonymous_patient = true OR NULLIF(trim(rt.customer_name), '') IS NULL) AND COALESCE(rt.status, '') NOT IN ('completed', 'cancelled')"
 
 	query := `
 		SELECT rt.id, COALESCE(NULLIF(c.name, ''), COALESCE(rt.customer_name, ''), ''), rt.patient_age, rt.patient_gender,
@@ -1141,7 +1148,7 @@ func (h *Handler) GetExecutionStats(w http.ResponseWriter, r *http.Request) {
 		       rt.next_contact_at, COALESCE(NULLIF(ae.full_name, ''), COALESCE(ae.name, ''), ''),
 		       rt.last_contact_round, COALESCE(lc.label, ''), COALESCE(lc.execution_result, ''), COALESCE(lc.outcome, ''),
 		       COALESCE(les.reply_kind, ''), COALESCE(les.round, 0)
-	` + baseJoin + filter + " ORDER BY rt.due_at ASC NULLS LAST LIMIT 5000"
+	` + baseJoin + executableFilter + " ORDER BY rt.due_at ASC NULLS LAST LIMIT 5000"
 
 	rows, err := h.service.store.pool.Query(r.Context(), query, args...)
 	if err != nil {
@@ -1167,6 +1174,13 @@ func (h *Handler) GetExecutionStats(w http.ResponseWriter, r *http.Request) {
 	}
 	rows.Close()
 
+	// 待补全（匿名 / 缺姓名，未完成未取消）：单列，不计入应随访与完成率。
+	var incompleteCount int64
+	if err := h.service.store.pool.QueryRow(r.Context(), "SELECT COUNT(*) "+baseJoin+incompleteFilter, args...).Scan(&incompleteCount); err != nil {
+		// 统计失败不影响主报表（按 0 展示）。
+		incompleteCount = 0
+	}
+
 	// 每轮升级：一次查出本范围内所有升级，按任务归属聚合。
 	type escalationStat struct {
 		taskID     int64
@@ -1185,7 +1199,7 @@ func (h *Handler) GetExecutionStats(w http.ResponseWriter, r *http.Request) {
 		LEFT JOIN recordings r ON r.id = rt.recording_id AND r.tenant_id = rt.tenant_id
 		LEFT JOIN employees rec_emp ON rec_emp.id = r.employee_id AND rec_emp.tenant_id = rt.tenant_id
 		LEFT JOIN departments dept ON dept.id = rec_emp.department_id
-	` + filter
+	` + executableFilter
 	escRows, err := h.service.store.pool.Query(r.Context(), escQuery, args...)
 	if err != nil {
 		httputil.WriteInternalError(w, err.Error())
@@ -1321,6 +1335,7 @@ func (h *Handler) GetExecutionStats(w http.ResponseWriter, r *http.Request) {
 	}
 
 	summary.Due = summary.Done + summary.Pending + summary.Overdue
+	summary.Incomplete = int(incompleteCount)
 	departments := make([]ExecutionDepartment, 0, len(deptMap))
 	for _, item := range deptMap {
 		item.Due = item.Done + item.Pending + item.Overdue
