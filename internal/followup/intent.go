@@ -6,7 +6,7 @@ import "regexp"
 // 否则按标题/目的关键词兜底；意图最终以《随访意图与结果枚举字典》为准。
 var knownGeneratedIntents = map[string]bool{
 	"revisit": true, "exam": true, "result": true, "medication": true, "observation": true,
-	"preop": true, "question": true, "education": true, "other": true,
+	"preop": true, "question": true, "education": true, "care": true, "other": true,
 }
 
 func isKnownGeneratedIntent(code string) bool { return knownGeneratedIntents[code] }
@@ -21,7 +21,8 @@ var generatedIntentPatterns = []struct {
 	{"medication", regexp.MustCompile(`(用药|服药|降压药|吃药)`)},
 	{"exam", regexp.MustCompile(`(检查|检验|抽血|胃镜)`)},
 	{"result", regexp.MustCompile(`(结果|告知)`)},
-	{"education", regexp.MustCompile(`(宣教|饮食|康复|注意)`)},
+	{"education", regexp.MustCompile(`(宣教|饮食|康复|注意事项)`)},
+	{"care", regexp.MustCompile(`(安慰|情绪|紧张|焦虑|关怀|安抚)`)},
 }
 
 func inferGeneratedIntent(title, purpose string) string {

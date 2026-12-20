@@ -41,7 +41,7 @@ var (
 	dictionaryOutcomes  = map[string]bool{"reached": true, "not_reached": true, "escalate": true, "unknown": true}
 	dictionaryLevels    = map[string]bool{"red": true, "yellow": true, "none": true}
 	dictionaryCodeRe    = regexp.MustCompile(`^[a-z][a-z0-9_]{1,47}$`)
-	followupIntentCodes = []string{"revisit", "exam", "result", "medication", "observation", "preop", "question", "education", "other"}
+	followupIntentCodes = []string{"revisit", "exam", "result", "medication", "observation", "preop", "question", "education", "care", "other"}
 )
 
 // loadFollowupDictionaries 读取「系统内置 + 本机构」字典；同 key（kind+intent+code）机构行覆盖内置行。
