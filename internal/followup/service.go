@@ -1373,6 +1373,22 @@ func (s *Service) persistGeneratedTasks(ctx context.Context, req GenerateRequest
 		if err := applyVisitSnapshotFromAnalysis(ctx, tx, req.TenantID, req.RecordingID); err != nil {
 			return fmt.Errorf("apply visit snapshot: %w", err)
 		}
+		if _, err := tx.Exec(ctx, `
+			UPDATE recording_tasks rt
+			SET medications = p.prescription, updated_at = NOW()
+			FROM (
+				SELECT DISTINCT ON (customer_id) customer_id, content_json::jsonb ->> 'prescription' AS prescription
+				FROM emr_records
+				WHERE tenant_id = $1 AND COALESCE(content_json::jsonb ->> 'prescription', '') <> ''
+				ORDER BY customer_id, created_at DESC
+			) p
+			WHERE p.customer_id = rt.customer_id
+			  AND rt.tenant_id = $1 AND rt.recording_id = $2
+			  AND rt.source_type IN ('follow_up', 'followup')
+			  AND COALESCE(rt.medications, '') = ''
+		`, req.TenantID, req.RecordingID); err != nil {
+			return fmt.Errorf("fill prescription snapshot: %w", err)
+		}
 		if err := deleteLegacyPendingWorkerTasks(ctx, tx, req.TenantID, req.RecordingID); err != nil {
 			return err
 		}
