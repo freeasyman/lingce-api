@@ -307,6 +307,17 @@ type SignalCandidateItem struct {
 	ReviewedAt   *string `json:"reviewed_at,omitempty"`
 }
 
+// EscalationContact 本次随访的结构化内容（医生抽屉用，不再只丢一段文字）。
+type EscalationContact struct {
+	Round           int      `json:"round"`
+	SignalLabels    []string `json:"signal_labels"`
+	SituationLabels []string `json:"situation_labels"`
+	KeyFacts        string   `json:"key_facts"`
+	Note            string   `json:"note"`
+	ContactedAt     string   `json:"contacted_at,omitempty"`
+	CreatedByName   string   `json:"created_by_name,omitempty"`
+}
+
 type DoctorEscalationItem struct {
 	ID             int64   `json:"id"`
 	TaskID         int64   `json:"task_id"`
@@ -334,8 +345,12 @@ type DoctorEscalationItem struct {
 	DoctorOrders   *string `json:"doctor_orders,omitempty"`
 	Medications    *string `json:"medications,omitempty"`
 	DueAt          *string `json:"due_at,omitempty"`
-	// 本轮联系里医助新加的候选信号（待医生确认/改级别）。
+	// 本轮联系里医助新加的信号（老字段，保留兼容）。
 	Candidates []SignalCandidateItem `json:"candidates,omitempty"`
+	// 医生交代（任务背景，原文）。
+	Background string `json:"background,omitempty"`
+	// 本次随访的结构化内容（自述 / 沟通中发现 / 关键情况 / 备注 / 联系时间）。
+	Contact *EscalationContact `json:"contact,omitempty"`
 }
 
 // ListDoctorEscalations 医生「需要我处理」列表；status=pending(默认)/handled/all。
@@ -365,7 +380,7 @@ func (h *Handler) ListDoctorEscalations(w http.ResponseWriter, r *http.Request) 
 		       COALESCE(NULLIF(c.name, ''), COALESCE(rt.customer_name, ''), ''),
 		       rt.patient_age, rt.patient_gender, rt.customer_phone,
 		       COALESCE(rt.doctor_name, ''), COALESCE(dept.name, ''),
-		       COALESCE(rt.visit_at, r.recorded_at), rt.diagnosis, rt.treatment_summary, rt.doctor_orders, rt.medications, rt.due_at
+		       COALESCE(rt.visit_at, r.recorded_at), rt.diagnosis, rt.treatment_summary, rt.doctor_orders, rt.medications, rt.due_at, COALESCE(rt.background, '')
 		FROM followup_task_escalations e
 		JOIN recording_tasks rt ON rt.id = e.task_id AND rt.tenant_id = e.tenant_id
 		LEFT JOIN customers c ON c.id = rt.customer_id AND c.tenant_id = rt.tenant_id
@@ -404,7 +419,7 @@ func (h *Handler) ListDoctorEscalations(w http.ResponseWriter, r *http.Request) 
 		if err := rows.Scan(&item.ID, &item.TaskID, &item.Round, &item.Severity, &item.IssueSummary, &item.ReportText, &item.ReportedBy,
 			&item.ReportedByName, &reportedAt, &viewedAt, &item.Reply, &item.ReplyKind, &repliedAt, &closedAt,
 			&item.PatientName, &item.PatientAge, &item.PatientGender, &item.CustomerPhone,
-			&item.DoctorName, &item.DepartmentName, &visitAt, &item.Diagnosis, &item.Treatment, &item.DoctorOrders, &item.Medications, &dueAt); err != nil {
+			&item.DoctorName, &item.DepartmentName, &visitAt, &item.Diagnosis, &item.Treatment, &item.DoctorOrders, &item.Medications, &dueAt, &item.Background); err != nil {
 			httputil.WriteInternalError(w, err.Error())
 			return
 		}
@@ -456,6 +471,94 @@ func (h *Handler) ListDoctorEscalations(w http.ResponseWriter, r *http.Request) 
 		}
 		for index := range items {
 			items[index].Candidates = byTask[items[index].TaskID]
+		}
+		// 本次随访的结构化内容：按 (任务, 轮次) 取对应联系记录，并翻译信号/情况标签。
+		riskLabels := map[string]string{}
+		situationLabels := map[string]string{}
+		dictRows, dictErr := h.service.store.pool.Query(r.Context(), `
+			SELECT kind, code, label FROM followup_dictionaries
+			WHERE kind IN ('risk_signal', 'situation') AND active AND tenant_id IN (0, $1)
+			ORDER BY tenant_id ASC
+		`, tenantID)
+		if dictErr == nil {
+			for dictRows.Next() {
+				var kind, code, label string
+				if scanErr := dictRows.Scan(&kind, &code, &label); scanErr != nil {
+					break
+				}
+				if kind == "situation" {
+					situationLabels[code] = label
+				} else {
+					riskLabels[code] = label
+				}
+			}
+			dictRows.Close()
+		}
+		type contactRow struct {
+			taskID, round                  int64
+			signals, candidates, issueTags []byte
+			keyFacts, note                 string
+			contactedAt                    time.Time
+			createdByName                  string
+		}
+		contactMap := map[string]contactRow{}
+		contactRows, contactErr := h.service.store.pool.Query(r.Context(), `
+			SELECT c.task_id, c.round, c.signals, c.candidate_signals, c.issue_tags, c.key_facts, c.note, c.contacted_at,
+			       COALESCE(NULLIF(emp.full_name, ''), COALESCE(emp.name, ''), '')
+			FROM followup_task_contacts c
+			LEFT JOIN employees emp ON emp.id = c.created_by AND emp.tenant_id = c.tenant_id
+			WHERE c.tenant_id = $1 AND c.task_id = ANY($2)
+		`, tenantID, taskIDs)
+		if contactErr == nil {
+			for contactRows.Next() {
+				var row contactRow
+				if scanErr := contactRows.Scan(&row.taskID, &row.round, &row.signals, &row.candidates, &row.issueTags, &row.keyFacts, &row.note, &row.contactedAt, &row.createdByName); scanErr != nil {
+					break
+				}
+				contactMap[fmt.Sprintf("%d|%d", row.taskID, row.round)] = row
+			}
+			contactRows.Close()
+		}
+		for index := range items {
+			row, ok := contactMap[fmt.Sprintf("%d|%d", items[index].TaskID, items[index].Round)]
+			if !ok {
+				continue
+			}
+			contact := &EscalationContact{Round: int(row.round), KeyFacts: row.keyFacts, Note: row.note, ContactedAt: followupTime(row.contactedAt), CreatedByName: row.createdByName}
+			var signalCodes, candidateLabels, issueCodes []string
+			_ = json.Unmarshal(row.signals, &signalCodes)
+			_ = json.Unmarshal(row.candidates, &candidateLabels)
+			_ = json.Unmarshal(row.issueTags, &issueCodes)
+			seen := map[string]bool{}
+			appendUnique := func(list *[]string, value string) {
+				value = strings.TrimSpace(value)
+				if value == "" || seen[value] {
+					return
+				}
+				seen[value] = true
+				*list = append(*list, value)
+			}
+			for _, code := range signalCodes {
+				if code == "none" {
+					continue
+				}
+				if label, found := riskLabels[code]; found {
+					appendUnique(&contact.SignalLabels, label)
+				} else {
+					appendUnique(&contact.SignalLabels, code)
+				}
+			}
+			for _, label := range candidateLabels {
+				appendUnique(&contact.SignalLabels, label)
+			}
+			for _, tag := range issueCodes {
+				if label, found := situationLabels[tag]; found {
+					appendUnique(&contact.SituationLabels, label)
+				} else {
+					appendUnique(&contact.SituationLabels, tag)
+				}
+			}
+			items[index].Contact = contact
 		}
 	}
 	httputil.WriteSuccess(w, map[string]any{"items": items})
