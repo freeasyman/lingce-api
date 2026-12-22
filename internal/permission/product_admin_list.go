@@ -127,6 +127,9 @@ WHERE e.tenant_id = $1
 			if !availableProducts[spec.Product] {
 				continue
 			}
+			if seen[spec.Product] == nil {
+				seen[spec.Product] = make(map[int64]struct{})
+			}
 			for _, id := range ids {
 				if _, ok := seen[spec.Product][id]; ok {
 					continue

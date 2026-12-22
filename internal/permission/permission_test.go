@@ -204,6 +204,37 @@ func TestIsAdminRoleCodeExactMatch(t *testing.T) {
 	}
 }
 
+func TestListProductAdminsIncludesInstitutionAdminsByDefault(t *testing.T) {
+	pool := testPool(t)
+	f := newFixture(t, pool)
+	ctx := context.Background()
+
+	// 新机构没有显式产品管理员行；机构管理员仍应作为六个产品的默认管理员出现。
+	adminID := f.addEmployee(t, pool, "默认产品管理员", "admin", "admin", false, true)
+	rows, err := permission.ListProductAdmins(ctx, pool, f.TenantID)
+	if err != nil {
+		t.Fatalf("list product admins: %v", err)
+	}
+	products := make(map[string]bool)
+	for _, row := range rows {
+		if row.EmployeeID == adminID {
+			products[row.Product] = true
+		}
+	}
+	for _, product := range []string{
+		permission.ProductContent,
+		permission.ProductEMR,
+		permission.ProductDealExpert,
+		permission.ProductPatientOps,
+		permission.ProductFollowup,
+		permission.ProductCompliance,
+	} {
+		if !products[product] {
+			t.Fatalf("institution admin %d not listed as default admin for product %s (rows=%#v)", adminID, product, rows)
+		}
+	}
+}
+
 func TestEnsureInstitutionAdminGrantsIdempotent(t *testing.T) {
 	pool := testPool(t)
 	f := newFixture(t, pool)

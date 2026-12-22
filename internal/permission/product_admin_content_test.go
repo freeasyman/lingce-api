@@ -17,7 +17,7 @@ func TestContentProductAdminRoundTrip(t *testing.T) {
 	f := newFixture(t, pool)
 	ctx := context.Background()
 
-	adminID := f.addEmployee(t, pool, "内容管理员", "admin", "admin", false, true)
+	adminID := f.addEmployee(t, pool, "内容管理员", "", "", false, false)
 
 	result, err := permission.SetProductAdmin(ctx, pool, permission.ProductContent, f.TenantID, adminID, adminID, true)
 	if err != nil {
