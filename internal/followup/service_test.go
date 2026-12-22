@@ -46,7 +46,7 @@ func testService(t *testing.T) *Service {
 	t.Cleanup(pool.Close)
 	_, err = pool.Exec(ctx, `
 	CREATE TABLE tenants (id bigint PRIMARY KEY, deleted_at timestamp);
-	CREATE TABLE employees (id bigint PRIMARY KEY, tenant_id bigint, deleted_at timestamp);
+	CREATE TABLE employees (id bigint PRIMARY KEY, tenant_id bigint, role text, is_admin boolean NOT NULL DEFAULT FALSE, is_primary boolean NOT NULL DEFAULT FALSE, deleted_at timestamp);
 	CREATE TABLE customers (id bigint PRIMARY KEY, tenant_id bigint, patient_id bigint, deleted_at timestamp);
 	CREATE TABLE institution_employee_roles (id bigint PRIMARY KEY, tenant_id bigint, employee_id bigint, role_code text, updated_at timestamp, created_at timestamp);
 	CREATE TABLE encounters (id bigint PRIMARY KEY, tenant_id bigint, source_type text, source_id bigint, provider_id bigint, patient_id bigint);

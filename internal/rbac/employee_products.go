@@ -100,6 +100,11 @@ ORDER BY e.id`, tenantID)
 	if err != nil {
 		return nil, fmt.Errorf("list tenant employees: %w", err)
 	}
+	adminIDs, err := permission.ListInstitutionAdminIDs(ctx, q, tenantID)
+	if err != nil {
+		rows.Close()
+		return nil, err
+	}
 	result := make([]EmployeeProductRow, 0, 32)
 	index := map[int64]int{}
 	for rows.Next() {
@@ -108,7 +113,7 @@ ORDER BY e.id`, tenantID)
 			rows.Close()
 			return nil, fmt.Errorf("scan tenant employee: %w", err)
 		}
-		item.IsAdmin = item.RoleCode == "admin"
+		_, item.IsAdmin = adminIDs[item.EmployeeID]
 		result = append(result, item)
 		index[item.EmployeeID] = len(result) - 1
 	}
@@ -179,7 +184,10 @@ func EffectiveEmployeeProducts(ctx context.Context, q *pgxpool.Pool, tenantID, e
 	if err != nil {
 		return "", nil, err
 	}
-	isAdmin := role == "admin"
+	isAdmin, err := permission.IsInstitutionAdmin(ctx, q, tenantID, employeeID)
+	if err != nil {
+		return "", nil, err
+	}
 
 	overrides := map[string]bool{}
 	rows, err := q.Query(ctx, `
@@ -235,7 +243,11 @@ func SetEmployeeProducts(ctx context.Context, q *pgxpool.Pool, tenantID, employe
 	if err != nil {
 		return err
 	}
-	if role == "admin" {
+	isAdmin, err := permission.IsInstitutionAdmin(ctx, q, tenantID, employeeID)
+	if err != nil {
+		return err
+	}
+	if isAdmin {
 		return fmt.Errorf("机构管理员默认拥有全部产品，无需单独配置")
 	}
 

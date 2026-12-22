@@ -32,6 +32,7 @@ type LoginUser struct {
 	Role           string  `json:"role"`
 	RoleCode       string  `json:"role_code,omitempty"`
 	RoleName       string  `json:"role_name,omitempty"`
+	IsAdmin        bool    `json:"is_admin"`
 	DepartmentName string  `json:"department_name,omitempty"`
 	TenantID       *int64  `json:"tenant_id"`
 	TenantName     *string `json:"tenant_name,omitempty"`

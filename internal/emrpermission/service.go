@@ -35,6 +35,7 @@ func (s *Service) ListEmployeePermissions(ctx context.Context, tenantID int64) (
 	}
 	for _, item := range items {
 		if _, ok := adminIDs[item.EmployeeID]; ok {
+			item.IsAdmin = true
 			item.EmrPermission = adminAssignmentView(tenantID, item.EmployeeID, item.EmrPermission)
 		}
 	}

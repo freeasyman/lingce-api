@@ -175,9 +175,19 @@ func (s *Service) CreateForAnalysis(ctx context.Context, tenantID, recordingID i
 	if hasTasks && signalLevel == "紧要" {
 		var adminID int64
 		if err := s.pool.QueryRow(ctx, `
-			SELECT id FROM employees
-			WHERE tenant_id = $1 AND role = 'admin' AND deleted_at IS NULL
-			ORDER BY id LIMIT 1
+			SELECT e.id FROM employees e
+			WHERE e.tenant_id = $1 AND e.deleted_at IS NULL
+			  AND (
+			      COALESCE(e.is_admin, FALSE)
+			      OR COALESCE(e.is_primary, FALSE)
+			      OR lower(trim(COALESCE(e.role, ''))) = 'admin'
+			      OR EXISTS (
+			          SELECT 1 FROM institution_employee_roles ier
+			          WHERE ier.employee_id = e.id AND ier.tenant_id = e.tenant_id
+			            AND lower(trim(COALESCE(ier.role_code, ''))) = 'admin'
+			      )
+			  )
+			ORDER BY COALESCE(e.is_primary, FALSE) DESC, e.id LIMIT 1
 		`, tenantID).Scan(&adminID); err == nil && adminID > 0 {
 			if err := s.createEvent(ctx, tenantID, recordingID, version, adminID, "manager", name, pushName, map[string]any{"reason": "manager_signal"}); err != nil {
 				return err
@@ -277,9 +287,19 @@ func (s *Service) BackfillInterventionSignals(ctx context.Context, tenantID int6
 		}
 		var adminID int64
 		if err := s.pool.QueryRow(ctx, `
-			SELECT id FROM employees
-			WHERE tenant_id = $1 AND role = 'admin' AND deleted_at IS NULL
-			ORDER BY id LIMIT 1
+			SELECT e.id FROM employees e
+			WHERE e.tenant_id = $1 AND e.deleted_at IS NULL
+			  AND (
+			      COALESCE(e.is_admin, FALSE)
+			      OR COALESCE(e.is_primary, FALSE)
+			      OR lower(trim(COALESCE(e.role, ''))) = 'admin'
+			      OR EXISTS (
+			          SELECT 1 FROM institution_employee_roles ier
+			          WHERE ier.employee_id = e.id AND ier.tenant_id = e.tenant_id
+			            AND lower(trim(COALESCE(ier.role_code, ''))) = 'admin'
+			      )
+			  )
+			ORDER BY COALESCE(e.is_primary, FALSE) DESC, e.id LIMIT 1
 		`, tenantID).Scan(&adminID); err != nil || adminID <= 0 {
 			continue
 		}

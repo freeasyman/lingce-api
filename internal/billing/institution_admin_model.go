@@ -3,7 +3,8 @@ package billing
 // 运营端「机构管理员管理」的数据契约。
 //
 // 存储事实（与仓库现状一致）：
-//   · 机构管理员 = employees 中拥有 institution_employee_roles(role_code=admin) 的员工；
+//   · 机构管理员身份 = employees.is_admin（独立身份，可同时拥有医生等业务岗位角色），
+//     兼容旧口径 institution_employee_roles(role_code=admin) / employees.role=admin；
 //   · 主管理员 = employees.is_primary（迁移 20261112_011 新增，每租户最多一个有效主管理员）；
 //   · 登录、角色、EMR 权限都沿用 employees / institution_employee_roles / institution_roles，
 //     不另建账号体系（operations_admins 是运营端账号表，机构管理员不写那里）。

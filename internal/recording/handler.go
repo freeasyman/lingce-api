@@ -11,6 +11,7 @@ import (
 
 	"github.com/freeasyman/lingce-api/internal/followuppermission"
 	"github.com/freeasyman/lingce-api/internal/middleware"
+	"github.com/freeasyman/lingce-api/internal/permission"
 	"github.com/freeasyman/lingce-api/internal/router"
 	"github.com/freeasyman/lingce-api/internal/tenancy"
 	"github.com/freeasyman/lingce-api/pkg/auth"
@@ -863,16 +864,8 @@ func (h *Handler) UpdateRecording(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) isTenantRecordingAdmin(ctx context.Context, tenantID, employeeID int64) bool {
-	var found int
-	err := h.service.store.pool.QueryRow(ctx, `
-		SELECT 1
-		FROM institution_employee_roles
-		WHERE tenant_id = $1
-		  AND employee_id = $2
-		  AND lower(role_code) IN ('admin', 'institution_admin')
-		LIMIT 1
-	`, tenantID, employeeID).Scan(&found)
-	return err == nil && found == 1
+	admin, err := permission.IsInstitutionAdmin(ctx, h.service.store.pool, tenantID, employeeID)
+	return err == nil && admin
 }
 
 func isLinkCustomerOnly(req UpdateRecordingRequest) bool {

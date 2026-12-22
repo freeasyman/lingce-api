@@ -64,12 +64,13 @@ const institutionAdminOrder = `
 ORDER BY COALESCE(e.is_primary, FALSE) DESC, e.id
 `
 
-// ListInstitutionAdminRows 返回机构的全部管理员（admin 角色或主管理员）。
+// ListInstitutionAdminRows 返回机构的全部管理员（独立的 is_admin 身份、主管理员或旧 admin 角色）。
 func (s *Store) ListInstitutionAdminRows(ctx context.Context, tenantID int64) ([]institutionAdminRow, error) {
 	rows, err := s.pool.Query(ctx, institutionAdminSelect+`
 WHERE e.tenant_id = $1
   AND e.deleted_at IS NULL
-  AND (COALESCE(e.is_primary, FALSE)
+  AND (COALESCE(e.is_admin, FALSE)
+       OR COALESCE(e.is_primary, FALSE)
        OR lower(COALESCE(NULLIF(ier.role_code, ''), r.code, '')) = 'admin')
 `+institutionAdminOrder, tenantID)
 	if err != nil {
@@ -239,13 +240,16 @@ WHERE e.tenant_id = $1
       WHERE e2.tenant_id = $1
         AND e2.deleted_at IS NULL
         AND lower(COALESCE(e2.is_active::text, 'true')) IN ('1', 't', 'true', 'yes')
-        AND EXISTS (
-            SELECT 1
-            FROM institution_employee_roles er
-            LEFT JOIN institution_roles r ON r.id = er.role_id AND r.deleted_at IS NULL
-            WHERE er.tenant_id = e2.tenant_id
-              AND er.employee_id = e2.id
-              AND lower(COALESCE(NULLIF(er.role_code, ''), r.code, '')) = 'admin'
+        AND (
+            COALESCE(e2.is_admin, FALSE)
+            OR EXISTS (
+                SELECT 1
+                FROM institution_employee_roles er
+                LEFT JOIN institution_roles r ON r.id = er.role_id AND r.deleted_at IS NULL
+                WHERE er.tenant_id = e2.tenant_id
+                  AND er.employee_id = e2.id
+                  AND lower(COALESCE(NULLIF(er.role_code, ''), r.code, '')) = 'admin'
+            )
         )
       ORDER BY CASE
                    WHEN trim(COALESCE(e2.phone, '')) = (
@@ -303,9 +307,9 @@ func (s *Store) InsertInstitutionAdminTx(ctx context.Context, tx pgx.Tx, input i
 	if err := tx.QueryRow(ctx, `
 INSERT INTO employees (
     tenant_id, username, password_hash, name, full_name, phone, email,
-    department_id, session_version, is_active, is_primary, created_at, updated_at
+    department_id, session_version, is_active, is_primary, is_admin, created_at, updated_at
 )
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1, 1, $9, NOW(), NOW())
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1, 1, $9, TRUE, NOW(), NOW())
 RETURNING id`,
 		input.TenantID, input.Username, input.PasswordHash, input.Name, input.Name,
 		input.Phone, input.Email, nullableIDFromPtr(input.DepartmentID), input.IsPrimary,

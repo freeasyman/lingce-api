@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/freeasyman/lingce-api/internal/emrtemplate"
+	"github.com/freeasyman/lingce-api/internal/permission"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -45,6 +46,12 @@ func (s *Store) EmployeeHasInstitutionMenuAccess(ctx context.Context, employeeID
 	if err != nil {
 		return false, fmt.Errorf("load employee role for menu access: %w", err)
 	}
+	// 管理员身份独立于岗位角色：管理员兼医生时角色码是 doctor，
+	// 部门菜单仍需按管理员口径放行。
+	isAdmin, err := permission.IsInstitutionAdmin(ctx, s.pool, tenantID, employeeID)
+	if err != nil {
+		return false, fmt.Errorf("load employee admin identity: %w", err)
+	}
 
 	var menuActive bool
 	if err := s.pool.QueryRow(ctx, `
@@ -69,14 +76,14 @@ func (s *Store) EmployeeHasInstitutionMenuAccess(ctx context.Context, employeeID
 			SELECT 1
 			FROM institution_role_menus
 			WHERE tenant_id = $1
-			  AND lower(trim(role_code)) = $2
 			  AND lower(trim(menu_code)) = $3
+			  AND (lower(trim(role_code)) = $2 OR ($4 AND lower(trim(role_code)) = 'admin'))
 		)
-	`, tenantID, roleCode, menuCode).Scan(&granted); err != nil {
+	`, tenantID, roleCode, menuCode, isAdmin).Scan(&granted); err != nil {
 		return false, fmt.Errorf("check role menu grant: %w", err)
 	}
 	if !granted {
-		if roleCode != "admin" {
+		if roleCode != "admin" && !isAdmin {
 			return false, nil
 		}
 		if err := s.pool.QueryRow(ctx, `

@@ -204,14 +204,17 @@ func (s *pgEmailStore) DefaultManager(ctx context.Context, tenantID, ownerEmploy
 		FROM employees e
 		WHERE e.tenant_id = $1 AND e.deleted_at IS NULL
 		  AND (
-		    e.role = 'admin'
+		    COALESCE(e.is_admin, FALSE)
+		    OR COALESCE(e.is_primary, FALSE)
+		    OR lower(trim(COALESCE(e.role, ''))) = 'admin'
 		    OR EXISTS (
 		      SELECT 1 FROM institution_employee_roles ier
 		      WHERE ier.employee_id = e.id AND ier.tenant_id = e.tenant_id
-		        AND lower(trim(ier.role_code)) = 'admin'
+		        AND lower(trim(COALESCE(ier.role_code, ''))) = 'admin'
 		    )
 		  )
-		ORDER BY CASE WHEN e.role = 'admin' THEN 0 ELSE 1 END, e.id
+		ORDER BY COALESCE(e.is_primary, FALSE) DESC, COALESCE(e.is_admin, FALSE) DESC,
+		         CASE WHEN lower(trim(COALESCE(e.role, ''))) = 'admin' THEN 0 ELSE 1 END, e.id
 		LIMIT 1
 	`, tenantID).Scan(&adminID)
 	if errors.Is(err, pgx.ErrNoRows) {

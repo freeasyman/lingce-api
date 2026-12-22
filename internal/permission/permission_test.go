@@ -160,6 +160,37 @@ func TestLoadInstitutionIdentity(t *testing.T) {
 	}
 }
 
+func TestLoadInstitutionIdentityIndependentAdminFlag(t *testing.T) {
+	pool := testPool(t)
+	f := newFixture(t, pool)
+	ctx := context.Background()
+
+	// 管理员身份独立于岗位角色：医生 + is_admin 应当同时保留医生角色并判定为管理员。
+	doctorAdmin := f.addEmployee(t, pool, "管理员兼医生", "", "doctor", false, false)
+	if _, err := pool.Exec(ctx, `UPDATE employees SET is_admin = TRUE WHERE id = $1`, doctorAdmin); err != nil {
+		t.Fatalf("mark employee is_admin: %v", err)
+	}
+
+	identity, err := permission.LoadInstitutionIdentity(ctx, pool, f.TenantID, doctorAdmin)
+	if err != nil {
+		t.Fatalf("load identity: %v", err)
+	}
+	if identity == nil {
+		t.Fatal("identity = nil")
+	}
+	if !identity.Admin {
+		t.Fatal("expected is_admin doctor to be recognized as institution admin")
+	}
+
+	ids, err := permission.ListInstitutionAdminIDs(ctx, pool, f.TenantID)
+	if err != nil {
+		t.Fatalf("list admin ids: %v", err)
+	}
+	if _, ok := ids[doctorAdmin]; !ok {
+		t.Fatalf("is_admin doctor %d missing from admin ids", doctorAdmin)
+	}
+}
+
 func TestIsAdminRoleCodeExactMatch(t *testing.T) {
 	for _, value := range []string{"admin", "Admin", " ADMIN "} {
 		if !permission.IsAdminRoleCode(value) {

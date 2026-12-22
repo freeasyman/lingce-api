@@ -1955,10 +1955,22 @@ func (s *InstitutionService) ensureInstitutionAccessBaseline(ctx context.Context
 		return fmt.Errorf("补机构菜单权限失败: %w", err)
 	}
 	rows, err := s.store.pool.Query(ctx, `
-		SELECT DISTINCT er.employee_id
-		FROM institution_employee_roles er
-		JOIN employees e ON e.id = er.employee_id AND e.deleted_at IS NULL
-		WHERE er.tenant_id = $1 AND lower(trim(er.role_code)) = 'admin'
+		SELECT DISTINCT e.id
+		FROM employees e
+		WHERE e.tenant_id = $1
+		  AND e.deleted_at IS NULL
+		  AND (
+		      COALESCE(e.is_admin, FALSE)
+		      OR COALESCE(e.is_primary, FALSE)
+		      OR lower(trim(COALESCE(e.role, ''))) = 'admin'
+		      OR EXISTS (
+		          SELECT 1
+		          FROM institution_employee_roles er
+		          WHERE er.tenant_id = e.tenant_id
+		            AND er.employee_id = e.id
+		            AND lower(trim(COALESCE(er.role_code, ''))) = 'admin'
+		      )
+		  )
 	`, tenantID)
 	if err != nil {
 		return fmt.Errorf("查询机构管理员失败: %w", err)

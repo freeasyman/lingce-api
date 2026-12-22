@@ -1589,12 +1589,27 @@ func (s *Store) SetEmployeeRole(ctx context.Context, employeeID, roleID int64) e
 		if err := s.upsertInstitutionEmployeeRoleTx(ctx, tx, tenantID, employeeID, institutionRoleID, roleCode, "manual"); err != nil {
 			return err
 		}
+		if roleCode == "admin" {
+			if _, err := tx.Exec(ctx, `
+				UPDATE employees
+				SET is_admin = TRUE, updated_at = NOW()
+				WHERE id = $1 AND tenant_id = $2 AND deleted_at IS NULL
+			`, employeeID, tenantID); err != nil {
+				return fmt.Errorf("mark employee as institution admin: %w", err)
+			}
+		}
 		if err := tx.Commit(ctx); err != nil {
 			return err
 		}
 		// 岗位默认产品一并补基础权限，保证「看得到产品就能用」。
 		if err := permission.EnsureEmployeeProductGrants(ctx, s.pool, tenantID, employeeID, 0, RoleDefaultProducts(roleCode)); err != nil {
 			return err
+		}
+		if roleCode == "admin" {
+			// 管理员角色同样代表机构管理员身份，补齐/升级六个产品的管理员权限。
+			if err := permission.UpgradeInstitutionAdminGrants(ctx, s.pool, tenantID, employeeID, 0); err != nil {
+				return err
+			}
 		}
 		return nil
 	}

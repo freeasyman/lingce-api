@@ -1,8 +1,10 @@
 // Package permission 汇总机构员工的身份判定与产品管理员默认授权。
 //
-// 机构管理员有两个历史来源，权限判定必须同时认：
-//  1. employees.role = 'admin'（机构早期/存量数据）；
-//  2. institution_employee_roles.role_code = 'admin'（机构 RBAC 的正式角色）。
+// 机构管理员身份与岗位角色解耦后，权限判定必须同时认：
+//  1. employees.is_admin = true（独立管理员身份）；
+//  2. employees.role = 'admin'（机构早期/存量数据）；
+//  3. employees.is_primary = true（显式主管理员）；
+//  4. institution_employee_roles.role_code = 'admin'（机构 RBAC 的旧管理员角色）。
 //
 // 只做精确匹配（lower + trim 后等于 admin），doctor / consultant / nurse /
 // director / institution_admin 等其它角色不会被误判为管理员。
@@ -55,7 +57,9 @@ func LoadInstitutionIdentity(ctx context.Context, q Querier, tenantID, employeeI
 	var identity InstitutionIdentity
 	err := q.QueryRow(ctx, `
 		SELECT COALESCE(lower(trim(e.role)), ''),
-		       COALESCE(lower(trim(e.role)), '') = 'admin'
+		       COALESCE(e.is_admin, FALSE)
+		         OR COALESCE(e.is_primary, FALSE)
+		         OR COALESCE(lower(trim(e.role)), '') = 'admin'
 		         OR EXISTS (
 		             SELECT 1
 		             FROM institution_employee_roles ier
@@ -101,7 +105,9 @@ func ListInstitutionAdminIDs(ctx context.Context, q Queryer, tenantID int64) (ma
 		WHERE e.tenant_id = $1
 		  AND e.deleted_at IS NULL
 		  AND (
-		      lower(trim(COALESCE(e.role, ''))) = 'admin'
+		      COALESCE(e.is_admin, FALSE)
+		      OR COALESCE(e.is_primary, FALSE)
+		      OR lower(trim(COALESCE(e.role, ''))) = 'admin'
 		      OR EXISTS (
 		          SELECT 1
 		          FROM institution_employee_roles ier

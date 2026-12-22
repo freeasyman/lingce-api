@@ -16,6 +16,7 @@ import (
 	"golang.org/x/crypto/bcrypt"
 
 	"github.com/freeasyman/lingce-api/internal/contract"
+	"github.com/freeasyman/lingce-api/internal/permission"
 	"github.com/freeasyman/lingce-api/pkg/auth"
 	"github.com/freeasyman/lingce-api/pkg/sms"
 )
@@ -74,6 +75,11 @@ func (s *Service) resolveInstitutionRoleCode(ctx context.Context, tenantID, empl
 		return ""
 	}
 	return roleCode
+}
+
+func (s *Service) isInstitutionAdmin(ctx context.Context, tenantID, employeeID int64) bool {
+	admin, err := permission.IsInstitutionAdmin(ctx, s.store.pool, tenantID, employeeID)
+	return err == nil && admin
 }
 
 // LoginAdmin authenticates an operations admin
@@ -214,6 +220,7 @@ func (s *Service) LoginEmployee(ctx context.Context, username, password string, 
 
 	roleCode := s.resolveInstitutionRoleCode(ctx, employee.TenantID, employee.ID)
 	roleName, _ := s.store.GetLatestEmployeeRoleName(ctx, employee.TenantID, employee.ID)
+	isAdmin := s.isInstitutionAdmin(ctx, employee.TenantID, employee.ID)
 	departmentName := ""
 	if employee.DepartmentID != nil && *employee.DepartmentID > 0 {
 		departmentName, _ = s.store.GetDepartmentName(ctx, employee.TenantID, *employee.DepartmentID)
@@ -239,6 +246,7 @@ func (s *Service) LoginEmployee(ctx context.Context, username, password string, 
 			Role:           firstNonEmpty(roleName, roleCode, string(auth.UserTypeEmployee)),
 			RoleCode:       roleCode,
 			RoleName:       roleName,
+			IsAdmin:        isAdmin,
 			DepartmentName: departmentName,
 			TenantID:       &employee.TenantID,
 			TenantName:     &tenant.Name,
@@ -253,6 +261,7 @@ func (s *Service) LoginEmployee(ctx context.Context, username, password string, 
 			"medical_department_code": employee.MedicalDepartmentCode,
 			"role_code":               roleCode,
 			"role_name":               roleName,
+			"is_admin":                isAdmin,
 		},
 	}, nil
 }
@@ -336,6 +345,7 @@ func (s *Service) LoginMobile(ctx context.Context, username, password string, te
 	}
 
 	roleCode := s.resolveInstitutionRoleCode(ctx, employee.TenantID, employee.ID)
+	isAdmin := s.isInstitutionAdmin(ctx, employee.TenantID, employee.ID)
 	departmentName := ""
 	if employee.DepartmentID != nil && *employee.DepartmentID > 0 {
 		departmentName, _ = s.store.GetDepartmentName(ctx, employee.TenantID, *employee.DepartmentID)
@@ -356,6 +366,7 @@ func (s *Service) LoginMobile(ctx context.Context, username, password string, te
 			Phone:          employee.Phone,
 			Role:           firstNonEmpty(roleCode, string(auth.UserTypeMobile)),
 			RoleCode:       roleCode,
+			IsAdmin:        isAdmin,
 			DepartmentName: departmentName,
 			TenantID:       &employee.TenantID,
 			TenantName:     &tenant.Name,
@@ -366,6 +377,7 @@ func (s *Service) LoginMobile(ctx context.Context, username, password string, te
 			"full_name": employee.FullName,
 			"phone":     employee.Phone,
 			"role_code": roleCode,
+			"is_admin":  isAdmin,
 		},
 	}, nil
 }
@@ -428,6 +440,7 @@ func (s *Service) GetMe(ctx context.Context, userID int64, userType auth.UserTyp
 			return nil, fmt.Errorf("failed to get employee: %w", err)
 		}
 		roleCode := employee.RoleCode
+		isAdmin := s.isInstitutionAdmin(ctx, employee.TenantID, employee.ID)
 		me := &MeResponse{
 			UserID:   employee.ID,
 			UserType: string(userType),
@@ -442,6 +455,7 @@ func (s *Service) GetMe(ctx context.Context, userID int64, userType auth.UserTyp
 				"medical_department_code": employee.MedicalDepartmentCode,
 				"is_active":               employee.IsActive,
 				"role_code":               roleCode,
+				"is_admin":                isAdmin,
 			},
 		}
 		return me, nil

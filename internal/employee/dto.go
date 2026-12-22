@@ -10,6 +10,7 @@ type CreateEmployeeRequest struct {
 	Email                 string  `json:"email"`
 	DepartmentID          *int64  `json:"department_id,omitempty"`
 	MedicalDepartmentCode *string `json:"medical_department_code,omitempty"`
+	IsAdmin               bool    `json:"is_admin,omitempty"`
 }
 
 // UpdateEmployeeRequest represents a request to update an employee
@@ -19,6 +20,7 @@ type UpdateEmployeeRequest struct {
 	Email                 *string `json:"email,omitempty"`
 	DepartmentID          *int64  `json:"department_id,omitempty"`
 	MedicalDepartmentCode *string `json:"medical_department_code,omitempty"`
+	IsAdmin               *bool   `json:"is_admin,omitempty"`
 	IsActive              *bool   `json:"is_active,omitempty"`
 }
 
@@ -40,6 +42,7 @@ type EmployeeResponse struct {
 	RoleCode              string `json:"role_code,omitempty"`
 	Role                  string `json:"role,omitempty"`
 	SessionVersion        int    `json:"session_version"`
+	IsAdmin               bool   `json:"is_admin"`
 	IsActive              bool   `json:"is_active"`
 	CreatedAt             string `json:"created_at"`
 	UpdatedAt             string `json:"updated_at"`

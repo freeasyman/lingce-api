@@ -229,6 +229,37 @@ func disableProductGrant(ctx context.Context, q QueryExecer, spec *productGrantS
 	`, spec.Table), tenantID, employeeID, actor)
 }
 
+// UpgradeInstitutionAdminGrants 把员工在六个产品上的权限升级为产品管理员口径。
+// 用于“已有业务岗位的员工被授予机构管理员身份”的场景：不同产品的权限表可能已有
+// 普通岗位行，EnsureInstitutionAdminGrants 的 DO NOTHING 不会把它们升级，
+// 由本函数强制 upsert，确保管理员在原始权限查询里也具备完整管理员能力。
+func UpgradeInstitutionAdminGrants(ctx context.Context, q QueryExecer, tenantID, employeeID, actorID int64) error {
+	if q == nil || tenantID <= 0 || employeeID <= 0 {
+		return fmt.Errorf("permission: tenant_id and employee_id are required")
+	}
+	var actor *int64
+	if actorID > 0 {
+		value := actorID
+		actor = &value
+	}
+	for _, spec := range productGrantSpecs {
+		if spec.SkipReason != "" {
+			continue
+		}
+		exists, err := tableExists(ctx, q, spec.Table)
+		if err != nil {
+			return err
+		}
+		if !exists {
+			continue
+		}
+		if _, err := upsertAdminGrant(ctx, q, spec, tenantID, employeeID, actor); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // EnsureInstitutionAdminGrants 给一个机构管理员补齐六个产品的默认管理员权限。
 //
 // 幂等：每张表都是 INSERT ... ON CONFLICT (tenant_id, employee_id) DO NOTHING，
@@ -378,7 +409,7 @@ type InstitutionAdmin struct {
 
 // FindInstitutionPrimaryAdmin 选出一个机构用于默认授权的主管理员：
 //  1. employees.is_primary = true 的员工；
-//  2. 没有显式主管理员时，兜底取 id 最小的启用 admin 角色员工（与 20261112_011 迁移口径一致）。
+//  2. 没有显式主管理员时，兜底取 id 最小的启用管理员员工（is_admin / admin 角色）。
 //
 // 返回 nil 表示该机构没有可用的管理员（命令会记录并跳过）。
 func FindInstitutionPrimaryAdmin(ctx context.Context, q Querier, tenantID int64) (*InstitutionAdmin, error) {
@@ -425,7 +456,9 @@ func FindInstitutionPrimaryAdmin(ctx context.Context, q Querier, tenantID int64)
 	query := fmt.Sprintf(baseSelect, `'admin_role'`, `
 		AND CASE WHEN e.is_active::text IN ('1','t','true','TRUE','yes') THEN TRUE ELSE FALSE END
 		AND (
-		    lower(trim(COALESCE(e.role, ''))) = 'admin'
+		    COALESCE(e.is_admin, FALSE)
+		    OR COALESCE(e.is_primary, FALSE)
+		    OR lower(trim(COALESCE(e.role, ''))) = 'admin'
 		    OR EXISTS (
 		        SELECT 1 FROM institution_employee_roles ier
 		        WHERE ier.employee_id = e.id
