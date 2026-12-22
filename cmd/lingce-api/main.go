@@ -42,6 +42,7 @@ import (
 	"github.com/freeasyman/lingce-api/internal/his"
 	"github.com/freeasyman/lingce-api/internal/institutionreport"
 	"github.com/freeasyman/lingce-api/internal/knowledge"
+	"github.com/freeasyman/lingce-api/internal/manual"
 	"github.com/freeasyman/lingce-api/internal/middleware"
 	"github.com/freeasyman/lingce-api/internal/mobile"
 	"github.com/freeasyman/lingce-api/internal/opportunityalert"
@@ -254,6 +255,13 @@ func main() {
 	authService.SetTestCaptchaBypass(cfg.App.Env, cfg.App.TestCaptchaCode)
 	authHandler := auth.NewHandler(authService)
 	authHandler.RegisterRoutes(mux, cfg.JWT.Secret, pool)
+
+	// Private onboarding manual: served from API data, never from web public assets.
+	manualDataDir := strings.TrimSpace(os.Getenv("LINGCE_MANUAL_DATA_DIR"))
+	if manualDataDir == "" {
+		manualDataDir = "./data/manual"
+	}
+	manual.NewHandler(manualDataDir).RegisterRoutes(mux, cfg.JWT.Secret)
 
 	// Register tenant/sysconfig modules
 	tenantStore := tenant.NewStore(pool)
