@@ -16,6 +16,7 @@ type Employee struct {
 	RoleCode              string     `json:"role_code,omitempty"`
 	RoleName              string     `json:"role,omitempty"`
 	SessionVersion        int        `json:"session_version"`
+	IsAdmin               bool       `json:"is_admin"`
 	IsActive              bool       `json:"is_active"`
 	CreatedAt             time.Time  `json:"created_at"`
 	UpdatedAt             time.Time  `json:"updated_at"`

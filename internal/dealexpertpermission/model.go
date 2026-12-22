@@ -107,6 +107,7 @@ type EmployeePermissionRow struct {
 	DepartmentID int64       `json:"department_id,omitempty"`
 	Department   string      `json:"department_name,omitempty"`
 	IsActive     bool        `json:"is_active"`
+	IsAdmin      bool        `json:"is_admin"`
 	Role         string      `json:"role"`
 	RoleCodes    []string    `json:"role_codes,omitempty"`
 	Permission   *Assignment `json:"permission,omitempty"`

@@ -112,5 +112,6 @@ type EmployeePermissionRow struct {
 	OrgRoleCode           string      `json:"org_role_code,omitempty"`
 	OrgRoleName           string      `json:"org_role_name,omitempty"`
 	IsActive              bool        `json:"is_active"`
+	IsAdmin               bool        `json:"is_admin"`
 	EmrPermission         *Assignment `json:"emr_permission,omitempty"`
 }

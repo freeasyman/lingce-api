@@ -473,8 +473,8 @@ func (s *Store) createDefaultTenantAdminTx(ctx context.Context, tx pgx.Tx, tenan
 
 	var employeeID int64
 	err = tx.QueryRow(ctx, `
-		INSERT INTO employees (tenant_id, username, password_hash, name, full_name, phone, email, department_id, session_version, is_active, created_at, updated_at)
-		VALUES ($1, $2, $3, $4::varchar, $5::text, $6, $7, $8, 1, '1', NOW(), NOW())
+		INSERT INTO employees (tenant_id, username, password_hash, name, full_name, phone, email, department_id, session_version, is_active, is_admin, created_at, updated_at)
+		VALUES ($1, $2, $3, $4::varchar, $5::text, $6, $7, $8, 1, '1', TRUE, NOW(), NOW())
 		RETURNING id
 	`, tenantID, username, string(passwordHashBytes), fullName, fullName, phone, email, adminDepartmentID).Scan(&employeeID)
 	if err != nil {

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sort"
 
+	"github.com/freeasyman/lingce-api/internal/permission"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -247,34 +248,51 @@ func (s *Service) getEmployeeEffectiveInstitutionMenus(ctx context.Context, empl
 		return 0, "", nil, nil, err
 	}
 
+	isAdmin, err := permission.IsInstitutionAdmin(ctx, s.store.pool, tenantID, employeeID)
+	if err != nil {
+		return 0, "", nil, nil, err
+	}
+
 	role, err := s.store.GetEmployeeRole(ctx, employeeID)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return tenantID, "", []*InstitutionMenu{}, []string{}, nil
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return 0, "", nil, nil, err
+	}
+
+	roleCode := ""
+	if role != nil {
+		roleCode = normalizeInstitutionRoleCode(role.Code)
+	}
+
+	// 管理员身份与业务岗位角色解耦：管理员菜单取「管理员默认菜单」与
+	// 「当前业务岗位角色已授权菜单」的并集，因此管理员同时是医生时两套入口都保留。
+	roleGrantedCodes := make(map[string]struct{})
+	if roleCode != "" {
+		granted, grantErr := s.store.GetRoleGrantedMenuCodes(ctx, tenantID, roleCode)
+		if grantErr != nil {
+			return 0, "", nil, nil, grantErr
 		}
-		return 0, "", nil, nil, err
+		roleGrantedCodes = granted
 	}
-
-	roleCode := normalizeInstitutionRoleCode(role.Code)
-	if roleCode == "" {
-		return tenantID, "", []*InstitutionMenu{}, []string{}, nil
+	if isAdmin && roleCode != "admin" {
+		// 管理员身份独立于岗位角色：管理员兼医生时，除医生岗位菜单外，
+		// 还需继承 admin 角色已有的全部菜单授权（如 menus、管理看板等）。
+		adminGranted, grantErr := s.store.GetRoleGrantedMenuCodes(ctx, tenantID, "admin")
+		if grantErr != nil {
+			return 0, "", nil, nil, grantErr
+		}
+		for code := range adminGranted {
+			roleGrantedCodes[code] = struct{}{}
+		}
 	}
-
-	roleGrantedCodes, err := s.store.GetRoleGrantedMenuCodes(ctx, tenantID, roleCode)
-	if err != nil {
-		return 0, "", nil, nil, err
-	}
-	if len(roleGrantedCodes) == 0 {
-		if roleCode == "admin" {
-			for _, menu := range menus {
-				if menu.IsDefaultForAdmin {
-					roleGrantedCodes[menu.Code] = struct{}{}
-				}
+	if isAdmin || roleCode == "admin" {
+		for _, menu := range menus {
+			if menu.IsDefaultForAdmin {
+				roleGrantedCodes[menu.Code] = struct{}{}
 			}
 		}
-		if len(roleGrantedCodes) == 0 {
-			return tenantID, roleCode, []*InstitutionMenu{}, []string{}, nil
-		}
+	}
+	if len(roleGrantedCodes) == 0 {
+		return tenantID, roleCode, []*InstitutionMenu{}, []string{}, nil
 	}
 
 	unrestricted, tenantAllowedCodes, err := s.store.GetTenantAllowedMenuCodes(ctx, tenantID)

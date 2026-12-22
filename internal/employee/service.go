@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/freeasyman/lingce-api/internal/permission"
 	"github.com/freeasyman/lingce-api/internal/tenancy"
 	"golang.org/x/crypto/bcrypt"
 )
@@ -127,9 +128,14 @@ func (s *Service) CreateEmployee(ctx context.Context, req CreateEmployeeRequest)
 		return nil, fmt.Errorf("failed to hash password: %w", err)
 	}
 
-	employee, err := s.store.CreateEmployee(ctx, req.TenantID, req.Username, string(hashedPassword), req.FullName, req.Phone, req.Email, req.DepartmentID, req.MedicalDepartmentCode)
+	employee, err := s.store.CreateEmployee(ctx, req.TenantID, req.Username, string(hashedPassword), req.FullName, req.Phone, req.Email, req.DepartmentID, req.MedicalDepartmentCode, req.IsAdmin)
 	if err != nil {
 		return nil, err
+	}
+	if req.IsAdmin {
+		if err := permission.UpgradeInstitutionAdminGrants(ctx, s.store.pool, req.TenantID, employee.ID, 0); err != nil {
+			return nil, fmt.Errorf("initialize institution admin permissions: %w", err)
+		}
 	}
 
 	return toEmployeeResponse(employee), nil
@@ -140,9 +146,25 @@ func (s *Service) UpdateEmployee(ctx context.Context, id int64, req UpdateEmploy
 	if err := validateMedicalDepartmentCode(req.MedicalDepartmentCode); err != nil {
 		return nil, err
 	}
+	var current *Employee
+	if req.IsAdmin != nil {
+		existing, err := s.store.GetEmployeeByID(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		current = existing
+		if !*req.IsAdmin && existing.IsAdmin {
+			return nil, fmt.Errorf("暂不支持取消机构管理员身份")
+		}
+	}
 	employee, err := s.store.UpdateEmployee(ctx, id, req)
 	if err != nil {
 		return nil, err
+	}
+	if req.IsAdmin != nil && *req.IsAdmin && current != nil && !current.IsAdmin {
+		if err := permission.UpgradeInstitutionAdminGrants(ctx, s.store.pool, employee.TenantID, id, 0); err != nil {
+			return nil, fmt.Errorf("upgrade institution admin permissions: %w", err)
+		}
 	}
 
 	return toEmployeeResponse(employee), nil
@@ -186,6 +208,7 @@ func toEmployeeResponse(e *Employee) *EmployeeResponse {
 		RoleCode:              e.RoleCode,
 		Role:                  e.RoleName,
 		SessionVersion:        e.SessionVersion,
+		IsAdmin:               e.IsAdmin,
 		IsActive:              e.IsActive,
 		CreatedAt:             e.CreatedAt.Format("2006-01-02T15:04:05Z07:00"),
 		UpdatedAt:             e.UpdatedAt.Format("2006-01-02T15:04:05Z07:00"),

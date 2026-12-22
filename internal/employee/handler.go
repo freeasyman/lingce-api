@@ -153,6 +153,14 @@ func (h *Handler) CreateEmployee(w http.ResponseWriter, r *http.Request) {
 		}
 		req.TenantID = *tenantID
 	}
+	// 只有平台 admin 或本机构管理员可以创建“管理员身份”的员工，避免普通员工自提权。
+	if req.IsAdmin && claims.UserType != auth.UserTypeAdmin {
+		isAdmin, err := permission.IsInstitutionAdmin(r.Context(), h.service.store.pool, req.TenantID, claims.UserID)
+		if err != nil || !isAdmin {
+			httputil.WriteForbidden(w, "Institution admin access required")
+			return
+		}
+	}
 
 	employee, err := h.service.CreateEmployee(r.Context(), req)
 	if err != nil {
@@ -201,6 +209,18 @@ func (h *Handler) UpdateEmployee(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		httputil.WriteBadRequest(w, "Invalid request body")
 		return
+	}
+	// 机构管理员身份只能由平台 admin 或本机构管理员授予，普通员工不能自提权。
+	if req.IsAdmin != nil && claims.UserType != auth.UserTypeAdmin {
+		tenantID := int64(0)
+		if claims.TenantID != nil {
+			tenantID = *claims.TenantID
+		}
+		isAdmin, err := permission.IsInstitutionAdmin(r.Context(), h.service.store.pool, tenantID, claims.UserID)
+		if err != nil || !isAdmin {
+			httputil.WriteForbidden(w, "Institution admin access required")
+			return
+		}
 	}
 
 	employee, err := h.service.UpdateEmployee(r.Context(), id, req)

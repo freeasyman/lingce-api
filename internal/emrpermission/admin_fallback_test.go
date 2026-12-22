@@ -53,6 +53,8 @@ func newAdminFallbackService(t *testing.T) *Service {
 			tenant_id bigint,
 			department_id bigint,
 			role text,
+			is_admin boolean NOT NULL DEFAULT FALSE,
+			is_primary boolean NOT NULL DEFAULT FALSE,
 			deleted_at timestamp
 		);
 		CREATE TABLE institution_employee_roles (

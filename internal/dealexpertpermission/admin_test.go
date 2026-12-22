@@ -56,6 +56,8 @@ func testPermissionService(t *testing.T) *Service {
 			id bigint PRIMARY KEY,
 			tenant_id bigint,
 			role text,
+			is_admin boolean NOT NULL DEFAULT FALSE,
+			is_primary boolean NOT NULL DEFAULT FALSE,
 			deleted_at timestamp
 		);
 		CREATE TABLE institution_employee_roles (

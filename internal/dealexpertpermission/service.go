@@ -110,6 +110,7 @@ func (s *Service) List(ctx context.Context, tenantID int64) ([]*EmployeePermissi
 	}
 	for _, item := range items {
 		if _, ok := adminIDs[item.EmployeeID]; ok {
+			item.IsAdmin = true
 			item.Permission = adminAssignmentView(tenantID, item.EmployeeID, item.Permission)
 		}
 	}

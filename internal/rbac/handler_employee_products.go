@@ -69,10 +69,15 @@ func (h *Handler) ListEmployeeProducts(w http.ResponseWriter, r *http.Request) {
 		httputil.WriteInternalError(w, err.Error())
 		return
 	}
+	isAdmin, err := permission.IsInstitutionAdmin(r.Context(), h.service.store.pool, tenantID, employeeID)
+	if err != nil {
+		httputil.WriteInternalError(w, err.Error())
+		return
+	}
 	httputil.WriteSuccess(w, map[string]any{
 		"employee_id": employeeID,
 		"role_code":   role,
-		"is_admin":    role == "admin",
+		"is_admin":    isAdmin,
 		"items":       items,
 	})
 }
@@ -126,10 +131,15 @@ func (h *Handler) SetEmployeeProducts(w http.ResponseWriter, r *http.Request) {
 		httputil.WriteInternalError(w, err.Error())
 		return
 	}
+	isAdmin, err := permission.IsInstitutionAdmin(r.Context(), h.service.store.pool, tenantID, employeeID)
+	if err != nil {
+		httputil.WriteInternalError(w, err.Error())
+		return
+	}
 	httputil.WriteSuccess(w, map[string]any{
 		"employee_id": employeeID,
 		"role_code":   role,
-		"is_admin":    role == "admin",
+		"is_admin":    isAdmin,
 		"items":       items,
 	})
 }
