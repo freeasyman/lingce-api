@@ -6,6 +6,7 @@ set -euo pipefail
 #   DEPLOY_REMOTE_DIR         (default: /opt/lingce/bin)
 #   DEPLOY_SERVICE_NAME       (default: lingce-api)
 #   DEPLOY_HEALTH_URL         (default: http://127.0.0.1:18080/healthz)
+#   DEPLOY_REMOTE_MANUAL_DATA_DIR (default: /opt/lingce/data/manual)
 #   DEPLOY_HEALTH_TIMEOUT_SEC (default: 30)
 #   DEPLOY_LOG_PATH           (default: /var/log/lingce-deploy.log)
 #   DEPLOY_ACTOR              (default: $USER)
@@ -14,6 +15,7 @@ REMOTE_HOST="${DEPLOY_HOST:-root@8.140.246.26}"
 REMOTE_DIR="${DEPLOY_REMOTE_DIR:-/opt/lingce/bin}"
 SERVICE_NAME="${DEPLOY_SERVICE_NAME:-lingce-api}"
 HEALTH_URL="${DEPLOY_HEALTH_URL:-http://127.0.0.1:18080/healthz}"
+MANUAL_DATA_DIR="${DEPLOY_REMOTE_MANUAL_DATA_DIR:-/opt/lingce/data/manual}"
 HEALTH_TIMEOUT_SEC="${DEPLOY_HEALTH_TIMEOUT_SEC:-30}"
 DEPLOY_LOG_PATH="${DEPLOY_LOG_PATH:-/var/log/lingce-deploy.log}"
 DEPLOY_ACTOR="${DEPLOY_ACTOR:-${USER:-unknown}}"
@@ -53,6 +55,14 @@ echo "==> 分支门禁通过（${CURRENT_BRANCH}）"
 
 echo "==> Building ..."
 VERSION="${VERSION}" GIT_SHA="${GIT_SHA}" BUILD_TIME="${BUILD_TIME}" RELEASE_NOTE="${RELEASE_NOTE}" bash scripts/build.sh
+
+echo "==> Uploading manual data to ${REMOTE_HOST}:${MANUAL_DATA_DIR} ..."
+if [ ! -f "data/manual/manual.json" ]; then
+  echo "!! 缺少 data/manual/manual.json，拒绝部署" >&2
+  exit 1
+fi
+ssh "${REMOTE_HOST}" "mkdir -p '${MANUAL_DATA_DIR}'"
+rsync -az --delete data/manual/ "${REMOTE_HOST}:${MANUAL_DATA_DIR}/"
 
 echo "==> Uploading ${LOCAL_BIN} to ${REMOTE_HOST}:${REMOTE_DIR}/${SERVICE_NAME}.new ..."
 ssh "${REMOTE_HOST}" "mkdir -p ${REMOTE_DIR}"
