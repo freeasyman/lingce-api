@@ -9,6 +9,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/freeasyman/lingce-api/internal/middleware"
+	"github.com/freeasyman/lingce-api/pkg/auth"
 	"github.com/freeasyman/lingce-api/pkg/httputil"
 	ossutil "github.com/freeasyman/lingce-api/pkg/oss"
 )
@@ -138,9 +140,18 @@ func (s *Service) signOSSURL(raw string) string {
 }
 
 func (h *Handler) ProxyContentImage(w http.ResponseWriter, r *http.Request) {
-	if _, ok := tenantOf(r); !ok {
+	claims := middleware.GetUserClaims(r.Context())
+	if claims == nil {
 		httputil.WriteUnauthorized(w, "Invalid token")
 		return
+	}
+	// 运营管理台平台管理员没有机构租户，也需要代理查看内容库图片；
+	// 员工仍沿用原来的租户校验。
+	if claims.UserType != auth.UserTypeAdmin {
+		if _, ok := tenantOf(r); !ok {
+			httputil.WriteUnauthorized(w, "Invalid token")
+			return
+		}
 	}
 	raw := r.URL.Query().Get("url")
 	if raw == "" {

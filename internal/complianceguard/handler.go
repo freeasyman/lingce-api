@@ -710,6 +710,8 @@ func parseFindingListFilter(r *http.Request, tenantID int64) (FindingListFilter,
 		RoleCode:   query.Get("role_code"),
 		Department: query.Get("department"),
 		RuleCode:   query.Get("rule_code"),
+		SourceType: query.Get("source_type"),
+		SourceID:   query.Get("source_id"),
 		Page:       1,
 		PageSize:   20,
 	}
