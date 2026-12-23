@@ -44,6 +44,8 @@ var opsMenuCodeRules = []struct{ prefix, menuCode string }{
 	{"/api/v1/email-deliveries", "email_deliveries"},
 	// AI 方案（创造方案）
 	{"/api/v1/recordings/prompts", "prompts"},
+	// 内容中心（获客内容库）
+	{"/api/v1/ops/content-items", "content_library"},
 	// 录音库
 	{"/api/v1/recordings/doctor", "recordings_doctor"},
 	{"/api/v1/recordings/consultant", "recordings_consultant"},

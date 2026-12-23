@@ -38,6 +38,8 @@ type FindingListFilter struct {
 	Department  string
 	EmployeeID  *int64
 	RuleCode    string
+	SourceType  string
+	SourceID    string
 	CreatedFrom *time.Time
 	CreatedTo   *time.Time
 	Page        int
@@ -1311,6 +1313,16 @@ func findingWhereClause(filter FindingListFilter) ([]string, []any) {
 	}
 	if value := strings.TrimSpace(filter.RuleCode); value != "" {
 		conditions = append(conditions, fmt.Sprintf("f.rule_code = $%d", next))
+		args = append(args, value)
+		next++
+	}
+	if value := strings.TrimSpace(filter.SourceType); value != "" {
+		conditions = append(conditions, fmt.Sprintf("f.source_type = $%d", next))
+		args = append(args, value)
+		next++
+	}
+	if value := strings.TrimSpace(filter.SourceID); value != "" {
+		conditions = append(conditions, fmt.Sprintf("f.source_id = $%d", next))
 		args = append(args, value)
 		next++
 	}
