@@ -266,6 +266,18 @@ func TestNormalizeRenewRequest(t *testing.T) {
 	if err != nil || normalized.EndDate != "2027-11-11" {
 		t.Fatalf("snake_case end_date 合并失败: %+v %v", normalized, err)
 	}
+
+	// quotaBasis：空值默认 annual，支持 snake_case，非法值拒绝。
+	if normalized.QuotaBasis != QuotaBasisAnnual {
+		t.Fatalf("续期 quotaBasis 默认应为 annual: %+v", normalized)
+	}
+	prorated, err := (RenewRequest{Mode: "custom", EndDate: "2027-11-11", SnakeQuotaBasis: "prorated"}).normalize()
+	if err != nil || prorated.QuotaBasis != QuotaBasisProrated {
+		t.Fatalf("续期 snake_case quota_basis 合并失败: %+v %v", prorated, err)
+	}
+	if _, err := (RenewRequest{Mode: "year", QuotaBasis: "bogus"}).normalize(); err == nil {
+		t.Fatalf("续期非法 quotaBasis 应被拒绝")
+	}
 }
 
 func TestNormalizeOwnershipAndPeriodPayload(t *testing.T) {

@@ -287,19 +287,6 @@ func encodeQuotaPairs(pairs []quotaPair) (Quantities, error) {
 	return Quantities(encoded), nil
 }
 
-// sumAnnualCents 汇总产品年价（分）。
-func sumAnnualCents(products []catalogProduct) (int64, error) {
-	total := int64(0)
-	for _, product := range products {
-		cents, err := parseAmountCents(product.Annual)
-		if err != nil {
-			return 0, fmt.Errorf("product %s annual_price: %w", product.Code, err)
-		}
-		total += cents
-	}
-	return total, nil
-}
-
 // sumOrderItemCents 汇总订单行 price（分），用于校验 items 之和 == 门市价合计。
 func sumOrderItemCents(items []OrderItem) (int64, error) {
 	total := int64(0)
@@ -1385,10 +1372,12 @@ func mustEncodeQuotas(pairs []quotaPair) Quantities {
 // 续期
 // ---------------------------------------------------------------------------
 
-// RenewInstitution 续期：延长服务期 + 发新一年额度 + 上期余额结转一次。
-//   - 整年续：新到期日 = 原到期日 + 12 个月 - 1 天，金额 = 年价合计；
-//   - 按天续：新到期日 = 指定日期，金额 = 年价 × 新增天数 ÷ 365（不设下限）；
-//   - 已过期：从今天重新起算（原到期日早于今天时，整年续 = 今天 + 12 个月 - 1 天）。
+// RenewInstitution 续期：延长服务期 + 发新增天数对应额度 + 上期余额结转一次。
+//   - 整年续：新到期日 = 续费起点 + 12 个月 - 1 天；
+//   - 按天续：新到期日 = 指定日期；
+//   - 额度与价格口径与开通一致：addedDays > 365 时默认 annual（标准年量、年价）；
+//     显式 prorated 才按 addedDays/365 同比例；addedDays ≤ 365 一律按天折算；
+//   - 已过期：从今天重新起算（续费起点 = 当前到期日与今天取较晚者）。
 func (s *InstitutionService) RenewInstitution(ctx context.Context, tenantID int64, req RenewRequest, adminID int64) (*Institution, error) {
 	if err := s.requireTenantAccess(ctx, tenantID, adminID); err != nil {
 		return nil, err
@@ -1478,23 +1467,24 @@ func (s *InstitutionService) RenewInstitution(ctx context.Context, tenantID int6
 	if len(products) == 0 {
 		return nil, &ConflictError{Sentinel: ErrInstitutionNotOpened, Message: "机构产品不在价目表中，无法续期"}
 	}
-	annualCents, err := sumAnnualCents(products)
+	// 与开通同一套口径：新增天数 > 365 时默认 annual（标准年量、年价），
+	// 只有显式选 prorated 才把额度与门市价都按 addedDays/365 折算；
+	// addedDays ≤ 365 一律按天折算（365 天与标准年等价）。
+	prorated := addedDays <= formalQuotaBaseDays || req.QuotaBasis == QuotaBasisProrated
+	var items []OrderItem
+	if prorated {
+		items, err = proratedCatalogOrderItems(products, addedDays)
+	} else {
+		items, err = catalogOrderItems(products)
+	}
 	if err != nil {
 		return nil, err
 	}
-	amountCents := annualCents
-	if req.Mode == "custom" {
-		amountCents = int64(math.Round(float64(annualCents) * float64(addedDays) / 365))
-		if amountCents < 1 {
-			amountCents = 1
-		}
+	amountCents, err := sumOrderItemCents(items)
+	if err != nil {
+		return nil, err
 	}
 	total := centsToDecimal(amountCents)
-
-	items, err := catalogOrderItems(products)
-	if err != nil {
-		return nil, err
-	}
 	if err := distributeItemPrices(items, total); err != nil {
 		return nil, err
 	}
@@ -1521,7 +1511,12 @@ func (s *InstitutionService) RenewInstitution(ctx context.Context, tenantID int6
 	}
 	ledgerReason := reason + "（订单 " + order.OrderNo + "）"
 
-	if err := s.applyRenewalEntitlementsTx(ctx, tx, tenantID, rows, index, newEnd, ledgerReason, operator); err != nil {
+	// annual 超过一年时额度不随天数放大：用 365 天让结转函数发标准年量。
+	grantDays := addedDays
+	if !prorated {
+		grantDays = formalQuotaBaseDays
+	}
+	if err := s.applyRenewalEntitlementsTx(ctx, tx, tenantID, rows, index, newEnd, grantDays, ledgerReason, operator); err != nil {
 		return nil, err
 	}
 
@@ -1557,10 +1552,14 @@ func (s *InstitutionService) RenewInstitution(ctx context.Context, tenantID int6
 
 // applyRenewalEntitlementsTx 续期结转：
 //   - 正式额度：leftover = 上期剩余（balance），newRollover = leftover（只结转一次），
-//     newGranted = 标准档 + leftover，used 归零；
+//     newGranted = 标准档（按 grantDays/365 折算，365 天原样）+ leftover，used 归零；
+//     leftover 原样滚入，不随新增天数折算；
 //   - 试用额度：直接清零（写 usage/expired 流水），不参与结转。
+//
+// grantDays 由调用方按 quotaBasis 算好：annual 超过一年时传 365（标准年量），
+// prorated 或 addedDays ≤ 365 时传 addedDays。
 func (s *InstitutionService) applyRenewalEntitlementsTx(ctx context.Context, tx pgx.Tx, tenantID int64,
-	rows []Entitlement, index map[string]catalogProduct, newEnd time.Time, reason, operator string) error {
+	rows []Entitlement, index map[string]catalogProduct, newEnd time.Time, grantDays int, reason, operator string) error {
 	periodEnd := formatDateOnly(newEnd)
 	for _, row := range rows {
 		if normalizeEnum(row.QuotaType) == QuotaTypeTrial {
@@ -1598,7 +1597,15 @@ func (s *InstitutionService) applyRenewalEntitlementsTx(ctx context.Context, tx 
 		if product, ok := index[normalizeEnum(row.ProductCode)]; ok {
 			for _, quota := range product.Quotas {
 				if normalizeEnum(quota.Unit) == normalizeEnum(row.Unit) {
-					standardCents, err = parseEntitlementCents("standard quota", quota.Amount)
+					// 标准量按新增天数折算；365 天（含 annual 超过一年）原样发整年量。
+					standardAmount := quota.Amount
+					if grantDays != formalQuotaBaseDays {
+						standardAmount, err = scaleQuotaWhole(quota.Amount, int64(grantDays), formalQuotaBaseDays)
+						if err != nil {
+							return err
+						}
+					}
+					standardCents, err = parseEntitlementCents("standard quota", standardAmount)
 					if err != nil {
 						return err
 					}
