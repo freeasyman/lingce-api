@@ -418,9 +418,11 @@ const (
 
 // ActivateFormal 正式开通：写服务期 → 按产品发额度 → 记应收（订单）→ 可选记收款并核销。
 //
-// 额度按结束日期折算：每单位额度 = round(标准基础量 × 剩余天数 / 365)，最少 1。
+// 额度按结束日期折算：每单位额度 = round(标准基础量 × 剩余天数 / 365)，最少 1；
 // 剩余天数 = 结束日期 - 今天（今天算第 1 天、结束日当天不计），所以
 // endDate = 今天 + 365 天时恰好原样发整年标准量，不会出现「一年差一」。
+// 结束日期超过一年时，默认 annual 只延长有效期（发标准年量、收年价），
+// 销售显式传 prorated 才按实际天数同比例增加额度与门市价。
 func (s *InstitutionService) ActivateFormal(ctx context.Context, tenantID int64, req FormalActivationRequest, adminID int64) (*Institution, error) {
 	if err := s.requireTenantAccess(ctx, tenantID, adminID); err != nil {
 		return nil, err
@@ -487,8 +489,18 @@ func (s *InstitutionService) ActivateFormal(ctx context.Context, tenantID int64,
 		bundle = &item
 	}
 
-	// 门市价与额度同一口径：每个产品按同一个 days 折算年价，门市价合计 = Σ items。
-	items, err := proratedCatalogOrderItems(products, days)
+	// 结束日期超过一年时的二选一（创始人拍板）：
+	//   annual（默认）→ 只延长有效期，额度发标准年量、门市价收年价；
+	//   prorated     → 额度与门市价都按 days/365 同比例增加。
+	// days ≤ 365 时一律按天折算，忽略 quotaBasis（365 天与标准年等价）。
+	prorated := days <= formalQuotaBaseDays || req.QuotaBasis == QuotaBasisProrated
+	var items []OrderItem
+	if prorated {
+		// 门市价与额度同一口径：每个产品按同一个 days 折算年价，门市价合计 = Σ items。
+		items, err = proratedCatalogOrderItems(products, days)
+	} else {
+		items, err = catalogOrderItems(products)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -604,8 +616,13 @@ func (s *InstitutionService) ActivateFormal(ctx context.Context, tenantID int64,
 	}
 
 	reason := s.activationReason(req) + "（订单 " + order.OrderNo + "）"
+	// annual 超过一年时额度不随天数放大：用 365 天让 activationGrants 发标准年量。
+	grantDays := days
+	if !prorated {
+		grantDays = formalQuotaBaseDays
+	}
 	for _, product := range products {
-		grants, err := s.activationGrants(product, req.FromTrial && req.GiftNewcomer, days)
+		grants, err := s.activationGrants(product, req.FromTrial && req.GiftNewcomer, grantDays)
 		if err != nil {
 			return nil, err
 		}
@@ -658,7 +675,8 @@ func (s *InstitutionService) ActivateFormal(ctx context.Context, tenantID int64,
 }
 
 // activationGrants 返回正式开通要发放的逐单位额度：
-// 标准档按结束日期折算（round(标准量 × 天数 / 365)，最少 1；天数=365 时原样发放整年量），
+// 标准档按结束日期折算（round(标准量 × 天数 / 365)，最少 1；天数=365 时原样发放整年量；
+// 超过一年且选择 annual 时调用方传 365，这里同样发标准年量），
 // 试用转正式且勾选新客包时，每产品 1 个增量包按原样赠送（赠量不按天折算）。
 // 同一单位在标准档与增量包里都出现时先相加再写库，避免 set 语义把前面的额度覆盖掉。
 func (s *InstitutionService) activationGrants(product catalogProduct, giftNewcomer bool, days int) ([]quotaPair, error) {

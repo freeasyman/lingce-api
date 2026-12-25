@@ -197,6 +197,9 @@ func TestNormalizeFormalActivationRequest(t *testing.T) {
 	if normalized.Payment.Mode != "paid" {
 		t.Fatalf("收款方式不对: %s", normalized.Payment.Mode)
 	}
+	if normalized.QuotaBasis != QuotaBasisAnnual {
+		t.Fatalf("未传 quotaBasis 时应默认 annual，实际 %q", normalized.QuotaBasis)
+	}
 
 	fromTrial := true
 	snake := FormalActivationRequest{
@@ -226,6 +229,25 @@ func TestNormalizeFormalActivationRequest(t *testing.T) {
 		Payment: ActivationPayment{Mode: "paid", Amount: "1.234"},
 	}).normalize(); err == nil {
 		t.Fatalf("金额超过两位小数应被拒绝")
+	}
+
+	// quotaBasis：camelCase / snake_case 都接受，非法值拒绝。
+	prorated, err := (FormalActivationRequest{
+		ProductCodes: []string{"tingxie"}, EndDate: "2027-11-11", QuotaBasis: "PRORATED",
+	}).normalize()
+	if err != nil || prorated.QuotaBasis != QuotaBasisProrated {
+		t.Fatalf("quotaBasis=prorated 应按大小写不敏感通过: %+v %v", prorated.QuotaBasis, err)
+	}
+	prorated, err = (FormalActivationRequest{
+		ProductCodes: []string{"tingxie"}, EndDate: "2027-11-11", SnakeQuotaBasis: "prorated",
+	}).normalize()
+	if err != nil || prorated.QuotaBasis != QuotaBasisProrated {
+		t.Fatalf("snake_case quota_basis 合并失败: %+v %v", prorated.QuotaBasis, err)
+	}
+	if _, err := (FormalActivationRequest{
+		ProductCodes: []string{"tingxie"}, EndDate: "2027-11-11", QuotaBasis: "bogus",
+	}).normalize(); err == nil {
+		t.Fatalf("非法 quotaBasis 应被拒绝")
 	}
 }
 

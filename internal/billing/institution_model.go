@@ -468,6 +468,10 @@ type FormalActivationRequest struct {
 	PolicyReason   string  `json:"policyReason"`
 	// AllowNoConsultant 允许在没有咨询师岗位的机构开通赢客（D8/P12：默认拒绝，超管可显式放行）。
 	AllowNoConsultant bool `json:"allowNoConsultant"`
+	// QuotaBasis 决定结束日期超过一年时额度与门市价的算法：
+	// annual（默认）只延长有效期，额度与价格仍按一年标准；
+	// prorated 按实际天数同比例增加额度与门市价。days ≤ 365 时忽略本字段。
+	QuotaBasis string `json:"quotaBasis"`
 
 	SnakeProductCodes      []string `json:"product_codes"`
 	SnakeBundleKey         string   `json:"bundle_key"`
@@ -478,6 +482,7 @@ type FormalActivationRequest struct {
 	SnakeDiscountAmount    Decimal  `json:"discount_amount"`
 	SnakePolicyReason      string   `json:"policy_reason"`
 	SnakeAllowNoConsultant *bool    `json:"allow_no_consultant"`
+	SnakeQuotaBasis        string   `json:"quota_basis"`
 
 	// subscriptions 是归一化后的「产品 → 订阅代码」，不参与 JSON 回显。
 	subscriptions map[string]string
@@ -494,6 +499,14 @@ type ProductSelection struct {
 
 // StandardSubscriptionCode 是当前每个产品唯一的标准订阅代码（无档位，D4「无能力费名目」）。
 const StandardSubscriptionCode = "standard"
+
+// 结束日期超过一年时额度与门市价的计算方式（创始人拍板）。
+const (
+	// QuotaBasisAnnual 默认：只延长有效期，额度发标准年量、门市价收年价。
+	QuotaBasisAnnual = "annual"
+	// QuotaBasisProrated 销售显式选择：额度与门市价都按 days/365 同比例。
+	QuotaBasisProrated = "prorated"
+)
 
 // normalize 合并 camelCase / snake_case 入参并做基础校验。
 func (r FormalActivationRequest) normalize() (FormalActivationRequest, error) {
@@ -523,6 +536,17 @@ func (r FormalActivationRequest) normalize() (FormalActivationRequest, error) {
 	}
 	if r.SnakeAllowNoConsultant != nil {
 		r.AllowNoConsultant = *r.SnakeAllowNoConsultant
+	}
+	if strings.TrimSpace(r.QuotaBasis) == "" {
+		r.QuotaBasis = r.SnakeQuotaBasis
+	}
+	r.QuotaBasis = normalizeEnum(r.QuotaBasis)
+	switch r.QuotaBasis {
+	case "":
+		r.QuotaBasis = QuotaBasisAnnual
+	case QuotaBasisAnnual, QuotaBasisProrated:
+	default:
+		return FormalActivationRequest{}, invalidf("quotaBasis must be annual/prorated")
 	}
 	r.BundleKey = normalizeEnum(r.BundleKey)
 	r.EndDate = strings.TrimSpace(r.EndDate)
