@@ -1441,7 +1441,8 @@ func (s *InstitutionService) RenewInstitution(ctx context.Context, tenantID int6
 	if err != nil {
 		return nil, err
 	}
-	productCodes := make([]string, 0, 6)
+	// 当前正式产品（official 行，含历史 cleared/expired 行），用于“不传 productCodes”的兼容口径。
+	currentCodes := make([]string, 0, 6)
 	seen := make(map[string]struct{}, 6)
 	for _, row := range rows {
 		code := normalizeEnum(row.ProductCode)
@@ -1452,20 +1453,48 @@ func (s *InstitutionService) RenewInstitution(ctx context.Context, tenantID int6
 			continue
 		}
 		seen[code] = struct{}{}
-		productCodes = append(productCodes, code)
+		currentCodes = append(currentCodes, code)
 	}
-	sort.Strings(productCodes)
-	if len(productCodes) == 0 {
-		return nil, &ConflictError{Sentinel: ErrInstitutionNotOpened, Message: "机构没有正式产品，不能续期"}
+	sort.Strings(currentCodes)
+
+	// 本次续费勾选的产品：传了 productCodes 就按勾选来（可减、可加），
+	// 不传则沿用当前全部正式产品，保持旧接口行为。
+	selectionProvided := req.ProductCodes != nil
+	selectedCodes := req.ProductCodes
+	if !selectionProvided {
+		selectedCodes = currentCodes
+		if len(selectedCodes) == 0 {
+			return nil, &ConflictError{Sentinel: ErrInstitutionNotOpened, Message: "机构没有正式产品，不能续期"}
+		}
+	} else {
+		for _, code := range selectedCodes {
+			if _, ok := index[code]; !ok {
+				return nil, invalidf("产品 %s 不在价目表中", code)
+			}
+		}
 	}
-	products := make([]catalogProduct, 0, len(productCodes))
-	for _, code := range productCodes {
+	selected := make(map[string]bool, len(selectedCodes))
+	for _, code := range selectedCodes {
+		selected[code] = true
+	}
+	products := make([]catalogProduct, 0, len(selectedCodes))
+	for _, code := range selectedCodes {
 		if product, ok := index[code]; ok {
 			products = append(products, product)
 		}
 	}
 	if len(products) == 0 {
 		return nil, &ConflictError{Sentinel: ErrInstitutionNotOpened, Message: "机构产品不在价目表中，无法续期"}
+	}
+	// 判断勾选产品是否已有可续的 official 行：
+	// 只有 trial 行，或官方行已 cleared/expired（无可用 official 行）→ 走“新勾选”逻辑。
+	renewed := make(map[string]bool, len(selectedCodes))
+	for _, row := range rows {
+		code := normalizeEnum(row.ProductCode)
+		if !selected[code] || !renewalOfficialRowUsable(row) {
+			continue
+		}
+		renewed[code] = true
 	}
 	// 与开通同一套口径：新增天数 > 365 时默认 annual（标准年量、年价），
 	// 只有显式选 prorated 才把额度与门市价都按 addedDays/365 折算；
@@ -1511,16 +1540,8 @@ func (s *InstitutionService) RenewInstitution(ctx context.Context, tenantID int6
 	}
 	ledgerReason := reason + "（订单 " + order.OrderNo + "）"
 
-	// annual 超过一年时额度不随天数放大：用 365 天让结转函数发标准年量。
-	grantDays := addedDays
-	if !prorated {
-		grantDays = formalQuotaBaseDays
-	}
-	if err := s.applyRenewalEntitlementsTx(ctx, tx, tenantID, rows, index, newEnd, grantDays, ledgerReason, operator); err != nil {
-		return nil, err
-	}
-
 	// 服务期：优先顺延当前 active；没有（已到期/被手工终止）则新建一条。
+	// 先确定续费后的合同行，新勾选产品的额度行要挂到这一期（period_id）。
 	periodStart := renewFrom
 	if base.StartedOn != nil && !currentEnd.Before(today) {
 		if parsed, err := parseDateOnly(*base.StartedOn); err == nil {
@@ -1531,11 +1552,39 @@ func (s *InstitutionService) RenewInstitution(ctx context.Context, tenantID int6
 	if err != nil {
 		return nil, err
 	}
-	if !extended {
-		periodID, err := s.store.InsertActivePeriodTx(ctx, tx, tenantID, periodStart, newEnd, PeriodSourceRenewal, string(contract.Formal))
-		if err != nil {
-			return nil, err
+	periodID, err := func() (int64, error) {
+		if extended {
+			id, ok, err := s.store.ActivePeriodIDForUpdateTx(ctx, tx, tenantID)
+			if err != nil {
+				return 0, err
+			}
+			if !ok {
+				return 0, &ConflictError{Sentinel: ErrInstitutionNotOpened, Message: "续期后未找到生效服务期"}
+			}
+			return id, nil
 		}
+		return s.store.InsertActivePeriodTx(ctx, tx, tenantID, periodStart, newEnd, PeriodSourceRenewal, string(contract.Formal))
+	}()
+	if err != nil {
+		return nil, err
+	}
+
+	// annual 超过一年时额度不随天数放大：用 365 天让结转函数发标准年量。
+	grantDays := addedDays
+	if !prorated {
+		grantDays = formalQuotaBaseDays
+	}
+	if err := s.applyRenewalEntitlementsTx(ctx, tx, tenantID, rows, index, newEnd, grantDays,
+		selected, renewed, selectionProvided, ledgerReason, operator); err != nil {
+		return nil, err
+	}
+	// 新勾选产品（无可用 official 行）：下期新建 official 行，标准量 × 系数，结转 0。
+	if err := s.applyRenewalNewProductsTx(ctx, tx, tenantID, products, index, renewed, newEnd, grantDays,
+		periodID, formatDateOnly(renewFrom), ledgerReason, operator); err != nil {
+		return nil, err
+	}
+	// 新建服务期（非顺延）时，继续把历史 period_id 为空的额度行挂到本期（沿用既有行为）。
+	if !extended {
 		if err := s.store.AttachEntitlementsTx(ctx, tx, tenantID, periodID); err != nil {
 			return nil, err
 		}
@@ -1550,19 +1599,68 @@ func (s *InstitutionService) RenewInstitution(ctx context.Context, tenantID int6
 	return s.GetInstitution(ctx, tenantID)
 }
 
+// renewalOfficialRowUsable 判断一条额度行是否是“可续的 official 行”。
+// cleared/expired 属于已失效状态，只有 trial 行或已 cleared/expired 的 official 行时，
+// 产品视为“没有 official 可用行”，续期按新勾选逻辑创建下期 official 行。
+func renewalOfficialRowUsable(row Entitlement) bool {
+	if normalizeEnum(row.QuotaType) != QuotaTypeOfficial {
+		return false
+	}
+	switch normalizeEnum(row.Status) {
+	case "", entitlementStatusActive, entitlementStatusPaused:
+		return true
+	default:
+		return false
+	}
+}
+
+// renewalStandardGrantCents 返回某产品某单位在续期时发放的标准额度（分）：
+// 标准档 × grantDays/365（grantDays=365 时原样发整年量）。
+func renewalStandardGrantCents(index map[string]catalogProduct, productCode, unit string, grantDays int) (int64, error) {
+	product, ok := index[normalizeEnum(productCode)]
+	if !ok {
+		return 0, nil
+	}
+	for _, quota := range product.Quotas {
+		if normalizeEnum(quota.Unit) != normalizeEnum(unit) {
+			continue
+		}
+		standardAmount := quota.Amount
+		if grantDays != formalQuotaBaseDays {
+			scaled, err := scaleQuotaWhole(quota.Amount, int64(grantDays), formalQuotaBaseDays)
+			if err != nil {
+				return 0, err
+			}
+			standardAmount = scaled
+		}
+		return parseEntitlementCents("standard quota", standardAmount)
+	}
+	return 0, nil
+}
+
 // applyRenewalEntitlementsTx 续期结转：
+//   - 只处理本次勾选的产品；未勾选的产品行（额度、period_end、状态）一律不动，
+//     由其在原 period_end 后自然失效（gate / 扣量按行判断，到期任务也会按行清零）；
 //   - 正式额度：leftover = 上期剩余（balance），newRollover = leftover（只结转一次），
 //     newGranted = 标准档（按 grantDays/365 折算，365 天原样）+ leftover，used 归零；
 //     leftover 原样滚入，不随新增天数折算；
-//   - 试用额度：直接清零（写 usage/expired 流水），不参与结转。
+//   - 试用额度：直接清零（写 usage/expired 流水），不参与结转；显式勾选时只清勾选产品的，
+//     不传 productCodes（兼容旧接口）时沿用旧行为清全部试用行；
+//   - 没有可用 official 行的勾选产品跳过，由 applyRenewalNewProductsTx 新建下期 official 行。
 //
 // grantDays 由调用方按 quotaBasis 算好：annual 超过一年时传 365（标准年量），
 // prorated 或 addedDays ≤ 365 时传 addedDays。
 func (s *InstitutionService) applyRenewalEntitlementsTx(ctx context.Context, tx pgx.Tx, tenantID int64,
-	rows []Entitlement, index map[string]catalogProduct, newEnd time.Time, grantDays int, reason, operator string) error {
+	rows []Entitlement, index map[string]catalogProduct, newEnd time.Time, grantDays int,
+	selected, renewed map[string]bool, selectionProvided bool, reason, operator string) error {
 	periodEnd := formatDateOnly(newEnd)
 	for _, row := range rows {
+		code := normalizeEnum(row.ProductCode)
 		if normalizeEnum(row.QuotaType) == QuotaTypeTrial {
+			// 显式勾选时，未勾选产品的试用行也不动（保持现状）。
+			if selectionProvided && !selected[code] {
+				continue
+			}
 			balanceCents, err := parseEntitlementCents("balance", row.Balance)
 			if err != nil {
 				return fmt.Errorf("renew trial row %s/%s: %w", row.ProductCode, row.Unit, err)
@@ -1580,6 +1678,10 @@ func (s *InstitutionService) applyRenewalEntitlementsTx(ctx context.Context, tx 
 			continue
 		}
 
+		// 未勾选的产品保持现状；没有可用 official 行的勾选产品交给新建逻辑。
+		if !selected[code] || !renewed[code] {
+			continue
+		}
 		balanceCents, err := parseEntitlementCents("balance", row.Balance)
 		if err != nil {
 			return fmt.Errorf("renew row %s/%s: %w", row.ProductCode, row.Unit, err)
@@ -1593,25 +1695,9 @@ func (s *InstitutionService) applyRenewalEntitlementsTx(ctx context.Context, tx 
 		if leftoverCents < 0 {
 			leftoverCents = 0
 		}
-		standardCents := int64(0)
-		if product, ok := index[normalizeEnum(row.ProductCode)]; ok {
-			for _, quota := range product.Quotas {
-				if normalizeEnum(quota.Unit) == normalizeEnum(row.Unit) {
-					// 标准量按新增天数折算；365 天（含 annual 超过一年）原样发整年量。
-					standardAmount := quota.Amount
-					if grantDays != formalQuotaBaseDays {
-						standardAmount, err = scaleQuotaWhole(quota.Amount, int64(grantDays), formalQuotaBaseDays)
-						if err != nil {
-							return err
-						}
-					}
-					standardCents, err = parseEntitlementCents("standard quota", standardAmount)
-					if err != nil {
-						return err
-					}
-					break
-				}
-			}
+		standardCents, err := renewalStandardGrantCents(index, row.ProductCode, row.Unit, grantDays)
+		if err != nil {
+			return err
 		}
 		newGranted := standardCents + leftoverCents
 		status := entitlementStatusActive
@@ -1640,6 +1726,38 @@ func (s *InstitutionService) applyRenewalEntitlementsTx(ctx context.Context, tx 
 			Decimal(centsToDecimal(newGranted)), "0", Decimal(centsToDecimal(leftoverCents)),
 			Decimal(centsToDecimal(newGranted)), periodEnd, status); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+// applyRenewalNewProductsTx 给本次新勾选、且当前没有可用 official 行的产品创建下期正式额度：
+// 标准量 × 系数（grantDays/365），结转 0，period_id = 续费后的合同行，period_end = newEnd，
+// effective_from = 续费起点（下期起点），status = active，并写 grant 流水。
+func (s *InstitutionService) applyRenewalNewProductsTx(ctx context.Context, tx pgx.Tx, tenantID int64,
+	products []catalogProduct, index map[string]catalogProduct, renewed map[string]bool,
+	newEnd time.Time, grantDays int, periodID int64, effectiveFrom, reason, operator string) error {
+	periodEnd := formatDateOnly(newEnd)
+	for _, product := range products {
+		if renewed[product.Code] {
+			continue
+		}
+		for _, quota := range product.Quotas {
+			standardCents, err := renewalStandardGrantCents(index, product.Code, quota.Unit, grantDays)
+			if err != nil {
+				return err
+			}
+			amount := Decimal(centsToDecimal(standardCents))
+			if err := s.store.InsertRenewalOfficialEntitlementTx(ctx, tx, tenantID,
+				product.Code, quota.Unit, amount, periodEnd, periodID, effectiveFrom); err != nil {
+				return err
+			}
+			if standardCents > 0 {
+				if err := s.store.InsertGrantLedgerTx(ctx, tx, tenantID, product.Code, quota.Unit,
+					amount, LedgerSourcePurchase, reason, nil, operator); err != nil {
+					return err
+				}
+			}
 		}
 	}
 	return nil

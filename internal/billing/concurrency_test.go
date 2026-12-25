@@ -115,6 +115,7 @@ CREATE TABLE product_entitlements (
     period_end DATE NOT NULL,
     status VARCHAR(16) NOT NULL DEFAULT 'active',
     period_id BIGINT,
+    effective_from DATE,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     CONSTRAINT product_entitlements_tenant_check CHECK (tenant_id > 0),

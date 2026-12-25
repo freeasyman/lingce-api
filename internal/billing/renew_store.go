@@ -56,8 +56,8 @@ FOR UPDATE`
 // 租户之前没有的行则新插一条。period_id 只补空，不覆盖运营已手工归属的合同行。
 const upsertRenewedEntitlementSQL = `
 INSERT INTO product_entitlements (tenant_id, product_code, unit, edition, quota_type,
-       granted, used, rollover_bal, balance, period_end, status, period_id)
-VALUES ($1, $2, $3, $4, $5, $6::numeric, $7::numeric, $8::numeric, $9::numeric, $10::date, $11, $12)
+       granted, used, rollover_bal, balance, period_end, status, period_id, effective_from)
+VALUES ($1, $2, $3, $4, $5, $6::numeric, $7::numeric, $8::numeric, $9::numeric, $10::date, $11, $12, NULL)
 ON CONFLICT (tenant_id, product_code, unit, edition, quota_type)
 DO UPDATE SET granted = EXCLUDED.granted,
               used = EXCLUDED.used,
@@ -66,6 +66,8 @@ DO UPDATE SET granted = EXCLUDED.granted,
               period_end = EXCLUDED.period_end,
               status = EXCLUDED.status,
               period_id = COALESCE(product_entitlements.period_id, EXCLUDED.period_id),
+              -- 订单续费（旧链路）没有「新勾选产品」语义，续上的行立即生效。
+              effective_from = NULL,
               updated_at = NOW()`
 
 // insertRenewLedgerSQL 写续费流水：grant（新授予 / 上期结转）与 usage（清零）共用一条 SQL。

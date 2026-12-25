@@ -130,6 +130,9 @@ FROM product_entitlements
 WHERE tenant_id = $1
   AND product_code = $2
   AND unit = ANY($3::text[])
+  -- 行级有效期：只锁/扣今天可用的行；未生效或已过期的行不参与扣量。
+  AND (effective_from IS NULL OR effective_from <= CURRENT_DATE)
+  AND period_end >= CURRENT_DATE
 ORDER BY unit, quota_type, edition
 FOR UPDATE`
 

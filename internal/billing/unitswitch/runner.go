@@ -1307,6 +1307,7 @@ LIMIT 20`
 	// 断言 2（发布阻断）：本批受影响的每个 (tenant, product)，其 contract.ProductActive
 	// 等价 SQL 必须为 true。等价口径与 internal/contract/contract.go ProductActive 一致：
 	//   e.status='active' OR (e.status='paused' AND e.granted>0)
+	//   AND e 行级生效日已到（effective_from 为空或 <= 今天）且 e.period_end >= 今天
 	//   AND p.status='active' AND p.started_on <= 今天 <= p.expired_on
 	// 受影响 = 本批存档行对应的目标额度行仍然「参与准入判定」（active，或 paused 且有发放）。
 	gateRows, err := r.pool.Query(ctx, `
@@ -1332,6 +1333,8 @@ gated AS (
                WHERE e.tenant_id = a.tenant_id
                  AND e.product_code = a.product_code
                  AND (e.status = 'active' OR (e.status = 'paused' AND e.granted > 0))
+                 AND (e.effective_from IS NULL OR e.effective_from <= CURRENT_DATE)
+                 AND e.period_end >= CURRENT_DATE
                  AND p.status = 'active'
                  AND p.started_on <= CURRENT_DATE
                  AND p.expired_on >= CURRENT_DATE

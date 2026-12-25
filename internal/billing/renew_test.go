@@ -89,7 +89,8 @@ func (f *fakeRepository) RenewOrder(_ context.Context, input RenewOrderInput) (O
 	return order, plan.Period, nil
 }
 
-// ListExpiringTenantIDs 用与 SQL 相同的条件（status='active' 且 expired_on < today）筛选租户。
+// ListExpiringTenantIDs 用与 SQL 相同的候选条件：合同 active 且 expired_on < today，
+// 或存在 period_end < today 且 active/paused 的额度行。
 func (f *fakeRepository) ListExpiringTenantIDs(_ context.Context, today string) ([]int64, error) {
 	f.expireListCalls++
 	if f.expireErr != nil {
@@ -99,6 +100,7 @@ func (f *fakeRepository) ListExpiringTenantIDs(_ context.Context, today string) 
 	if err != nil {
 		return nil, err
 	}
+	seen := make(map[int64]struct{}, len(f.subscriptions))
 	ids := make([]int64, 0, len(f.subscriptions))
 	for tenantID, subscription := range f.subscriptions {
 		if subscription.Status != "active" {
@@ -109,34 +111,65 @@ func (f *fakeRepository) ListExpiringTenantIDs(_ context.Context, today string) 
 			continue
 		}
 		if expiredOn.Before(cutoff) {
+			seen[tenantID] = struct{}{}
 			ids = append(ids, tenantID)
+		}
+	}
+	for tenantID, rows := range f.entitlementsByTenant {
+		if _, done := seen[tenantID]; done {
+			continue
+		}
+		for _, row := range rows {
+			if row.Status != entitlementStatusActive && row.Status != entitlementStatusPaused {
+				continue
+			}
+			periodEnd, err := time.Parse("2006-01-02", row.PeriodEnd)
+			if err != nil {
+				continue
+			}
+			if periodEnd.Before(cutoff) {
+				ids = append(ids, tenantID)
+				break
+			}
 		}
 	}
 	sort.Slice(ids, func(left, right int) bool { return ids[left] < ids[right] })
 	return ids, nil
 }
 
-// ExpireTenant 模拟到期清理事务：订阅置 expired、全部额度行清零、逐行写 usage/expired。
+// ExpireTenant 模拟到期清理事务：到期合同置 expired，只清零 period_end < today 的额度行，
+// 逐行写 usage/expired；未到期的额度行（含整户合同已延长的其他产品）保持不动。
 func (f *fakeRepository) ExpireTenant(_ context.Context, tenantID int64, today string) (int, error) {
 	f.expireCalls = append(f.expireCalls, tenantID)
 	if f.expireErr != nil {
 		return 0, f.expireErr
 	}
-	subscription, ok := f.subscriptions[tenantID]
-	if !ok || subscription.Status != "active" {
-		return 0, nil
-	}
 	cutoff, err := time.Parse("2006-01-02", today)
 	if err != nil {
 		return 0, err
 	}
-	expiredOn, err := parseServiceDate("expired_on", subscription.Period.ExpiredOn)
-	if err != nil || !expiredOn.Before(cutoff) {
-		return 0, nil
+	if subscription, ok := f.subscriptions[tenantID]; ok && subscription.Status == "active" {
+		expiredOn, err := parseServiceDate("expired_on", subscription.Period.ExpiredOn)
+		if err == nil && expiredOn.Before(cutoff) {
+			f.subscriptions[tenantID] = fakeSubscription{Status: "expired", Period: subscription.Period}
+		}
 	}
 
 	rows := f.entitlementsByTenant[tenantID]
-	entries, err := planExpiryLedger(rows)
+	expiring := make([]Entitlement, 0, len(rows))
+	for _, row := range rows {
+		if row.Status != entitlementStatusActive && row.Status != entitlementStatusPaused {
+			continue
+		}
+		periodEnd, err := time.Parse("2006-01-02", row.PeriodEnd)
+		if err != nil {
+			continue
+		}
+		if periodEnd.Before(cutoff) {
+			expiring = append(expiring, row)
+		}
+	}
+	entries, err := planExpiryLedger(expiring)
 	if err != nil {
 		return 0, err
 	}
@@ -152,6 +185,13 @@ func (f *fakeRepository) ExpireTenant(_ context.Context, tenantID int64, today s
 		})
 	}
 	for index := range rows {
+		if rows[index].Status != entitlementStatusActive && rows[index].Status != entitlementStatusPaused {
+			continue
+		}
+		periodEnd, err := time.Parse("2006-01-02", rows[index].PeriodEnd)
+		if err != nil || !periodEnd.Before(cutoff) {
+			continue
+		}
 		rows[index].Granted = Decimal("0.00")
 		rows[index].Used = Decimal("0.00")
 		rows[index].RolloverBal = Decimal("0.00")
@@ -159,8 +199,7 @@ func (f *fakeRepository) ExpireTenant(_ context.Context, tenantID int64, today s
 		rows[index].Status = entitlementStatusCleared
 	}
 	f.entitlementsByTenant[tenantID] = rows
-	f.subscriptions[tenantID] = fakeSubscription{Status: "expired", Period: subscription.Period}
-	return len(rows), nil
+	return len(expiring), nil
 }
 
 // entitlementsFromRenewalPlan 把续费计划里的新行状态还原成额度行（模拟整行覆盖写入）。

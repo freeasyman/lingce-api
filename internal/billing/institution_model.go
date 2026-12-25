@@ -198,6 +198,9 @@ type InstitutionQuota struct {
 	Granted Decimal `json:"granted"`
 	Used    Decimal `json:"used"`
 	Balance Decimal `json:"balance"`
+	// EffectiveFrom 非空表示这一组额度行当前还未生效（下期新勾选产品），
+	// 前端据此展示「待生效」，不要当作本期可用额度。
+	EffectiveFrom string `json:"effectiveFrom,omitempty"`
 }
 
 // InstitutionAdmin 是机构管理员账号（来自 employees + institution_employee_roles）。
@@ -755,7 +758,7 @@ func (r IncrementRequest) normalize() (IncrementRequest, error) {
 	return r, nil
 }
 
-// RenewRequest 是续期请求体：{ mode: year|custom, endDate, quotaBasis }。
+// RenewRequest 是续期请求体：{ mode: year|custom, endDate, quotaBasis, productCodes }。
 type RenewRequest struct {
 	Mode    string `json:"mode"`
 	EndDate string `json:"endDate"`
@@ -763,12 +766,17 @@ type RenewRequest struct {
 	// annual（默认）只延长有效期，额度与价格仍按一年标准；
 	// prorated 按实际天数同比例增加额度与门市价。新增天数 ≤ 365 时忽略本字段。
 	QuotaBasis string `json:"quotaBasis"`
+	// ProductCodes 是下一期要续的产品集合（可减、可加）。
+	// 不传（nil）= 沿用当前全部正式产品，保持与旧接口一致；
+	// 传了就必须至少 1 个，产品必须在价目表中，重复项自动去重。
+	ProductCodes []string `json:"productCodes"`
 
-	SnakeEndDate    string `json:"end_date"`
-	SnakeQuotaBasis string `json:"quota_basis"`
+	SnakeEndDate      string   `json:"end_date"`
+	SnakeQuotaBasis   string   `json:"quota_basis"`
+	SnakeProductCodes []string `json:"product_codes"`
 }
 
-// normalize 合并到期日/口径别名并校验续期方式。
+// normalize 合并到期日/口径/产品别名并校验续期方式与产品勾选。
 func (r RenewRequest) normalize() (RenewRequest, error) {
 	if r.EndDate == "" {
 		r.EndDate = r.SnakeEndDate
@@ -796,6 +804,35 @@ func (r RenewRequest) normalize() (RenewRequest, error) {
 	} else {
 		r.EndDate = ""
 	}
+
+	// ProductCodes 用 nil 区分「没传」与「传了空数组」：
+	// 没传 = 沿用当前全部正式产品；传了空数组 = 全不选，必须报 400。
+	provided := r.ProductCodes != nil || r.SnakeProductCodes != nil
+	if r.ProductCodes == nil && r.SnakeProductCodes != nil {
+		r.ProductCodes = r.SnakeProductCodes
+	}
+	if provided {
+		deduped := make([]string, 0, len(r.ProductCodes))
+		seen := make(map[string]struct{}, len(r.ProductCodes))
+		for _, raw := range r.ProductCodes {
+			code := normalizeEnum(raw)
+			if code == "" {
+				continue
+			}
+			if _, exists := seen[code]; exists {
+				continue
+			}
+			seen[code] = struct{}{}
+			deduped = append(deduped, code)
+		}
+		if len(deduped) == 0 {
+			return RenewRequest{}, invalidf("请至少选择 1 个要续费的产品")
+		}
+		r.ProductCodes = deduped
+	} else {
+		r.ProductCodes = nil
+	}
+	r.SnakeProductCodes = nil
 	return r, nil
 }
 

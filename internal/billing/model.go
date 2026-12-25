@@ -261,6 +261,9 @@ type Entitlement struct {
 	Balance     Decimal `json:"balance"`
 	PeriodEnd   string  `json:"period_end"`
 	Status      string  `json:"status"`
+	// EffectiveFrom 是行级生效日：空串表示立即生效（历史行），
+	// 非空表示该行从这一天起才可用（仅续费新勾选产品会写入）。
+	EffectiveFrom string `json:"effective_from,omitempty"`
 }
 
 // ServicePeriod 是租户的服务期（来自 tenant_subscriptions，无订阅时为 null）。

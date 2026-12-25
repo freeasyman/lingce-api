@@ -4,6 +4,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 )
 
 // TestUnitDictionaryMatchesModel 校验 Go 侧单位字典与 2027 口径一致。
@@ -213,7 +214,7 @@ func TestBuildInstitutionProductsHidesRetiredUnits(t *testing.T) {
 		{TenantID: 1, ProductCode: "huoke", Unit: "prompt", Edition: "standard", QuotaType: "official",
 			Granted: "240", Used: "0", Balance: "240", Status: "active"},
 	}
-	products := buildInstitutionProducts(rows, AccountModeFormal)
+	products := buildInstitutionProducts(rows, AccountModeFormal, time.Date(2026, 12, 25, 0, 0, 0, 0, time.UTC))
 	if _, ok := products["tingxie"]["round"]; ok {
 		t.Fatal("round 已删除，不应出现在机构额度展示里")
 	}

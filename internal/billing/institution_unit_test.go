@@ -278,6 +278,26 @@ func TestNormalizeRenewRequest(t *testing.T) {
 	if _, err := (RenewRequest{Mode: "year", QuotaBasis: "bogus"}).normalize(); err == nil {
 		t.Fatalf("续期非法 quotaBasis 应被拒绝")
 	}
+
+	// productCodes：不传（nil）保持 nil；传了至少 1 个；重复去重；支持 snake_case。
+	compat, err := (RenewRequest{Mode: "year"}).normalize()
+	if err != nil || compat.ProductCodes != nil {
+		t.Fatalf("不传 productCodes 应保持 nil（沿用当前全部正式产品）: %+v %v", compat, err)
+	}
+	if _, err := (RenewRequest{Mode: "year", ProductCodes: []string{}}).normalize(); err == nil {
+		t.Fatalf("传空 productCodes（全不选）应被拒绝")
+	}
+	if _, err := (RenewRequest{Mode: "year", SnakeProductCodes: []string{}}).normalize(); err == nil {
+		t.Fatalf("传空 product_codes（全不选）应被拒绝")
+	}
+	selected, err := (RenewRequest{Mode: "year", ProductCodes: []string{"YingKe", "tingxie", "yingke"}}).normalize()
+	if err != nil || len(selected.ProductCodes) != 2 || selected.ProductCodes[0] != "yingke" || selected.ProductCodes[1] != "tingxie" {
+		t.Fatalf("续期 productCodes 去重/小写化失败: %+v %v", selected, err)
+	}
+	snakeSelected, err := (RenewRequest{Mode: "year", SnakeProductCodes: []string{"hegui"}}).normalize()
+	if err != nil || len(snakeSelected.ProductCodes) != 1 || snakeSelected.ProductCodes[0] != "hegui" {
+		t.Fatalf("续期 snake_case product_codes 合并失败: %+v %v", snakeSelected, err)
+	}
 }
 
 func TestNormalizeOwnershipAndPeriodPayload(t *testing.T) {
@@ -339,6 +359,14 @@ func TestActionRequestJSONContract(t *testing.T) {
 	}
 	if normalized, err := renew.normalize(); err != nil || normalized.Mode != "custom" || normalized.EndDate != "2027-06-30" {
 		t.Fatalf("续期请求字段未正确解析: %+v %v", normalized, err)
+	}
+	var renewWithProducts RenewRequest
+	if err := json.Unmarshal([]byte(`{"mode":"year","productCodes":["yingke","tingxie"]}`), &renewWithProducts); err != nil {
+		t.Fatalf("解析续期产品勾选请求失败: %v", err)
+	}
+	if normalized, err := renewWithProducts.normalize(); err != nil ||
+		len(normalized.ProductCodes) != 2 || normalized.ProductCodes[0] != "yingke" || normalized.ProductCodes[1] != "tingxie" {
+		t.Fatalf("续期 productCodes 未正确解析: %+v %v", normalized, err)
 	}
 
 	var increment IncrementRequest
