@@ -328,7 +328,8 @@ func (s *Service) CheckQuota(ctx context.Context, tenantID int64, productCode st
 	if err := subscriptionGuard(state); err != nil {
 		return err
 	}
-	rows, err := s.repo.ListEntitlements(ctx, tenantID, productCode, true)
+	// 与 gate / 扣量选行同一口径：未到行级生效日或已过行级到期日的额度行不可用。
+	rows, err := s.repo.ListEffectiveEntitlements(ctx, tenantID, productCode)
 	if err != nil {
 		return fmt.Errorf("check quota: %w", err)
 	}

@@ -200,8 +200,8 @@ VALUES ($1, $2, 'active', CURRENT_DATE, (CURRENT_DATE + INTERVAL '12 months' - I
 RETURNING to_char(started_on, 'YYYY-MM-DD'), to_char(expired_on, 'YYYY-MM-DD')`
 
 const upsertGrantEntitlementSQL = `
-INSERT INTO product_entitlements (tenant_id, product_code, unit, edition, quota_type, granted, balance, period_end, status, period_id)
-VALUES ($1, $2, $3, $4, $5, $6::numeric, $6::numeric, $7::date, 'active', $8)
+INSERT INTO product_entitlements (tenant_id, product_code, unit, edition, quota_type, granted, balance, period_end, status, period_id, effective_from)
+VALUES ($1, $2, $3, $4, $5, $6::numeric, $6::numeric, $7::date, 'active', $8, NULL)
 ON CONFLICT (tenant_id, product_code, unit, edition, quota_type)
 DO UPDATE SET granted = product_entitlements.granted + EXCLUDED.granted,
               balance = product_entitlements.balance + EXCLUDED.granted,
@@ -209,6 +209,8 @@ DO UPDATE SET granted = product_entitlements.granted + EXCLUDED.granted,
               status = 'active',
               -- 只补空，不覆盖运营已手工归属的 period_id
               period_id = COALESCE(product_entitlements.period_id, EXCLUDED.period_id),
+              -- 开通/赠量属于立即生效写入；清除历史行级生效日。
+              effective_from = NULL,
               updated_at = NOW()`
 
 const insertGrantLedgerSQL = `

@@ -309,6 +309,14 @@ func (f *smokeFlow) run() {
 	// ---------- 12. 到期清零 ----------
 	f.section("到期清零：服务期到期后清空全部额度并写 expired 流水")
 	setSubscriptionExpiredOn(f.t, f.ctx, f.pool, f.tenantID, "CURRENT_DATE - 1")
+	// 到期任务现在按额度行自己的 period_end 判断；把本租户额度行也模拟为已过期，
+	// 验证整户合同到期后的清零链路（不动其他租户）。
+	if _, err := f.pool.Exec(f.ctx, `
+UPDATE product_entitlements
+SET period_end = CURRENT_DATE - 1, updated_at = NOW()
+WHERE tenant_id = $1`, f.tenantID); err != nil {
+		t.Fatalf("调整额度行到期日失败: %v", err)
+	}
 	// 主线的到期任务按合同行（subscription_periods）选人；开通/续费现在会在同一事务里
 	// 建/复用合同行，这里直接把它改成已过期（与旧订阅同口径），验证到期清零链路。
 	// DO UPDATE 必须同时改 started_on：合同行已有 window_check（started_on <= expired_on），

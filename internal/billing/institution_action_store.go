@@ -124,8 +124,8 @@ func (s *Store) WriteEntitlementTx(ctx context.Context, tx pgx.Tx, mode entitlem
 	var sql string
 	if mode == entitlementWriteSet {
 		sql = `
-INSERT INTO product_entitlements (tenant_id, product_code, unit, edition, quota_type, granted, used, rollover_bal, balance, period_end, status)
-VALUES ($1, $2, $3, $4, $5, $6::numeric, 0, 0, $6::numeric, $7::date, 'active')
+INSERT INTO product_entitlements (tenant_id, product_code, unit, edition, quota_type, granted, used, rollover_bal, balance, period_end, status, effective_from)
+VALUES ($1, $2, $3, $4, $5, $6::numeric, 0, 0, $6::numeric, $7::date, 'active', NULL)
 ON CONFLICT (tenant_id, product_code, unit, edition, quota_type)
 DO UPDATE SET granted = EXCLUDED.granted,
               used = 0,
@@ -133,22 +133,75 @@ DO UPDATE SET granted = EXCLUDED.granted,
               balance = EXCLUDED.granted,
               period_end = EXCLUDED.period_end,
               status = 'active',
+              -- 开通/加产品/赠量/折算属于「立即生效」写入，覆盖时清掉历史行级生效日。
+              effective_from = NULL,
               updated_at = NOW()`
 	} else {
 		sql = `
-INSERT INTO product_entitlements (tenant_id, product_code, unit, edition, quota_type, granted, used, rollover_bal, balance, period_end, status)
-VALUES ($1, $2, $3, $4, $5, $6::numeric, 0, 0, $6::numeric, $7::date, 'active')
+INSERT INTO product_entitlements (tenant_id, product_code, unit, edition, quota_type, granted, used, rollover_bal, balance, period_end, status, effective_from)
+VALUES ($1, $2, $3, $4, $5, $6::numeric, 0, 0, $6::numeric, $7::date, 'active', NULL)
 ON CONFLICT (tenant_id, product_code, unit, edition, quota_type)
 DO UPDATE SET granted = product_entitlements.granted + EXCLUDED.granted,
               balance = product_entitlements.balance + EXCLUDED.balance,
               period_end = EXCLUDED.period_end,
               status = 'active',
+              -- 赠量/加产品/折算属于「立即生效」写入，覆盖时清掉历史行级生效日。
+              effective_from = NULL,
               updated_at = NOW()`
 	}
 	if _, err := tx.Exec(ctx, sql, tenantID, productCode, unit, edition, quotaType, amount.String(), periodEnd); err != nil {
 		return fmt.Errorf("write entitlement %s/%s: %w", productCode, unit, err)
 	}
 	return nil
+}
+
+// InsertRenewalOfficialEntitlementTx 在续费事务内为新勾选的正式产品写入下期 official 额度行：
+// 发放标准量 × 系数、结转 0、period_id = 续费后的合同行、period_end = 新到期日、status = active。
+//
+// 同一唯一键若有历史 cleared/expired 行（如本期已到期清零），整行重置为下期正式额度，
+// 不做额度累加，也不会残留旧 leftover。
+func (s *Store) InsertRenewalOfficialEntitlementTx(ctx context.Context, tx pgx.Tx, tenantID int64,
+	productCode, unit string, amount Decimal, periodEnd string, periodID int64, effectiveFrom string) error {
+	if _, err := tx.Exec(ctx, `
+INSERT INTO product_entitlements
+    (tenant_id, product_code, unit, edition, quota_type, granted, used, rollover_bal, balance, period_end, status, period_id, effective_from)
+VALUES ($1, $2, $3, 'standard', 'official', $4::numeric, 0, 0, $4::numeric, $5::date, 'active', $6, $7::date)
+ON CONFLICT (tenant_id, product_code, unit, edition, quota_type)
+DO UPDATE SET granted = EXCLUDED.granted,
+              used = 0,
+              rollover_bal = 0,
+              balance = EXCLUDED.balance,
+              period_end = EXCLUDED.period_end,
+              status = 'active',
+              period_id = EXCLUDED.period_id,
+              effective_from = EXCLUDED.effective_from,
+              updated_at = NOW()`,
+		tenantID, productCode, unit, amount.String(), periodEnd, periodID, effectiveFrom); err != nil {
+		return fmt.Errorf("insert renewal entitlement %s/%s: %w", productCode, unit, err)
+	}
+	return nil
+}
+
+// ActivePeriodIDForUpdateTx 返回当前 active 的正式/试用合同行 id。
+// 续期顺延 active 合同行后，新勾选产品要挂到这一期（period_id）。
+func (s *Store) ActivePeriodIDForUpdateTx(ctx context.Context, tx pgx.Tx, tenantID int64) (int64, bool, error) {
+	var id int64
+	err := tx.QueryRow(ctx, `
+SELECT id
+FROM subscription_periods
+WHERE tenant_id = $1
+  AND status = 'active'
+  AND contract_type IN ('formal', 'trial')
+ORDER BY id DESC
+LIMIT 1
+FOR UPDATE`, tenantID).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, fmt.Errorf("lock active subscription period: %w", err)
+	}
+	return id, true, nil
 }
 
 // InsertGrantLedgerTx 写一条发放流水（grant）。
@@ -241,6 +294,8 @@ SET granted = $6::numeric,
     balance = $9::numeric,
     period_end = $10::date,
     status = $11,
+    -- 续费已有行/试用清零属于立即生效写入；下期新勾选产品不走这里。
+    effective_from = NULL,
     updated_at = NOW()
 WHERE tenant_id = $1
   AND product_code = $2

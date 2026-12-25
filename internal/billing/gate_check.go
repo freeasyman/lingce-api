@@ -247,7 +247,8 @@ func (s *Service) evaluateGate(ctx context.Context, req GateRequest) (GateDecisi
 
 	// 步骤 5：额度。六产品都查；白送动作（demand 为空）跳过。
 	if len(demand) > 0 {
-		rows, err := s.repo.ListEntitlements(ctx, req.TenantID, action.ProductCode, true)
+		// 只取今天可用的额度行：未到行级生效日、或已过行级到期日的行都不参与判断。
+		rows, err := s.repo.ListEffectiveEntitlements(ctx, req.TenantID, action.ProductCode)
 		if err != nil {
 			return unknownGateDecision(decision, fmt.Sprintf("读取额度失败：%v", err)), nil
 		}

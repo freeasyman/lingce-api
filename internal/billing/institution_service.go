@@ -229,7 +229,7 @@ func buildInstitution(base institutionBaseRow, departments []string, entitlement
 		// 暂停仍然算「已开通」：服务期未结束，只是扣量与登录闸门被临时关上。
 		Open:         status != InstitutionStatusUnopened,
 		Status:       status,
-		Products:     buildInstitutionProducts(entitlements, mode),
+		Products:     buildInstitutionProducts(entitlements, mode, today),
 		Admins:       []InstitutionAdmin{},
 		Receivables:  []InstitutionReceivable{},
 		PayLogs:      []InstitutionPayLog{},
@@ -301,13 +301,23 @@ func groupEntitlementRows(rows []entitlementRow) map[int64][]entitlementRow {
 //
 // 正式机构展示 official 额度，试用机构展示 trial 额度；同一 (产品, 单位) 多档位/多行时相加。
 // 试用转正式后库里的 trial 行仍在（到期清零），这里按 mode 过滤，避免页面同时显示两套额度。
-func buildInstitutionProducts(rows []entitlementRow, mode string) map[string]map[string]InstitutionQuota {
+func buildInstitutionProducts(rows []entitlementRow, mode string, today time.Time) map[string]map[string]InstitutionQuota {
 	products := make(map[string]map[string]InstitutionQuota, 8)
 	preferred := QuotaTypeOfficial
 	if mode == AccountModeTrial {
 		preferred = QuotaTypeTrial
 	}
+	todayText := formatDateOnly(today)
+
 	add := func(quotaType string) {
+		type quotaAccumulator struct {
+			current     InstitutionQuota
+			hasCurrent  bool
+			pending     InstitutionQuota
+			hasPending  bool
+			pendingFrom string
+		}
+		grouped := make(map[string]map[string]*quotaAccumulator, 8)
 		for _, row := range rows {
 			if normalizeEnum(row.QuotaType) != quotaType {
 				continue
@@ -322,18 +332,57 @@ func buildInstitutionProducts(rows []entitlementRow, mode string) map[string]map
 			if !IsValidUnit(unit) {
 				continue
 			}
-			if products[productCode] == nil {
-				products[productCode] = make(map[string]InstitutionQuota, 4)
+			if grouped[productCode] == nil {
+				grouped[productCode] = make(map[string]*quotaAccumulator, 4)
 			}
-			granted := row.Granted
-			used := row.Used
-			balance := row.Balance
-			if existing, ok := products[productCode][unit]; ok {
-				granted = sumDecimal(existing.Granted, granted)
-				used = sumDecimal(existing.Used, used)
-				balance = sumDecimal(existing.Balance, balance)
+			acc := grouped[productCode][unit]
+			if acc == nil {
+				acc = &quotaAccumulator{}
+				grouped[productCode][unit] = acc
 			}
-			products[productCode][unit] = InstitutionQuota{Granted: granted, Used: used, Balance: balance}
+			// 行级生效日未到：额度还在，但本期不可用；单独累积成「待生效」，
+			// 前端不要把它算进本期可用额度。
+			pending := row.EffectiveFrom != "" && row.EffectiveFrom > todayText
+			target := &acc.current
+			hasValue := acc.hasCurrent
+			if pending {
+				target = &acc.pending
+				hasValue = acc.hasPending
+			}
+			if hasValue {
+				target.Granted = sumDecimal(target.Granted, row.Granted)
+				target.Used = sumDecimal(target.Used, row.Used)
+				target.Balance = sumDecimal(target.Balance, row.Balance)
+			} else {
+				// 首行直接沿用库里的文本，避免纯展示路径把 96 改写成 96.00。
+				target.Granted = row.Granted
+				target.Used = row.Used
+				target.Balance = row.Balance
+			}
+			if pending {
+				acc.hasPending = true
+				if acc.pendingFrom == "" || row.EffectiveFrom < acc.pendingFrom {
+					acc.pendingFrom = row.EffectiveFrom
+				}
+			} else {
+				acc.hasCurrent = true
+			}
+		}
+		for productCode, units := range grouped {
+			for unit, acc := range units {
+				quota := acc.current
+				if !acc.hasCurrent {
+					if !acc.hasPending {
+						continue
+					}
+					quota = acc.pending
+					quota.EffectiveFrom = acc.pendingFrom
+				}
+				if products[productCode] == nil {
+					products[productCode] = make(map[string]InstitutionQuota, 4)
+				}
+				products[productCode][unit] = quota
+			}
 		}
 	}
 	add(preferred)

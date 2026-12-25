@@ -179,6 +179,12 @@ func (f *fakeRepository) ListEntitlements(_ context.Context, tenantID int64, pro
 	return f.entitlementItems, f.entitlementErr
 }
 
+// ListEffectiveEntitlements 单测 fake 直接复用 ListEntitlements：
+// 行级日期过滤由真实 PG 集成测试覆盖，单元测试保持既有数据与断言不变。
+func (f *fakeRepository) ListEffectiveEntitlements(ctx context.Context, tenantID int64, product string) ([]Entitlement, error) {
+	return f.ListEntitlements(ctx, tenantID, product, true)
+}
+
 func (f *fakeRepository) GetServicePeriod(_ context.Context, tenantID int64) (*ServicePeriod, error) {
 	f.servicePeriodTenantID = tenantID
 	return f.servicePeriod, f.servicePeriodErr

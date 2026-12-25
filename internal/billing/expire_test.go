@@ -50,8 +50,8 @@ func TestExpireDueSubscriptionsClearsOnlyExpiredTenants(t *testing.T) {
 		},
 		entitlementsByTenant: map[int64][]Entitlement{
 			1: {
-				renewalRow(renewTestProduct, "record", QuotaTypeOfficial, "2500", "2380", "0", "120", entitlementStatusActive),
-				renewalRow(renewTestProduct, "hour", QuotaTypeOfficial, "400", "400", "0", "0", entitlementStatusActive),
+				expiringRow(renewalRow(renewTestProduct, "record", QuotaTypeOfficial, "2500", "2380", "0", "120", entitlementStatusActive), "2026-11-09"),
+				expiringRow(renewalRow(renewTestProduct, "hour", QuotaTypeOfficial, "400", "400", "0", "0", entitlementStatusActive), "2026-11-09"),
 			},
 			2: {renewalRow(renewTestProduct, "record", QuotaTypeOfficial, "2500", "2000", "0", "500", entitlementStatusActive)},
 			3: {renewalRow(renewTestProduct, "record", QuotaTypeOfficial, "2500", "100", "0", "2400", entitlementStatusActive)},
@@ -103,6 +103,56 @@ func TestExpireDueSubscriptionsClearsOnlyExpiredTenants(t *testing.T) {
 	if hour.Amount != Decimal("0.00") {
 		t.Fatalf("hour ledger = %s, want 0.00", hour.Amount)
 	}
+}
+
+// TestExpireDueSubscriptionsClearsOnlyExpiredRows 验证按行到期：
+// 整户合同被续费延长（仍是 active，覆盖今天），但未勾选产品的旧额度行 period_end 已过，
+// 到期任务仍要选中这个租户并只清这一行，其他仍在有效期内的行不动。
+func TestExpireDueSubscriptionsClearsOnlyExpiredRows(t *testing.T) {
+	repo := &fakeRepository{
+		subscriptions: map[int64]fakeSubscription{
+			1: {Status: "active", Period: serviceTestPeriod("2025-11-10", "2027-11-09")}, // 合同已延长到今天之后
+		},
+		entitlementsByTenant: map[int64][]Entitlement{
+			1: {
+				expiringRow(renewalRow(renewTestProduct, "record", QuotaTypeOfficial, "2500", "2380", "0", "120", entitlementStatusActive), "2026-11-09"),
+				renewalRow(renewTestProduct, "hour", QuotaTypeOfficial, "400", "0", "0", "400", entitlementStatusActive),
+			},
+		},
+	}
+	service := NewService(repo)
+	service.now = func() time.Time { return time.Date(2026, 11, 10, 9, 0, 0, 0, time.UTC) }
+
+	count, err := service.ExpireDueSubscriptions(context.Background())
+	if err != nil {
+		t.Fatalf("ExpireDueSubscriptions returned error: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("processed tenants = %d, want 1", count)
+	}
+	if repo.subscriptions[1].Status != "active" {
+		t.Fatalf("contract was extended, status must stay active: %+v", repo.subscriptions[1])
+	}
+	rows := repo.entitlementsByTenant[1]
+	if rows[0].Status != entitlementStatusCleared || rows[0].Balance != Decimal("0.00") {
+		t.Fatalf("expired row must be cleared: %+v", rows[0])
+	}
+	if rows[1].Status != entitlementStatusActive || rows[1].Balance != Decimal("400") {
+		t.Fatalf("row still in period must survive: %+v", rows[1])
+	}
+	if len(repo.expireLedger) != 1 {
+		t.Fatalf("expected 1 clearing ledger row, got %+v", repo.expireLedger)
+	}
+	record := findFakeLedger(t, repo.expireLedger, 1, "record", LedgerTypeUsage, ledgerSourceExpired)
+	if record.Amount != Decimal("-120.00") {
+		t.Fatalf("record ledger = %s, want -120.00", record.Amount)
+	}
+}
+
+// expiringRow 给测试行指定到期日（默认 renewalRow 给的是未来日期）。
+func expiringRow(row Entitlement, periodEnd string) Entitlement {
+	row.PeriodEnd = periodEnd
+	return row
 }
 
 func TestExpireDueSubscriptionsSkipsRenewedTenant(t *testing.T) {

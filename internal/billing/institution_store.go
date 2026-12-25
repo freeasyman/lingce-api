@@ -419,15 +419,16 @@ ORDER BY id DESC`, tenantID)
 
 // entitlementRow 是机构额度的一行（按额度类型分组由 service 处理）。
 type entitlementRow struct {
-	TenantID    int64
-	ProductCode string
-	Unit        string
-	Edition     string
-	QuotaType   string
-	Granted     Decimal
-	Used        Decimal
-	Balance     Decimal
-	Status      string
+	TenantID      int64
+	ProductCode   string
+	Unit          string
+	Edition       string
+	QuotaType     string
+	Granted       Decimal
+	Used          Decimal
+	Balance       Decimal
+	Status        string
+	EffectiveFrom string
 }
 
 // ListInstitutionEntitlementRows 批量取机构额度行（列表页一次查完，避免 N+1）。
@@ -437,7 +438,8 @@ func (s *Store) ListInstitutionEntitlementRows(ctx context.Context, tenantIDs []
 	}
 	rows, err := s.pool.Query(ctx, `
 SELECT tenant_id, product_code, unit, edition, quota_type,
-       granted::text, used::text, balance::text, status
+       granted::text, used::text, balance::text, status,
+       COALESCE(to_char(effective_from, 'YYYY-MM-DD'), '')
 FROM product_entitlements
 WHERE tenant_id = ANY($1)
 ORDER BY tenant_id, product_code, unit, edition, quota_type`, tenantIDs)
@@ -454,7 +456,7 @@ ORDER BY tenant_id, product_code, unit, edition, quota_type`, tenantIDs)
 			balance       string
 		)
 		if err := rows.Scan(&item.TenantID, &item.ProductCode, &item.Unit, &item.Edition, &item.QuotaType,
-			&granted, &used, &balance, &item.Status); err != nil {
+			&granted, &used, &balance, &item.Status, &item.EffectiveFrom); err != nil {
 			return nil, fmt.Errorf("scan institution entitlement: %w", err)
 		}
 		item.Granted = Decimal(granted)

@@ -46,6 +46,9 @@ SELECT
             SELECT SUM(balance) AS unit_balance
             FROM product_entitlements
             WHERE tenant_id = $1 AND product_code = $2 AND status = 'paused'
+              -- 产品级暂停只看今天仍然有效的行：未生效/已过期的行不再代表当前产品状态。
+              AND (effective_from IS NULL OR effective_from <= CURRENT_DATE)
+              AND period_end >= CURRENT_DATE
             GROUP BY unit
         ) paused_units
     ), FALSE) AS paused_by_operator

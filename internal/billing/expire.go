@@ -50,9 +50,10 @@ func planExpiryLedger(rows []Entitlement) ([]ExpiryLedgerEntry, error) {
 
 // ExpireDueSubscriptions 执行一次到期处理（E3），返回处理的租户数量。
 //
-// 选人条件完全在 SQL 侧：tenant_subscriptions.expired_on < today AND status='active'。
-// 续费过的租户 expired_on 已被延长，不会被选中，因此不会被误清。
-// 每个租户一个独立事务（见 Store.ExpireTenant）：要么整户清干净，要么不动。
+// 选人条件完全在 SQL 侧：合同到期或有额度行 period_end 到期都纳入候选
+// （见 Store.ListExpiringTenantIDs）。续费过的租户合同虽然延长，但未勾选产品的
+// 旧额度行 period_end 仍是旧日期，仍会被选中并按行清零。
+// 每个租户一个独立事务（见 Store.ExpireTenant），但只清 period_end < today 的行。
 func (s *Service) ExpireDueSubscriptions(ctx context.Context) (int, error) {
 	today := formatServiceDate(dateOnly(s.clock()))
 	tenants, err := s.repo.ListExpiringTenantIDs(ctx, today)

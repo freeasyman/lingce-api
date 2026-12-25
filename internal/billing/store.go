@@ -22,6 +22,9 @@ type Repository interface {
 	// ListCatalogUnits 读取按单位的价目（product_catalog_units）；旧价目无按单位行时返回空。
 	ListCatalogUnits(ctx context.Context, filter CatalogUnitFilter) ([]CatalogUnit, error)
 	ListEntitlements(ctx context.Context, tenantID int64, product string, includeZero bool) ([]Entitlement, error)
+	// ListEffectiveEntitlements 只返回「今天可用」的额度行：行级生效日已到且未过期。
+	// gate / CheckQuota 用它与扣量口径保持一致；展示接口仍走 ListEntitlements（含未生效行）。
+	ListEffectiveEntitlements(ctx context.Context, tenantID int64, product string) ([]Entitlement, error)
 	GetServicePeriod(ctx context.Context, tenantID int64) (*ServicePeriod, error)
 	ListLedger(ctx context.Context, query LedgerQuery) ([]LedgerEntry, int64, error)
 	// ListLedgerForExport 按同一套过滤条件取导出用的流水（含价目表产品名），最多 limit 行。
@@ -228,7 +231,8 @@ SELECT e.product_code,
        e.rollover_bal::text,
        e.balance::text,
        to_char(e.period_end, 'YYYY-MM-DD'),
-       e.status
+       e.status,
+       COALESCE(to_char(e.effective_from, 'YYYY-MM-DD'), '')
 FROM product_entitlements e
 LEFT JOIN LATERAL (
     SELECT c.product_name
@@ -273,6 +277,7 @@ func (s *Store) ListEntitlements(ctx context.Context, tenantID int64, product st
 			&balance,
 			&item.PeriodEnd,
 			&item.Status,
+			&item.EffectiveFrom,
 		); err != nil {
 			return nil, fmt.Errorf("scan product entitlements: %w", err)
 		}
@@ -284,6 +289,86 @@ func (s *Store) ListEntitlements(ctx context.Context, tenantID int64, product st
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("iterate product entitlements: %w", err)
+	}
+	return items, nil
+}
+
+// listEffectiveEntitlementsSQL 返回今天真正可用的额度行。
+//
+// 行级有效期条件与 gate / CheckQuota / 扣量选行必须完全一致：
+//
+//	· effective_from IS NULL 是历史行（立即生效）；非空则必须已到生效日；
+//	· period_end 必须覆盖今天，续费未勾选的产品行过了原到期日就不再可用。
+const listEffectiveEntitlementsSQL = `
+SELECT e.product_code,
+       COALESCE(pc.product_name, ''),
+       e.unit,
+       e.edition,
+       e.quota_type,
+       e.granted::text,
+       e.used::text,
+       e.rollover_bal::text,
+       e.balance::text,
+       to_char(e.period_end, 'YYYY-MM-DD'),
+       e.status,
+       COALESCE(to_char(e.effective_from, 'YYYY-MM-DD'), '')
+FROM product_entitlements e
+LEFT JOIN LATERAL (
+    SELECT c.product_name
+      FROM product_catalog c
+     WHERE c.product_code = e.product_code
+       AND c.product_name <> ''
+     ORDER BY c.price_version DESC, c.id DESC
+     LIMIT 1
+) pc ON TRUE
+WHERE e.tenant_id = $1
+  AND ($2::text = '' OR e.product_code = $2)
+  AND (e.effective_from IS NULL OR e.effective_from <= CURRENT_DATE)
+  AND e.period_end >= CURRENT_DATE
+ORDER BY e.product_code, e.unit
+`
+
+// ListEffectiveEntitlements 查询租户今天可用的额度行（尚未生效或已过期的行不返回）。
+func (s *Store) ListEffectiveEntitlements(ctx context.Context, tenantID int64, product string) ([]Entitlement, error) {
+	rows, err := s.pool.Query(ctx, listEffectiveEntitlementsSQL, tenantID, product)
+	if err != nil {
+		return nil, fmt.Errorf("query effective product entitlements: %w", err)
+	}
+	defer rows.Close()
+
+	items := make([]Entitlement, 0, 16)
+	for rows.Next() {
+		var (
+			item        Entitlement
+			granted     string
+			used        string
+			rolloverBal string
+			balance     string
+		)
+		if err := rows.Scan(
+			&item.ProductCode,
+			&item.ProductName,
+			&item.Unit,
+			&item.Edition,
+			&item.QuotaType,
+			&granted,
+			&used,
+			&rolloverBal,
+			&balance,
+			&item.PeriodEnd,
+			&item.Status,
+			&item.EffectiveFrom,
+		); err != nil {
+			return nil, fmt.Errorf("scan effective product entitlements: %w", err)
+		}
+		item.Granted = Decimal(granted)
+		item.Used = Decimal(used)
+		item.RolloverBal = Decimal(rolloverBal)
+		item.Balance = Decimal(balance)
+		items = append(items, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate effective product entitlements: %w", err)
 	}
 	return items, nil
 }
