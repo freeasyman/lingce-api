@@ -508,6 +508,24 @@ const (
 	QuotaBasisProrated = "prorated"
 )
 
+// normalizeQuotaBasis 合并 camelCase / snake_case 的 quotaBasis，空值默认 annual，
+// 只接受 annual/prorated。开通与续期共用同一套校验口径。
+func normalizeQuotaBasis(camel, snake string) (string, error) {
+	value := camel
+	if strings.TrimSpace(value) == "" {
+		value = snake
+	}
+	value = normalizeEnum(value)
+	switch value {
+	case "":
+		return QuotaBasisAnnual, nil
+	case QuotaBasisAnnual, QuotaBasisProrated:
+		return value, nil
+	default:
+		return "", invalidf("quotaBasis must be annual/prorated")
+	}
+}
+
 // normalize 合并 camelCase / snake_case 入参并做基础校验。
 func (r FormalActivationRequest) normalize() (FormalActivationRequest, error) {
 	if len(r.ProductCodes) == 0 {
@@ -537,17 +555,11 @@ func (r FormalActivationRequest) normalize() (FormalActivationRequest, error) {
 	if r.SnakeAllowNoConsultant != nil {
 		r.AllowNoConsultant = *r.SnakeAllowNoConsultant
 	}
-	if strings.TrimSpace(r.QuotaBasis) == "" {
-		r.QuotaBasis = r.SnakeQuotaBasis
+	quotaBasis, err := normalizeQuotaBasis(r.QuotaBasis, r.SnakeQuotaBasis)
+	if err != nil {
+		return FormalActivationRequest{}, err
 	}
-	r.QuotaBasis = normalizeEnum(r.QuotaBasis)
-	switch r.QuotaBasis {
-	case "":
-		r.QuotaBasis = QuotaBasisAnnual
-	case QuotaBasisAnnual, QuotaBasisProrated:
-	default:
-		return FormalActivationRequest{}, invalidf("quotaBasis must be annual/prorated")
-	}
+	r.QuotaBasis = quotaBasis
 	r.BundleKey = normalizeEnum(r.BundleKey)
 	r.EndDate = strings.TrimSpace(r.EndDate)
 
@@ -743,19 +755,29 @@ func (r IncrementRequest) normalize() (IncrementRequest, error) {
 	return r, nil
 }
 
-// RenewRequest 是续期请求体：{ mode: year|custom, endDate }。
+// RenewRequest 是续期请求体：{ mode: year|custom, endDate, quotaBasis }。
 type RenewRequest struct {
 	Mode    string `json:"mode"`
 	EndDate string `json:"endDate"`
+	// QuotaBasis 决定新增天数超过一年时额度与门市价的算法（与开通一致）：
+	// annual（默认）只延长有效期，额度与价格仍按一年标准；
+	// prorated 按实际天数同比例增加额度与门市价。新增天数 ≤ 365 时忽略本字段。
+	QuotaBasis string `json:"quotaBasis"`
 
-	SnakeEndDate string `json:"end_date"`
+	SnakeEndDate    string `json:"end_date"`
+	SnakeQuotaBasis string `json:"quota_basis"`
 }
 
-// normalize 合并到期日别名并校验续期方式。
+// normalize 合并到期日/口径别名并校验续期方式。
 func (r RenewRequest) normalize() (RenewRequest, error) {
 	if r.EndDate == "" {
 		r.EndDate = r.SnakeEndDate
 	}
+	quotaBasis, err := normalizeQuotaBasis(r.QuotaBasis, r.SnakeQuotaBasis)
+	if err != nil {
+		return RenewRequest{}, err
+	}
+	r.QuotaBasis = quotaBasis
 	r.EndDate = strings.TrimSpace(r.EndDate)
 	r.Mode = normalizeEnum(r.Mode)
 	if r.Mode == "" {
