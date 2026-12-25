@@ -26,6 +26,9 @@ type Service struct {
 
 	// billing 是获客先锋（huoke）的计费能力，未接入时为 nil（旧部署/测试）。
 	billing billingService
+	// productActive 是「获客产品当前是否已购买（合同有效 + 额度行生效）」的单测注入点；
+	// 生产环境走 contract.ProductActive（与产品入口/计费同一口径）。
+	productActive func(ctx context.Context, tenantID int64, productCode string) (bool, error)
 
 	// 出图样式功能开关：按机构白名单 + 全局全开/全关（见 style_engine.go）。
 	styleTenantMu        sync.RWMutex

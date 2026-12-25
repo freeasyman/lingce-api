@@ -12,8 +12,9 @@ package patientops
 //
 // 扣量一律发生在业务成功落库之后：ErrAlreadyDeducted 视为幂等成功，其他错误只告警、
 // 不回滚业务（MVP 允许欠扣）。用户主动触发的三个入口（截图解读 / 建议动作 / 方案内容）
-// 在开始生成前做 CheckQuota 预检；录音分析由 worker 异步触发，不设闸门（fail-open）。
-// 计费未接入或预检自身报错时一律放行，避免计费故障拖垮业务。
+// 在开始生成前做 CheckQuota 预检；录音分析由 worker 异步触发，在调模型前用
+// contract.ProductActive 校验客户总监产品当前已购买（合同覆盖 + 额度行生效）。
+// 计费未接入或校验自身报错时一律放行，避免计费故障拖垮业务。
 
 import (
 	"context"
@@ -22,9 +23,12 @@ import (
 	"log/slog"
 	"math"
 	"net/http"
+	"time"
 
 	"github.com/freeasyman/lingce-api/internal/billing"
+	"github.com/freeasyman/lingce-api/internal/contract"
 	"github.com/freeasyman/lingce-api/pkg/httputil"
+	"github.com/freeasyman/lingce-api/pkg/llmgateway"
 )
 
 const (
@@ -238,10 +242,63 @@ func planMemberContentDeductionInput(tenantID, planID, memberID int64) billing.D
 	}
 }
 
+// ensureRecordingAnalysisProductActive 是录音分析调模型前的「已购买」闸门。
+//
+// 客户总监（kehu）不在 billing 的 gate 动作映射表里（gate_action.go：kehu 另案，
+// 不混入六产品 gate 表），因此这里按契约层的唯一产品权限接口 contract.ProductActive
+// 判断：当前覆盖合同必须开通 kehu，且存在仍在有效期内的额度行。未开通/已到期时
+// 返回 ErrProductNotOpened，调用方不调模型、不写成功结果。
+//
+// 查询本身报错（数据库故障）时 fail-open 并告警，避免计费故障拖垮录音分析；
+// 未开通、已到期是确定性结论，不能 fail-open。
+func (s *Service) ensureRecordingAnalysisProductActive(ctx context.Context, tenantID int64) error {
+	if s == nil || s.billing == nil {
+		return nil
+	}
+	check := s.productActive
+	if check == nil {
+		if s.pool == nil {
+			return nil
+		}
+		check = func(ctx context.Context, tenantID int64, productCode string) (bool, error) {
+			return contract.ProductActive(ctx, s.pool, tenantID, productCode, time.Now())
+		}
+	}
+	ok, err := check(ctx, tenantID, billingProductCode)
+	if err != nil {
+		slog.Warn("patient ops recording product check failed, allowing analysis",
+			"tenant_id", tenantID, "product_code", billingProductCode, "error", err)
+		return nil
+	}
+	if !ok {
+		return fmt.Errorf("%w: 客户总监（%s）当前未开通或已到期，跳过录音分析", billing.ErrProductNotOpened, billingProductCode)
+	}
+	return nil
+}
+
+// callRecordingAnalysisModel 在调用模型之前先过「已购买」闸门：拒绝时直接返回错误，
+// call 不会被调用，因此不会产生模型成本，也不会进入成功落库/扣量路径。
+// 抽象出 call 既是生产上的最小改动，也让单测能直接验证「闸门拒绝时不调模型」。
+func (s *Service) callRecordingAnalysisModel(
+	ctx context.Context,
+	tenantID, recordingID int64,
+	call func() (*llmgateway.TextInferenceResponse, error),
+) (*llmgateway.TextInferenceResponse, error) {
+	if err := s.ensureRecordingAnalysisProductActive(ctx, tenantID); err != nil {
+		slog.Warn("patient ops recording analysis rejected: product not active",
+			"tenant_id", tenantID, "recording_id", recordingID, "error", err)
+		return nil, err
+	}
+	if call == nil {
+		return nil, fmt.Errorf("llm call is not configured")
+	}
+	return call()
+}
+
 // chargeRecordingAnalysis 在录音分析成功落库后扣 hour。
 //
-// 录音分析是 worker 异步交付，不设预检闸门；时长未知时跳过扣量（无法计量小时数），
-// 扣量失败只告警，不回滚已经成功的分析结果。
+// 录音分析在调模型前已过 ensureRecordingAnalysisProductActive；这里只负责成功后扣量。
+// 时长未知时跳过扣量（无法计量小时数），扣量失败只告警，不回滚已经成功的分析结果。
 func (s *Service) chargeRecordingAnalysis(ctx context.Context, tenantID, recordingID int64) {
 	if s == nil || s.billing == nil {
 		return
