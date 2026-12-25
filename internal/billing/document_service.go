@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -55,7 +56,31 @@ func (s *DocumentService) Generate(ctx context.Context, tenantID, adminID int64,
 	if _, err := documentTypeOfKind(req.Kind); err != nil {
 		return nil, err
 	}
+	return s.generate(ctx, tenantID, adminID, false)
+}
 
+// GenerateForRenewal 在续费成功后生成一份新的正式通知函。
+//
+// 与 Generate 共用同一套生成逻辑，但跳过「同机构同类型已存在就复用」的幂等：
+// 续费对应一张新订单，应多留一份新函（编号递增），客户拿旧函核对时仍能下载当初那一版。
+//
+// 若本次续费订单没有本期可展示的产品（例如全换成下期才生效的新产品），这是正常业务
+// 状态而不是失败：跳过自动出函并记日志，不影响已经提交的续费事务。
+func (s *DocumentService) GenerateForRenewal(ctx context.Context, tenantID, adminID int64) (*DocumentItem, error) {
+	item, err := s.generate(ctx, tenantID, adminID, true)
+	if errors.Is(err, ErrLetterNoProducts) {
+		slog.Warn("skip notice letter after renewal: no displayable products in current period",
+			"tenant_id", tenantID, "error", err)
+		return nil, nil
+	}
+	return item, err
+}
+
+// generate 是 Generate / GenerateForRenewal 的共同实现。
+//
+// forceNew=false：同机构同类型已有函时复用（一次开通只对应一份函）；
+// forceNew=true：无论如何都落一条新记录（续费）。
+func (s *DocumentService) generate(ctx context.Context, tenantID, adminID int64, forceNew bool) (*DocumentItem, error) {
 	// 数据权限最先校验：幂等命中直接返回已有函的路径也不能绕过权限，
 	// 否则别的渠道账号可以通过「生成」探到其它机构的文档记录。
 	if err := s.institutions.requireTenantAccess(ctx, tenantID, adminID); err != nil {
@@ -70,14 +95,23 @@ func (s *DocumentService) Generate(ctx context.Context, tenantID, adminID int64,
 	docType := documentTypeForInstitution(institution)
 
 	// 幂等：一次开通只对应一份函。同机构同类型已生成过 → 直接返回已有的那份。
-	existingDocs, err := s.store.ListDocumentsByTenant(ctx, tenantID)
-	if err != nil {
-		return nil, fmt.Errorf("查询已有通知函失败: %w", err)
-	}
-	for index := range existingDocs {
-		if normalizeEnum(existingDocs[index].DocType) == docType {
-			item := documentItemOf(existingDocs[index])
-			return &item, nil
+	if !forceNew {
+		existingDocs, err := s.store.ListDocumentsByTenant(ctx, tenantID)
+		if err != nil {
+			return nil, fmt.Errorf("查询已有通知函失败: %w", err)
+		}
+		for index := range existingDocs {
+			if normalizeEnum(existingDocs[index].DocType) == docType {
+				// 正式函即使已有存档，只要最近开通/续费订单本期没有可展示产品，也返回业务
+				// 错误而不是让「生成」看起来成功；旧函仍可下载，但不应被当成当前有效函。
+				if docType == DocTypeServiceConfirm {
+					if _, err := s.buildLetter(ctx, tenantID, adminID, docType, existingDocs[index].DocNo, s.clock()); errors.Is(err, ErrLetterNoProducts) {
+						return nil, err
+					}
+				}
+				item := documentItemOf(existingDocs[index])
+				return &item, nil
+			}
 		}
 	}
 
@@ -134,7 +168,24 @@ func (s *DocumentService) buildLetter(ctx context.Context, tenantID, adminID int
 		return billingpdf.Letter{}, invalidf("机构尚未开通，无法生成通知函")
 	}
 
+	// 正式函按「最近一次正式订单」取产品与金额；试用函保持原有全量口径。
+	// 找不到正式订单（存量机构、只有赠量/试用单等）时退回旧的全量口径。
+	var formalOrder *Order
+	if docType != DocTypeTrialNotice {
+		latest, err := s.store.GetLatestFormalOrder(ctx, tenantID)
+		switch {
+		case err == nil:
+			formalOrder = &latest
+		case errors.Is(err, ErrOrderNotFound):
+			formalOrder = nil
+		default:
+			return billingpdf.Letter{}, err
+		}
+	}
 	productCodes := documentProductCodes(institution.Products)
+	if formalOrder != nil {
+		productCodes = documentProductCodesOfOrder(formalOrder)
+	}
 	productNames, err := s.store.ListProductNames(ctx, productCodes)
 	if err != nil {
 		return billingpdf.Letter{}, err
@@ -153,6 +204,7 @@ func (s *DocumentService) buildLetter(ctx context.Context, tenantID, adminID int
 		SalesName:    salesName,
 		SalesPhone:   salesPhone,
 		Company:      s.company,
+		FormalOrder:  formalOrder,
 	})
 }
 

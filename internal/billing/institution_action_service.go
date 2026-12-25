@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"sort"
 	"strings"
@@ -1595,6 +1596,13 @@ func (s *InstitutionService) RenewInstitution(ctx context.Context, tenantID int6
 
 	if err := tx.Commit(ctx); err != nil {
 		return nil, fmt.Errorf("commit renewal transaction: %w", err)
+	}
+	// 续费成功（事务已提交）后自动生成一份新通知函，与开通一致。
+	// 出函失败只记日志：续费已经生效，不能让用户误以为续费失败而重复提交。
+	if s.documents != nil {
+		if _, err := s.documents.GenerateForRenewal(ctx, tenantID, adminID); err != nil {
+			slog.Warn("generate notice letter after renewal failed", "tenant_id", tenantID, "error", err)
+		}
 	}
 	return s.GetInstitution(ctx, tenantID)
 }

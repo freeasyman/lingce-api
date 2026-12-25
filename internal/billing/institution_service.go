@@ -27,12 +27,16 @@ type InstitutionService struct {
 	service     *Service
 	store       *Store
 	tenantStore *tenant.Store
+	documents   *DocumentService
 	now         func() time.Time
 }
 
 // NewInstitutionService 装配机构服务：复用计价/订单号生成（service）与同一套 store。
 func NewInstitutionService(service *Service, store *Store, tenantStore *tenant.Store) *InstitutionService {
-	return &InstitutionService{service: service, store: store, tenantStore: tenantStore, now: time.Now}
+	s := &InstitutionService{service: service, store: store, tenantStore: tenantStore, now: time.Now}
+	// 续费成功后要自动出一份新通知函；文档服务复用同一套权限校验与存储。
+	s.documents = NewDocumentService(s, store)
+	return s
 }
 
 // clock 返回可替换的当前时间（单测固定时间）。

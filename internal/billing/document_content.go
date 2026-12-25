@@ -11,6 +11,7 @@ package billing
 // 但看得懂「400 小时接诊录音」。
 
 import (
+	"fmt"
 	"sort"
 	"strconv"
 	"strings"
@@ -67,6 +68,31 @@ type documentLetterInput struct {
 	SalesName    string
 	SalesPhone   string
 	Company      string
+	// FormalOrder 是最近一次正式订单（开通/续费）。正式函按这张单取产品与金额；
+	// 找不到正式订单时为空，buildDocumentLetter 退回旧的全量口径。试用函忽略它。
+	FormalOrder *Order
+}
+
+// documentProductCodesOfOrder 返回订单 items 里的产品编码（去重、排序稳定）。
+func documentProductCodesOfOrder(order *Order) []string {
+	if order == nil {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(order.Items))
+	codes := make([]string, 0, len(order.Items))
+	for _, item := range order.Items {
+		code := normalizeEnum(item.ProductCode)
+		if code == "" {
+			continue
+		}
+		if _, ok := seen[code]; ok {
+			continue
+		}
+		seen[code] = struct{}{}
+		codes = append(codes, code)
+	}
+	sort.Strings(codes)
+	return codes
 }
 
 // documentProductCodes 返回机构已开通的产品编码（排序稳定）。
@@ -147,14 +173,21 @@ func orderedUnits(productCode string, quota map[string]InstitutionQuota) []strin
 }
 
 // documentProductRows 把机构额度组装成「产品 + 额度」表行。
-func documentProductRows(institution *Institution, productNames map[string]string) []billingpdf.ProductRow {
-	codes := orderedProductCodes(documentProductCodes(institution.Products))
+//
+// codes 是要展示的产品（正式函 = 最近一次正式订单 items 里的产品；无订单时 = 机构全部产品）。
+// effectiveOn 非空时只保留 effective_from 不晚于该日期的额度行：续费时新勾选、
+// effective_from 在未来才生效的产品当前还没有可用额度，不写进本期通知函。
+func documentProductRows(institution *Institution, productNames map[string]string, codes []string, effectiveOn string) []billingpdf.ProductRow {
+	codes = orderedProductCodes(codes)
 	rows := make([]billingpdf.ProductRow, 0, len(codes))
 	for _, code := range codes {
 		quota := institution.Products[code]
 		parts := make([]string, 0, 4)
 		for _, unit := range orderedUnits(code, quota) {
 			entry := quota[unit]
+			if effectiveOn != "" && entry.EffectiveFrom != "" && entry.EffectiveFrom > effectiveOn {
+				continue
+			}
 			cents, err := parseAmountCents(entry.Granted)
 			if err != nil || cents <= 0 {
 				continue
@@ -195,8 +228,23 @@ func buildDocumentLetter(input documentLetterInput) (billingpdf.Letter, error) {
 		company = DefaultDocumentCompany
 	}
 
-	rows := documentProductRows(institution, input.ProductNames)
+	order := input.FormalOrder
+	if trial {
+		order = nil
+	}
+	productCodes := documentProductCodes(institution.Products)
+	effectiveOn := ""
+	if order != nil {
+		productCodes = documentProductCodesOfOrder(order)
+		effectiveOn = formatDateOnly(input.Date)
+	}
+	rows := documentProductRows(institution, input.ProductNames, productCodes, effectiveOn)
 	if len(rows) == 0 {
+		// 正式函按最近开通/续费订单出函：订单产品为空、或这些产品本期都没有可展示额度
+		//（未来才生效/已清零）时不出函。返回可识别业务错误，交给接口给销售明确提示。
+		if !trial && order != nil {
+			return billingpdf.Letter{}, fmt.Errorf("%w: 订单 %s 本期没有可展示的产品", ErrLetterNoProducts, order.OrderNo)
+		}
 		return billingpdf.Letter{}, invalidf("机构还没有可展示的产品额度，无法生成通知函")
 	}
 
@@ -213,7 +261,7 @@ func buildDocumentLetter(input documentLetterInput) (billingpdf.Letter, error) {
 		quotaHeader = "试用额度"
 	}
 
-	feeText, feeBold := documentFeeText(institution, trial)
+	feeText, feeBold := documentFeeText(institution, trial, order)
 
 	// 抬头：客户全称 + 联系人 + 职务，用全角空格分隔（职务为空时不额外留空格，也不加括号）。
 	salutation := "尊敬的　" + documentCustomerName(institution) + "　"

@@ -22,7 +22,8 @@ func NewModule(pool *pgxpool.Pool) *Module {
 	handler := NewHandler(service)
 	institutions := NewInstitutionService(service, store, tenant.NewStore(pool))
 	handler.institutions = institutions
-	handler.documents = NewDocumentService(institutions, store)
+	// 与续费后自动出函共用同一份文档服务，避免两个实例的口径/配置漂移。
+	handler.documents = institutions.documents
 	return &Module{handler: handler}
 }
 
