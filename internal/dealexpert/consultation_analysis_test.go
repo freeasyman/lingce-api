@@ -63,3 +63,33 @@ func TestInferConsultationAnalysisCarriesBillingMetadata(t *testing.T) {
 		t.Errorf("cost_layer = %q, want %q", b.CostLayer, "product")
 	}
 }
+
+// 旧分析 JSON 没有 golden_quotes 字段时必须继续通过校验（向后兼容）；
+// 新分析带 golden_quotes 字段时也不改变原有必填字段规则。
+func TestValidateAcceptsAnalysisWithAndWithoutGoldenQuotes(t *testing.T) {
+	gen := &ConsultationAnalysisGenerator{}
+	legacy := map[string]any{"headline": "旧分析", "deal_status": "已成交"}
+	if err := gen.validate(legacy); err != nil {
+		t.Fatalf("legacy analysis without golden_quotes: %v", err)
+	}
+	withQuotes := map[string]any{
+		"headline":    "新分析",
+		"deal_status": "意向明确未成交",
+		"golden_quotes": []any{
+			map[string]any{
+				"topic":           "术中配合",
+				"summary":         "用生活化指令替代术语",
+				"content_angle":   "把“别动”讲成上课发呆",
+				"patient_concern": "怕自己配合不好",
+				"stage":           "建立信任",
+				"viral_potential": "高",
+				"key_quotes": []any{
+					map[string]any{"text": "就像上课发呆一样", "speaker": "咨询师", "time": "00:01:50"},
+				},
+			},
+		},
+	}
+	if err := gen.validate(withQuotes); err != nil {
+		t.Fatalf("new analysis with golden_quotes: %v", err)
+	}
+}

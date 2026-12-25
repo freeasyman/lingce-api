@@ -81,6 +81,10 @@ type ConsultationAnalysisGenerator struct {
 	push PushNotifier
 	// billing 是计费能力（nil 表示未接入）：调模型前过统一 gate，分析落库后扣 1 人次。
 	billing billingService
+	// goldenQuoteCandidates 是「新分析成功落库后写入 benchmark_clips 候选」的钩子，
+	// 由主程序注入 recording.Service 的实现；nil 表示未接入（单测/旧部署）。
+	// 失败只告警，不影响已落库的分析结果；候选查询时仍会按需补生成。
+	goldenQuoteCandidates func(ctx context.Context, tenantID, recordingID int64) (int, error)
 }
 
 func NewConsultationAnalysisGenerator(pool *pgxpool.Pool, llm *llmgateway.Client, log *slog.Logger) *ConsultationAnalysisGenerator {
@@ -91,6 +95,14 @@ func NewConsultationAnalysisGenerator(pool *pgxpool.Pool, llm *llmgateway.Client
 func (g *ConsultationAnalysisGenerator) SetPushNotifier(notifier PushNotifier) {
 	if g != nil {
 		g.push = notifier
+	}
+}
+
+// SetGoldenQuoteCandidateHook 注入「新分析成功落库后把 golden_quotes 写成 pending
+// 候选」的钩子。必须产出候选（pending），不能自动入库。
+func (g *ConsultationAnalysisGenerator) SetGoldenQuoteCandidateHook(hook func(ctx context.Context, tenantID, recordingID int64) (int, error)) {
+	if g != nil {
+		g.goldenQuoteCandidates = hook
 	}
 }
 
@@ -173,6 +185,17 @@ func (g *ConsultationAnalysisGenerator) Generate(ctx context.Context, tenantID, 
 	}
 	// 成交分析已经成功落库，扣 person 1 人次；扣量失败只告警，不回滚分析结果。
 	g.chargeAnalysis(ctx, tenantID, recordingID)
+	// 新分析落库后立即把 golden_quotes 写成 pending 候选（人工收录/忽略，不能自动入库）。
+	// 写入失败只告警，不改变分析结果；候选查询仍会按需补生成。
+	if g.goldenQuoteCandidates != nil {
+		if created, hookErr := g.goldenQuoteCandidates(ctx, tenantID, recordingID); hookErr != nil {
+			if g.log != nil {
+				g.log.Warn("write golden quote candidates failed", "recording_id", recordingID, "error", hookErr)
+			}
+		} else if created > 0 && g.log != nil {
+			g.log.Info("golden quote candidates created", "recording_id", recordingID, "count", created)
+		}
+	}
 	if err := g.rebuildSalesTasks(ctx, tenantID, recordingID, analysis); err != nil && g.log != nil {
 		g.log.Warn("rebuild sales tasks failed", "recording_id", recordingID, "error", err)
 	}
@@ -221,7 +244,7 @@ func (g *ConsultationAnalysisGenerator) inferConsultationAnalysis(
 			{Role: "system", Content: systemPrompt},
 			{Role: "user", Content: userPrompt},
 		},
-		Params: &llmgateway.Params{Temperature: 0.2, MaxTokens: 3000, TimeoutSeconds: 180, ResponseFormat: "json"},
+		Params: &llmgateway.Params{Temperature: 0.2, MaxTokens: 4000, TimeoutSeconds: 180, ResponseFormat: "json"},
 	})
 }
 

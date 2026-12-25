@@ -248,3 +248,26 @@ func TestUseBillingHandlesNil(t *testing.T) {
 		t.Fatal("nil *billing.Service must not become a non-nil interface")
 	}
 }
+
+// 未开通赢客专家时，金句随新分析一起生成：gate 拒绝后既不调模型，也不产生扣量。
+func TestAnalysisQuotaGateBlocksNotOpenedLLMAndDeduction(t *testing.T) {
+	fake := newFakeDealExpertBilling()
+	fake.gateDecision = billing.GateDecision{State: billing.GateRejected, Reason: billing.GateReasonNotOpened}
+	gen := newDealExpertTestGenerator(fake)
+
+	llmCalled := false
+	_, err := gen.callLLMWithQuotaGate(context.Background(), 7, 42, func() (*llmgateway.TextInferenceResponse, error) {
+		llmCalled = true
+		return &llmgateway.TextInferenceResponse{}, nil
+	})
+
+	if !errors.Is(err, billing.ErrProductNotOpened) {
+		t.Fatalf("want ErrProductNotOpened, got %v", err)
+	}
+	if llmCalled {
+		t.Fatal("LLM must not be called when yingke is not opened")
+	}
+	if got := fake.deductCount(); got != 0 {
+		t.Fatalf("deduction calls = %d, want 0", got)
+	}
+}
