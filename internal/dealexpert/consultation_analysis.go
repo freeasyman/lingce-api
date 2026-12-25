@@ -68,14 +68,23 @@ type PushNotifier interface {
 	CreateForAnalysis(ctx context.Context, tenantID, recordingID int64, analysisVersion string) error
 }
 
+// analysisTextInferenceClient 是调模型的最小依赖，便于测试注入 fake。
+type analysisTextInferenceClient interface {
+	TextInference(ctx context.Context, req llmgateway.TextInferenceRequest) (*llmgateway.TextInferenceResponse, error)
+}
+
 // ConsultationAnalysisGenerator 用提示词库中的“接待记录分析”提示词生成内容。
 type ConsultationAnalysisGenerator struct {
 	pool *pgxpool.Pool
-	llm  *llmgateway.Client
+	llm  analysisTextInferenceClient
 	log  *slog.Logger
 	push PushNotifier
 	// billing 是计费能力（nil 表示未接入）：调模型前过统一 gate，分析落库后扣 1 人次。
 	billing billingService
+	// goldenQuoteCandidates 是「新分析成功落库后写入 benchmark_clips 候选」的钩子，
+	// 由主程序注入 recording.Service 的实现；nil 表示未接入（单测/旧部署）。
+	// 失败只告警，不影响已落库的分析结果；候选查询时仍会按需补生成。
+	goldenQuoteCandidates func(ctx context.Context, tenantID, recordingID int64) (int, error)
 }
 
 func NewConsultationAnalysisGenerator(pool *pgxpool.Pool, llm *llmgateway.Client, log *slog.Logger) *ConsultationAnalysisGenerator {
@@ -86,6 +95,14 @@ func NewConsultationAnalysisGenerator(pool *pgxpool.Pool, llm *llmgateway.Client
 func (g *ConsultationAnalysisGenerator) SetPushNotifier(notifier PushNotifier) {
 	if g != nil {
 		g.push = notifier
+	}
+}
+
+// SetGoldenQuoteCandidateHook 注入「新分析成功落库后把 golden_quotes 写成 pending
+// 候选」的钩子。必须产出候选（pending），不能自动入库。
+func (g *ConsultationAnalysisGenerator) SetGoldenQuoteCandidateHook(hook func(ctx context.Context, tenantID, recordingID int64) (int, error)) {
+	if g != nil {
+		g.goldenQuoteCandidates = hook
 	}
 }
 
@@ -145,20 +162,7 @@ func (g *ConsultationAnalysisGenerator) Generate(ctx context.Context, tenantID, 
 	cfg := g.loadModelConfig(ctx, tenantID)
 	// 调模型前先过额度软闸门：额度不足时不调模型、不扣量，把分析记录置为 failed。
 	resp, err := g.callLLMWithQuotaGate(ctx, tenantID, recordingID, func() (*llmgateway.TextInferenceResponse, error) {
-		return g.llm.TextInference(ctx, llmgateway.TextInferenceRequest{
-			TenantID:      tenantID,
-			CallerService: "lingce-api",
-			CallerModule:  "deal-expert.consultation-analysis",
-			TraceID:       fmt.Sprintf("deal-consultation-analysis-%d", recordingID),
-			FunctionType:  cfg.functionType,
-			Provider:      cfg.provider,
-			ModelCode:     cfg.modelCode,
-			Messages: []llmgateway.Message{
-				{Role: "system", Content: systemPrompt},
-				{Role: "user", Content: userPrompt},
-			},
-			Params: &llmgateway.Params{Temperature: 0.2, MaxTokens: 3000, TimeoutSeconds: 180, ResponseFormat: "json"},
-		})
+		return g.inferConsultationAnalysis(ctx, tenantID, recordingID, cfg, systemPrompt, userPrompt)
 	})
 	if err != nil {
 		_ = g.save(ctx, tenantID, recordingID, "failed", nil, err.Error(), cfg.modelCode, prompt.Version)
@@ -181,6 +185,17 @@ func (g *ConsultationAnalysisGenerator) Generate(ctx context.Context, tenantID, 
 	}
 	// 成交分析已经成功落库，扣 person 1 人次；扣量失败只告警，不回滚分析结果。
 	g.chargeAnalysis(ctx, tenantID, recordingID)
+	// 新分析落库后立即把 golden_quotes 写成 pending 候选（人工收录/忽略，不能自动入库）。
+	// 写入失败只告警，不改变分析结果；候选查询仍会按需补生成。
+	if g.goldenQuoteCandidates != nil {
+		if created, hookErr := g.goldenQuoteCandidates(ctx, tenantID, recordingID); hookErr != nil {
+			if g.log != nil {
+				g.log.Warn("write golden quote candidates failed", "recording_id", recordingID, "error", hookErr)
+			}
+		} else if created > 0 && g.log != nil {
+			g.log.Info("golden quote candidates created", "recording_id", recordingID, "count", created)
+		}
+	}
 	if err := g.rebuildSalesTasks(ctx, tenantID, recordingID, analysis); err != nil && g.log != nil {
 		g.log.Warn("rebuild sales tasks failed", "recording_id", recordingID, "error", err)
 	}
@@ -195,6 +210,42 @@ func (g *ConsultationAnalysisGenerator) Generate(ctx context.Context, tenantID, 
 		}()
 	}
 	return analysis, nil
+}
+
+// inferConsultationAnalysis 组装并发送接待记录分析的模型请求。
+// 归属元数据让成本能落到赢客专家产品、录音与员工账号：
+//   - business_domain=deal_expert + billing_subject=deal_expert_analysis 归到赢客专家；
+//   - business_object_type=recording + recording_id 让 gateway 与成本页能反查录音；
+//   - account 由 gateway 按 recording_id -> recordings.employee_id 自动回填，与其它模块一致。
+func (g *ConsultationAnalysisGenerator) inferConsultationAnalysis(
+	ctx context.Context,
+	tenantID, recordingID int64,
+	cfg consultationModelConfig,
+	systemPrompt, userPrompt string,
+) (*llmgateway.TextInferenceResponse, error) {
+	return g.llm.TextInference(ctx, llmgateway.TextInferenceRequest{
+		TenantID:      tenantID,
+		CallerService: "lingce-api",
+		CallerModule:  "deal-expert.consultation-analysis",
+		TraceID:       fmt.Sprintf("deal-consultation-analysis-%d", recordingID),
+		FunctionType:  cfg.functionType,
+		Provider:      cfg.provider,
+		ModelCode:     cfg.modelCode,
+		Billing: &llmgateway.BillingMetadata{
+			BusinessDomain:     "deal_expert",
+			BusinessObjectType: "recording",
+			BusinessObjectID:   recordingID,
+			BillingSubject:     AnalysisFunctionType,
+			BillingScene:       "consultant",
+			CostLayer:          "product",
+			RecordingID:        recordingID,
+		},
+		Messages: []llmgateway.Message{
+			{Role: "system", Content: systemPrompt},
+			{Role: "user", Content: userPrompt},
+		},
+		Params: &llmgateway.Params{Temperature: 0.2, MaxTokens: 4000, TimeoutSeconds: 180, ResponseFormat: "json"},
+	})
 }
 
 func (g *ConsultationAnalysisGenerator) validate(analysis map[string]any) error {

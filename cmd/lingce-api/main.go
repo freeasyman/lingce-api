@@ -433,6 +433,8 @@ func main() {
 		llmClient,
 		opportunityAlertService,
 	)
+	// 赢客专家新分析成功落库后，立即把 golden_quotes 写成 benchmark_clips 候选（pending，人工收录）。
+	dealExpertGenerator.SetGoldenQuoteCandidateHook(recService.GenerateGoldenQuoteCandidatesForRecording)
 	// 随访邮件提醒：复用赢客专家的 SMTP 通道与 send 能力；[followup.email] 只管开关、干跑与发件人。
 	recService.SetFollowupEmailConfig(cfg.Followup.Email, cfg.Deal.Email, cfg.External.TicketNotify)
 	followupAPIURL := strings.TrimRight(strings.TrimSpace(cfg.External.FollowupAPIURL), "/")
@@ -636,6 +638,9 @@ func main() {
 	// 听写病历接入计费：草稿生成扣 record+hour，提交新跑完整质控扣 round。
 	emrRecordService.UseBilling(billingModule.Service())
 	emrInternalHandler.UseBilling(billingModule.Service())
+	// 医生我与患者分析/沟通复盘（SEGUE）产品侧后台任务：EMR 草稿生成后入队，
+	// 独立重试；不重启 Worker 旧基础分析链路。
+	emrInternalHandler.StartDoctorPatientAnalysisJobs(context.Background())
 	// 客户总监接入计费：录音分析扣 hour，截图解读扣 shot，建议动作扣 record，方案内容扣 person。
 	patientOpsModule.UseBilling(billingModule.Service())
 	// 合规卫士接入计费：沟通合规检查完成扣 hour（入口预检）。

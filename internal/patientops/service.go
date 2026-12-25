@@ -26,6 +26,9 @@ type Service struct {
 	billing billingService
 	// lookupRecordingDuration 是录音时长查询的单测注入点，生产环境走 DB。
 	lookupRecordingDuration func(ctx context.Context, tenantID, recordingID int64) (int64, error)
+	// productActive 是「客户总监产品当前是否已购买（合同有效 + 额度行生效）」的单测注入点；
+	// 生产环境走 contract.ProductActive（与产品入口/计费同一口径）。
+	productActive func(ctx context.Context, tenantID int64, productCode string) (bool, error)
 }
 
 var (
@@ -250,7 +253,9 @@ func (s *Service) generateRecordingAnalysis(ctx context.Context, tenantID, recor
 	user = strings.ReplaceAll(user, "{{role_code}}", roleCode)
 	llmCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Duration(params.TimeoutSeconds+10)*time.Second)
 	defer cancel()
-	resp, err := s.llm.TextInference(llmCtx, llmgateway.TextInferenceRequest{TenantID: tenantID, CallerService: "lingce-api", CallerModule: "patientops.recording", FunctionType: config.FunctionType, Provider: config.Provider, ModelCode: config.ModelCode, Billing: &llmgateway.BillingMetadata{BusinessDomain: "patient_operations", BusinessObjectType: "recording", BusinessObjectID: recordingID, CustomerID: customerID, BillingSubject: "patient_recording_analysis", CostLayer: "product", RecordingID: recordingID}, Messages: []llmgateway.Message{{Role: "system", Content: systemPrompt}, {Role: "user", Content: user}}, Params: params})
+	resp, err := s.callRecordingAnalysisModel(ctx, tenantID, recordingID, func() (*llmgateway.TextInferenceResponse, error) {
+		return s.llm.TextInference(llmCtx, llmgateway.TextInferenceRequest{TenantID: tenantID, CallerService: "lingce-api", CallerModule: "patientops.recording", FunctionType: config.FunctionType, Provider: config.Provider, ModelCode: config.ModelCode, Billing: &llmgateway.BillingMetadata{BusinessDomain: "patient_operations", BusinessObjectType: "recording", BusinessObjectID: recordingID, CustomerID: customerID, BillingSubject: "patient_recording_analysis", CostLayer: "product", RecordingID: recordingID}, Messages: []llmgateway.Message{{Role: "system", Content: systemPrompt}, {Role: "user", Content: user}}, Params: params})
+	})
 	if err != nil {
 		return nil, fmt.Errorf("analyze patient recording through llm gateway: %w", err)
 	}

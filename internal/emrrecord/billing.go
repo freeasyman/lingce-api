@@ -117,39 +117,7 @@ func draftDeductionInput(tenantID int64, recordID string) billing.DeductInput {
 // 时放行。入参错误（动作未登记等）是调用方 bug，直接返回错误而不是 fail-open；
 // 计费系统自身异常由 gate 折成 UNKNOWN（fail-open + 审计）。
 func (h *InternalHandler) ensureDraftQuota(ctx context.Context, tenantID int64) error {
-	if h == nil || h.billing == nil {
-		return nil
-	}
-	decision, err := h.billing.CheckGate(ctx, billing.GateRequest{
-		TenantID:   tenantID,
-		ActionCode: billingGateActionVisit,
-	})
-	if err != nil {
-		slog.Error("emr draft gate request is invalid", "tenant_id", tenantID, "action", billingGateActionVisit, "error", err)
-		return err
-	}
-	if decision.Allow {
-		return nil
-	}
-	// 防御：REJECTED 必须带可识别的 reason；没有就按计费故障 fail-closed，
-	// 不能因为返回 nil 被产品端当成放行。
-	if decision.Err() == nil {
-		slog.Error("billing gate rejected without a reason", "state", decision.State)
-		return fmt.Errorf("billing gate rejected without a reason: state=%s", decision.State)
-	}
-	gate, ok := billing.GateRejection(decision.Err())
-	if !ok {
-		return decision.Err()
-	}
-	// 额度不足沿用带缺口明细的类型；暂停/到期/未开通直接返回计费层错误，
-	// 由 writeQuotaExhausted 映射成统一的客户口径。
-	if gate.Insufficient != nil {
-		return &quotaExhaustedError{insufficient: gate.Insufficient}
-	}
-	if decision.Reason == billing.GateReasonInsufficient {
-		return ErrEMRQuotaExhausted
-	}
-	return decision.Err()
+	return h.ensureQuota(ctx, tenantID, billingGateActionVisit)
 }
 
 // draftAlreadyDeducted 只读查询该病历的草稿扣量幂等键是否已经落账。

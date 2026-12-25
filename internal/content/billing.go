@@ -8,8 +8,9 @@ package content
 //     form → 单位的唯一映射在 billing.ContentFormBillingUnit（billing/gate_action.go）。
 //   - 图类 form（xhs_note / moments / poster / graphic）文字白送（文案和图一体）：
 //     保存/草稿不扣费，唯一扣点 = 图片生成成功按张扣 shot（含配图/海报图/卡片图/分镜图）。
-//   - 需求洞察 / AI 回答诊断：白送（D11/C08/C09），只查开通 + 有效期，不扣额度；
-//     模型成本由网关照常记账（billing metadata 不变）。
+//   - 需求洞察 / AI 回答诊断：白送（D11/C08/C09），查开通 + 有效期，不扣额度；
+//     但必须确认获客产品当前仍在已购范围内（合同有效 + 有效额度行），
+//     避免续费去掉 huoke 后历史开通仍触发 AI。模型成本由网关照常记账。
 //
 // 扣量一律发生在业务成功落库之后：ErrAlreadyDeducted 视为幂等成功，其他错误只告警、
 // 不回滚业务（MVP 允许欠扣）。用户主动触发的生成入口在开始生成前过统一 gate；
@@ -22,8 +23,10 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/freeasyman/lingce-api/internal/billing"
+	"github.com/freeasyman/lingce-api/internal/contract"
 	"github.com/freeasyman/lingce-api/pkg/httputil"
 	"github.com/google/uuid"
 )
@@ -199,8 +202,43 @@ func (s *Service) ensureAsyncImageQuota(ctx context.Context, tenantID int64, ima
 	return nil
 }
 
+// ensureContentProductActive 校验获客产品当前是否真的已购买：
+//
+//	gate 的「白送动作」只区分「曾开通 + 合同有效」，续费时去掉 huoke 后，
+//	历史额度行仍让 OpenedEver=true，洞察/AI 诊断就会继续跑并烧模型成本。
+//	这里按 contract.ProductActive 再确认一次：当前覆盖合同必须开通 huoke，
+//	且存在仍在有效期内的额度行（不看余额，白送动作不消耗额度）。
+//
+// 查询自身报错时 fail-open 并告警，避免计费故障拖垮内容生成；
+// 未开通/已到期是确定性结论，不能 fail-open。
+func (s *Service) ensureContentProductActive(ctx context.Context, tenantID int64) error {
+	if s == nil {
+		return nil
+	}
+	check := s.productActive
+	if check == nil {
+		if s.store == nil || s.store.pool == nil {
+			return nil
+		}
+		check = func(ctx context.Context, tenantID int64, productCode string) (bool, error) {
+			return contract.ProductActive(ctx, s.store.pool, tenantID, productCode, time.Now())
+		}
+	}
+	ok, err := check(ctx, tenantID, contentBillingProductCode)
+	if err != nil {
+		slog.Warn("content product active check failed, allowing free action",
+			"tenant_id", tenantID, "product_code", contentBillingProductCode, "error", err)
+		return nil
+	}
+	if !ok {
+		return fmt.Errorf("%w: 获客先锋（%s）当前未开通或已到期", billing.ErrProductNotOpened, contentBillingProductCode)
+	}
+	return nil
+}
+
 // ensureFreeContentAction 是白送动作（洞察 / AI 回答诊断）的交付前 gate：
-// items=[]，只查开通 + 有效期，不查也不扣额度（D11/C08/C09）。
+// items=[]，只查开通 + 有效期，不查也不扣额度（D11/C08/C09）；但必须确认
+// 获客产品当前仍在已购范围内（否则历史开通会让未购产品的洞察继续跑）。
 func (s *Service) ensureFreeContentAction(ctx context.Context, tenantID int64, actionCode string) error {
 	if s == nil || s.billing == nil {
 		return nil
@@ -212,6 +250,10 @@ func (s *Service) ensureFreeContentAction(ctx context.Context, tenantID int64, a
 	if mapped := contentGateError(decision, err); mapped != nil {
 		slog.Warn("content free action gate rejected", "tenant_id", tenantID, "action", actionCode, "error", mapped)
 		return mapped
+	}
+	if err := s.ensureContentProductActive(ctx, tenantID); err != nil {
+		slog.Warn("content free action rejected: product not active", "tenant_id", tenantID, "action", actionCode, "error", err)
+		return err
 	}
 	return nil
 }

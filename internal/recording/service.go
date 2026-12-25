@@ -1686,19 +1686,49 @@ func (s *Service) ListBenchmarkClips(
 	}, nil
 }
 
-// GenerateBenchmarkCandidates 从赢客专家咨询录音分析（consultation_analyses）
-// 的逐字原话字段生成金句候选。这里不做任何 LLM 调用，只把分析已产出的
-// evidence / quality_review 原话写入 benchmark_clips（status=pending）。
+// GenerateBenchmarkCandidates 生成「标杆话术候选」（pending），不调用任何模型。
+//
+// 唯一数据源：赢客专家新分析 consultation_analyses.analysis.golden_quotes
+// （提示词 deal_expert_consultation_analysis v0.18 产出）。
+// 旧 worker 产物 recordings.analysis_result.content_seeds / raw... 的历史兼容已停用，
+// 不再读取；历史 benchmark_clips 数据保持原样。
+// 只把分析里现成的 golden_quotes 写入 benchmark_clips，status 固定为 pending，
+// 由人工在「候选 → 收录/忽略」流程中处置，不自动入库；不读 quality_review / evidence。
+// 幂等：按 (tenant_id, recording_id, role_code, dimension) ON CONFLICT DO NOTHING，
+// 已 accepted / rejected 的候选不会被重建或覆盖。
 func (s *Service) GenerateBenchmarkCandidates(ctx context.Context, tenantID int64) (int, error) {
+	return s.generateBenchmarkCandidates(ctx, tenantID, 0)
+}
+
+// GenerateGoldenQuoteCandidatesForRecording 是「分析成功落库后即写候选」的入口，
+// 只处理指定录音，避免每次分析成功都扫描整个租户。由主程序注入到
+// dealexpert.ConsultationAnalysisGenerator 的成功回调；失败不影响已落库的分析。
+func (s *Service) GenerateGoldenQuoteCandidatesForRecording(ctx context.Context, tenantID, recordingID int64) (int, error) {
+	if recordingID <= 0 {
+		return 0, nil
+	}
+	return s.generateBenchmarkCandidates(ctx, tenantID, recordingID)
+}
+
+func (s *Service) generateBenchmarkCandidates(ctx context.Context, tenantID, recordingID int64) (int, error) {
 	rows, err := s.store.pool.Query(ctx, `
-		SELECT r.id, COALESCE(r.employee_id, 0), COALESCE(lower(r.business_scope), ''), r.analysis_result::text
-		FROM recordings r
-		WHERE r.tenant_id = $1
+		SELECT
+			r.id,
+			COALESCE(r.employee_id, 0),
+			COALESCE(lower(r.business_scope), ''),
+			ca.analysis->'golden_quotes'
+		FROM consultation_analyses ca
+		JOIN recordings r
+			ON r.id = ca.recording_id
+		   AND r.tenant_id = ca.tenant_id
+		WHERE ca.tenant_id = $1
+		  AND ca.status = 'analyzed'
 		  AND r.deleted_at IS NULL
-		  AND r.analysis_status = 'completed'
-		  AND r.analysis_result::text IS NOT NULL
-		ORDER BY COALESCE(r.recorded_at, r.created_at) DESC, r.id DESC
-	`, tenantID)
+		  AND jsonb_typeof(ca.analysis->'golden_quotes') = 'array'
+		  AND ca.analysis->'golden_quotes' <> '[]'::jsonb
+		  AND ($2::bigint = 0 OR ca.recording_id = $2)
+		ORDER BY COALESCE(r.recorded_at, r.created_at) DESC NULLS LAST, r.id DESC
+	`, tenantID, recordingID)
 	if err != nil {
 		return 0, fmt.Errorf("list consultation analyses for golden quotes: %w", err)
 	}
@@ -1706,22 +1736,22 @@ func (s *Service) GenerateBenchmarkCandidates(ctx context.Context, tenantID int6
 
 	created := 0
 	for rows.Next() {
-		var recordingID, employeeID int64
+		var recID, employeeID int64
 		var scope, raw string
-		if err := rows.Scan(&recordingID, &employeeID, &scope, &raw); err != nil {
+		if err := rows.Scan(&recID, &employeeID, &scope, &raw); err != nil {
 			continue
 		}
-		var analysis map[string]any
-		if err := json.Unmarshal([]byte(raw), &analysis); err != nil {
+		var seeds []any
+		if err := json.Unmarshal([]byte(raw), &seeds); err != nil {
 			continue
 		}
 		roleCode := scope
 		if roleCode != "doctor" && roleCode != "therapist" {
 			roleCode = "consultant"
 		}
-		for _, c := range deriveGoldenQuoteCandidatesFromContentSeeds(analysis, roleCode) {
+		for _, c := range deriveGoldenQuoteCandidatesFromSeeds(seeds, roleCode, true) {
 			c.TenantID = tenantID
-			c.RecordingID = recordingID
+			c.RecordingID = recID
 			c.EmployeeID = employeeID
 			inserted, insErr := s.store.InsertBenchmarkClipIfNotExists(ctx, c)
 			if insErr != nil {
@@ -1741,17 +1771,19 @@ func (s *Service) GenerateBenchmarkCandidates(ctx context.Context, tenantID int6
 var goldenMarkerPattern = regexp.MustCompile(`就像|好像|相当于|好比|比喻|一样|口袋|剪子|磨薄|回弹|发呆|愣神|导航|胶水|气球|牛仔裤|大油|锁水|高跟鞋|虚焦|头发丝|玻璃上|长痘|灯在晃|8到10秒|9秒|26秒|5%|隐形眼镜|高铁`)
 var routineAdvicePattern = regexp.MustCompile(`少吃|多喝水|少熬夜|少玩|早睡|多运动|别揉|保持清洁|多吃`)
 
-func deriveGoldenQuoteCandidatesFromContentSeeds(analysis map[string]any, roleCode string) []benchmarkCandidateInput {
+// deriveGoldenQuoteCandidatesFromSeeds 把新分析 golden_quotes[] 映射成 benchmark_clips
+// 字段（clip_text / context_text / use_when / ai_comment / dimension / score /
+// confidence / role_code）。候选一律为 pending，必须人工收录或忽略。
+func deriveGoldenQuoteCandidatesFromSeeds(seeds []any, roleCode string, forceGolden bool) []benchmarkCandidateInput {
 	out := make([]benchmarkCandidateInput, 0, 8)
 	seen := map[string]struct{}{}
-	seeds, _ := analysis["content_seeds"].([]any)
 	for idx, seedAny := range seeds {
 		seed, ok := seedAny.(map[string]any)
 		if !ok {
 			continue
 		}
 		seedType := strings.TrimSpace(pickString(seed, "type"))
-		isGoldenType := seedType == "golden_quote" || seedType == "金句片段" || seedType == "金句表达" || seedType == "quote"
+		isGoldenType := forceGolden || seedType == "golden_quote" || seedType == "金句片段" || seedType == "金句表达" || seedType == "quote"
 		summary := strings.TrimSpace(pickString(seed, "summary"))
 		if summary == "" {
 			summary = strings.TrimSpace(pickString(seed, "content_angle"))
@@ -1761,7 +1793,18 @@ func deriveGoldenQuoteCandidatesFromContentSeeds(analysis map[string]any, roleCo
 			stage = "通用场景"
 		}
 		customerContext := ""
-		if quotes, ok := seed["key_quotes"].([]any); ok {
+		quotes, _ := seed["key_quotes"].([]any)
+		// 新分析也可能把 text/speaker/time 直接放在金句元素上；读取侧两种形状都接受。
+		if len(quotes) == 0 {
+			if text := strings.TrimSpace(pickString(seed, "text")); text != "" {
+				quotes = []any{map[string]any{
+					"text":    text,
+					"speaker": pickString(seed, "speaker"),
+					"time":    pickString(seed, "time"),
+				}}
+			}
+		}
+		if len(quotes) > 0 {
 			for _, qAny := range quotes {
 				q, ok := qAny.(map[string]any)
 				if !ok {
@@ -1810,7 +1853,7 @@ func deriveGoldenQuoteCandidatesFromContentSeeds(analysis map[string]any, roleCo
 					ContextText: customerContext,
 					UseWhen:     stage,
 					AIComment:   summary,
-					Status:      "accepted",
+					Status:      "pending",
 				})
 				break
 			}

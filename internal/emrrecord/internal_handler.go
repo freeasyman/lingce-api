@@ -33,14 +33,19 @@ import (
 // 署名：Codex
 // 时间：2026-09-13
 type InternalHandler struct {
-	logPath      string
-	betaLogPath  string
-	pool         *pgxpool.Pool
-	recordStore  *Store
-	process      *emrprocess.Service
-	llm          *llmgateway.Client
-	logMu        sync.Mutex
-	resultBinder interface {
+	logPath     string
+	betaLogPath string
+	pool        *pgxpool.Pool
+	recordStore *Store
+	process     *emrprocess.Service
+	llm         *llmgateway.Client
+	// doctorPatientLLM 是医生我与患者分析/沟通复盘的模型调用出口；nil 时回退到 llm。
+	// 单独保留窄接口，生产走 *llmgateway.Client，测试可注入 fake，避免真实网关调用。
+	doctorPatientLLM doctorPatientLLM
+	// doctorPatientVisitPaidLookup 仅用于单测注入“接诊已扣量”判定；生产为 nil。
+	doctorPatientVisitPaidLookup func(context.Context, int64, int64) bool
+	logMu                        sync.Mutex
+	resultBinder                 interface {
 		BindWorkerResult(context.Context, int64, int64, int64, string) error
 	}
 	// billing 用于草稿生成的交付前 gate 与生成成功后的 1 人次扣量；
@@ -329,12 +334,13 @@ func NewInternalHandler(pool *pgxpool.Pool, llm *llmgateway.Client, process *emr
 		debugDir = filepath.Join(os.TempDir(), "lingce-emr-debug")
 	}
 	return &InternalHandler{
-		logPath:     filepath.Join(debugDir, "emr_worker_debug.log"),
-		betaLogPath: filepath.Join(debugDir, "emr_generation_beta.log"),
-		pool:        pool,
-		recordStore: NewStore(pool),
-		process:     process,
-		llm:         llm,
+		logPath:          filepath.Join(debugDir, "emr_worker_debug.log"),
+		betaLogPath:      filepath.Join(debugDir, "emr_generation_beta.log"),
+		pool:             pool,
+		recordStore:      NewStore(pool),
+		process:          process,
+		llm:              llm,
+		doctorPatientLLM: llm,
 	}
 }
 
@@ -351,6 +357,13 @@ func (h *InternalHandler) RegisterRoutes(mux *http.ServeMux, internalToken strin
 			Method:   http.MethodPost,
 			Path:     "/api/v1/internal/emr/records/generate",
 			Handler:  h.Generate,
+			AuthMode: "internal",
+		},
+		{
+			// 运营重算/补齐入口：force=true 忽略完成态重新生成；sync=true 同步返回。
+			Method:   http.MethodPost,
+			Path:     "/api/v1/internal/emr/recordings/{recording_id}/doctor-patient-analysis",
+			Handler:  h.TriggerDoctorPatientAnalysis,
 			AuthMode: "internal",
 		},
 	}, router.RouteDeps{InternalToken: strings.TrimSpace(internalToken)})
@@ -431,6 +444,11 @@ func (h *InternalHandler) Generate(w http.ResponseWriter, r *http.Request) {
 	}
 	// 草稿已成功落库：扣 record + hour（失败只告警，不影响本次生成结果）。
 	h.chargeGeneratedDraft(r.Context(), payload, writeOutcome.Record)
+	// 医生我与患者分析/沟通复盘（SEGUE）迁到听写病历产品侧生成：入队后由后台任务执行，
+	// 不阻塞 EMR 响应。任务本身不会再次扣量（emr.visit 已包含该分析）。
+	if h.pool != nil {
+		h.enqueueDoctorPatientAnalysisDetached(payload.TenantID, payload.RecordingID)
+	}
 	if err := h.appendGeneratedProcessRecord(r.Context(), payload, requestID, writeOutcome, llmResponse); err != nil {
 		h.writeGenerationFailure(w, payload, requestID, prepared, config, requestJSON, responseJSON, err)
 		return
