@@ -273,11 +273,20 @@ func documentPeriodDays(start, end string) int {
 
 // documentFeeText 生成费用文案。
 //
-// 正式版只在「应收全部收讫」时显示金额；未收讫/部分收讫一律显示「以双方合同约定为准」，
-// 绝不把未收款金额写进给客户的通知函。
-func documentFeeText(institution *Institution, trial bool) (string, bool) {
+// 正式版按最近一次正式订单（order）的应收/实收取数：只在「该单应收全部收讫」时显示金额；
+// 未收讫/部分收讫一律显示「以双方合同约定为准」，绝不把未收款金额写进给客户的通知函。
+// order 为空（找不到正式订单的兜底场景）时退回旧的机构累计应收口径。
+func documentFeeText(institution *Institution, trial bool, order *Order) (string, bool) {
 	if trial {
 		return "¥ 0（试用期内不产生任何费用）", true
+	}
+	if order != nil {
+		totalCents, totalErr := parseAmountCents(order.PayableAmount)
+		paidCents, paidErr := parseAmountCents(order.PaidAmount)
+		if totalErr == nil && paidErr == nil && totalCents > 0 && paidCents >= totalCents {
+			return formatDocumentMoney(totalCents) + "（已收讫）", true
+		}
+		return "以双方合同约定为准", false
 	}
 	totalCents := int64(0)
 	paidCents := int64(0)

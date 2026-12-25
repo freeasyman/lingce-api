@@ -127,6 +127,28 @@ func (s *Store) GetOrder(ctx context.Context, orderID int64) (Order, error) {
 	return queryOrder(ctx, s.pool, orderID)
 }
 
+// GetLatestFormalOrder 取机构最近一张正式订单（开通/续费/加量等），供通知函按单取数。
+//
+// 正式订单 = 非赠量/试用，且状态不是已取消/已退款/已作废；按 created_at、id 倒序取最新。
+// 找不到时返回 ErrOrderNotFound，由调用方退回旧的全量口径。
+func (s *Store) GetLatestFormalOrder(ctx context.Context, tenantID int64) (Order, error) {
+	order, err := scanOrder(s.pool.QueryRow(ctx, `
+SELECT `+orderColumns+`
+FROM billing_orders
+WHERE tenant_id = $1
+  AND order_type NOT IN ('gift', 'trial')
+  AND status NOT IN ('cancelled', 'refunded', 'void')
+ORDER BY created_at DESC, id DESC
+LIMIT 1`, tenantID).Scan)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Order{}, ErrOrderNotFound
+	}
+	if err != nil {
+		return Order{}, fmt.Errorf("query latest formal order: %w", err)
+	}
+	return order, nil
+}
+
 // queryOrder 是 GetOrder 与开通事务共用的读回逻辑。
 func queryOrder(ctx context.Context, querier orderQuerier, orderID int64) (Order, error) {
 	order, err := scanOrder(querier.QueryRow(ctx,
