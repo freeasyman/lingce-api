@@ -10,7 +10,7 @@ func TestEveryFunctionTypeHasChineseLabel(t *testing.T) {
 		"ai_assistant":                      "AI 助手",
 		"ai_assistant_compare":              "AI 助手对比",
 		"ai_visibility_gap":                 "AI 可见度缺口诊断",
-		"analysis":                          "录音核心分析",
+		"analysis":                          "录音分析（未细分）",
 		"chat":                              "多轮对话",
 		"compliance_check":                  "合规检查",
 		"content_article":                   "文章生成",
@@ -120,6 +120,21 @@ func TestBillingSubjectLabelsAreChinese(t *testing.T) {
 		if label == "" || label == key || !containsHan(label) {
 			t.Fatalf("billing_subject=%s label=%q is not a Chinese label", key, label)
 		}
+	}
+}
+
+func TestAnalysisFallbackAndCoreNames(t *testing.T) {
+	// 未细分的 analysis 用中性兜底名，不再借用「核心」。
+	if got := costLabelFor("recording", "", "analysis"); got.FunctionName != "录音分析（未细分）" {
+		t.Fatalf("analysis fallback function name = %q, want %q", got.FunctionName, "录音分析（未细分）")
+	}
+	// 「核心」只留给 doctor_patient_core_v1。
+	if got := costLabelFor("emr", "doctor_patient_core_v1", "analysis"); got.ProductName != "听写病历" || got.FunctionName != "医生患者核心分析" {
+		t.Fatalf("doctor_patient_core_v1 label = (%q,%q), want (听写病历, 医生患者核心分析)", got.ProductName, got.FunctionName)
+	}
+	// 赢客专家接待分析的归属元数据能正确落到产品与步骤。
+	if got := costLabelFor("deal_expert", "deal_expert_analysis", "deal_expert_analysis"); got.ProductName != "赢客专家" || got.FunctionName != "成交分析" {
+		t.Fatalf("deal_expert_analysis label = (%q,%q), want (赢客专家, 成交分析)", got.ProductName, got.FunctionName)
 	}
 }
 

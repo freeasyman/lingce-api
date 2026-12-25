@@ -9,7 +9,7 @@ var functionTypeLabels = map[string]string{
 	"ai_assistant":                      "AI 助手",
 	"ai_assistant_compare":              "AI 助手对比",
 	"ai_visibility_gap":                 "AI 可见度缺口诊断",
-	"analysis":                          "录音核心分析",
+	"analysis":                          "录音分析（未细分）",
 	"chat":                              "多轮对话",
 	"compliance_check":                  "合规检查",
 	"content_article":                   "文章生成",
