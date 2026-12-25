@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -62,8 +63,17 @@ func (s *DocumentService) Generate(ctx context.Context, tenantID, adminID int64,
 //
 // 与 Generate 共用同一套生成逻辑，但跳过「同机构同类型已存在就复用」的幂等：
 // 续费对应一张新订单，应多留一份新函（编号递增），客户拿旧函核对时仍能下载当初那一版。
+//
+// 若本次续费订单没有本期可展示的产品（例如全换成下期才生效的新产品），这是正常业务
+// 状态而不是失败：跳过自动出函并记日志，不影响已经提交的续费事务。
 func (s *DocumentService) GenerateForRenewal(ctx context.Context, tenantID, adminID int64) (*DocumentItem, error) {
-	return s.generate(ctx, tenantID, adminID, true)
+	item, err := s.generate(ctx, tenantID, adminID, true)
+	if errors.Is(err, ErrLetterNoProducts) {
+		slog.Warn("skip notice letter after renewal: no displayable products in current period",
+			"tenant_id", tenantID, "error", err)
+		return nil, nil
+	}
+	return item, err
 }
 
 // generate 是 Generate / GenerateForRenewal 的共同实现。
@@ -92,6 +102,13 @@ func (s *DocumentService) generate(ctx context.Context, tenantID, adminID int64,
 		}
 		for index := range existingDocs {
 			if normalizeEnum(existingDocs[index].DocType) == docType {
+				// 正式函即使已有存档，只要最近开通/续费订单本期没有可展示产品，也返回业务
+				// 错误而不是让「生成」看起来成功；旧函仍可下载，但不应被当成当前有效函。
+				if docType == DocTypeServiceConfirm {
+					if _, err := s.buildLetter(ctx, tenantID, adminID, docType, existingDocs[index].DocNo, s.clock()); errors.Is(err, ErrLetterNoProducts) {
+						return nil, err
+					}
+				}
 				item := documentItemOf(existingDocs[index])
 				return &item, nil
 			}

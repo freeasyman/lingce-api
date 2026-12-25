@@ -127,19 +127,83 @@ func (s *Store) GetOrder(ctx context.Context, orderID int64) (Order, error) {
 	return queryOrder(ctx, s.pool, orderID)
 }
 
-// GetLatestFormalOrder 取机构最近一张正式订单（开通/续费/加量等），供通知函按单取数。
+// 通知函只认「开通/续费」订单，而不是任意非赠量单。
 //
-// 正式订单 = 非赠量/试用，且状态不是已取消/已退款/已作废；按 created_at、id 倒序取最新。
-// 找不到时返回 ErrOrderNotFound，由调用方退回旧的全量口径。
+// 纳入：single 订单，且 reason 为「开通」「试用转正式」或以「续期至 」开头。
+// 排除：加产品（single 但 reason 是「加产品：…」）、试用开通/试用加产品/延长试用/
+// 加量/存量迁移、套餐、硬件、赠量。新增订单动作时，只有明确属于开通/续费才加到这里。
+const (
+	formalOrderReasonActivation    = "开通"
+	formalOrderReasonTrialToFormal = "试用转正式"
+	formalOrderReasonRenewalPrefix = "续期至 "
+)
+
+// formalOrderReasonRule 描述一种「开通/续费」原因：exact 精确匹配，prefix 前缀匹配。
+type formalOrderReasonRule struct {
+	exact  string
+	prefix string
+}
+
+// formalOrderReasonRules 是判定规则与 SQL 过滤条件的唯一来源，避免 Go 与 SQL 各写一套。
+var formalOrderReasonRules = []formalOrderReasonRule{
+	{exact: formalOrderReasonActivation},
+	{exact: formalOrderReasonTrialToFormal},
+	{prefix: formalOrderReasonRenewalPrefix},
+}
+
+// isActivationOrRenewalReason 判断订单原因是否属于开通/续费。
+func isActivationOrRenewalReason(reason string) bool {
+	reason = strings.TrimSpace(reason)
+	for _, rule := range formalOrderReasonRules {
+		if rule.exact != "" && reason == rule.exact {
+			return true
+		}
+		if rule.prefix != "" && strings.HasPrefix(reason, rule.prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsActivationOrRenewalOrder 判断一张订单是否应作为通知函的「最近正式订单」。
+// 独立成纯函数便于测试；GetLatestFormalOrder 的 SQL 过滤由同一组 rules 生成。
+func IsActivationOrRenewalOrder(order Order) bool {
+	return normalizeEnum(order.OrderType) == OrderTypeSingle && isActivationOrRenewalReason(order.Reason)
+}
+
+// latestFormalOrderReasonFilter 把规则生成 SQL 条件与参数，索引从 args 的当前长度 + 1 开始。
+func latestFormalOrderReasonFilter(args []any) (condition string, nextArgs []any) {
+	conditions := make([]string, 0, len(formalOrderReasonRules))
+	nextArgs = args
+	for _, rule := range formalOrderReasonRules {
+		switch {
+		case rule.exact != "":
+			nextArgs = append(nextArgs, rule.exact)
+			conditions = append(conditions, fmt.Sprintf("btrim(reason) = $%d", len(nextArgs)))
+		case rule.prefix != "":
+			nextArgs = append(nextArgs, rule.prefix+"%")
+			conditions = append(conditions, fmt.Sprintf("btrim(reason) LIKE $%d", len(nextArgs)))
+		}
+	}
+	return "(" + strings.Join(conditions, " OR ") + ")", nextArgs
+}
+
+// GetLatestFormalOrder 取机构最近一张「开通/续费」订单，供通知函按单取数。
+//
+// 订单类型必须是 single，原因必须是开通/试用转正式/续期至…；加产品、加量、硬件、
+// 套餐、试用、存量迁移、赠量等都不算。状态不是已取消/已退款/已作废；按 created_at、
+// id 倒序取最新。找不到时返回 ErrOrderNotFound，由调用方退回旧的全量口径。
 func (s *Store) GetLatestFormalOrder(ctx context.Context, tenantID int64) (Order, error) {
+	reasonFilter, args := latestFormalOrderReasonFilter([]any{tenantID, OrderTypeSingle})
 	order, err := scanOrder(s.pool.QueryRow(ctx, `
 SELECT `+orderColumns+`
 FROM billing_orders
 WHERE tenant_id = $1
-  AND order_type NOT IN ('gift', 'trial')
+  AND order_type = $2
+  AND `+reasonFilter+`
   AND status NOT IN ('cancelled', 'refunded', 'void')
 ORDER BY created_at DESC, id DESC
-LIMIT 1`, tenantID).Scan)
+LIMIT 1`, args...).Scan)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Order{}, ErrOrderNotFound
 	}

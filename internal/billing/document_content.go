@@ -11,6 +11,7 @@ package billing
 // 但看得懂「400 小时接诊录音」。
 
 import (
+	"fmt"
 	"sort"
 	"strconv"
 	"strings"
@@ -239,6 +240,11 @@ func buildDocumentLetter(input documentLetterInput) (billingpdf.Letter, error) {
 	}
 	rows := documentProductRows(institution, input.ProductNames, productCodes, effectiveOn)
 	if len(rows) == 0 {
+		// 正式函按最近开通/续费订单出函：订单产品为空、或这些产品本期都没有可展示额度
+		//（未来才生效/已清零）时不出函。返回可识别业务错误，交给接口给销售明确提示。
+		if !trial && order != nil {
+			return billingpdf.Letter{}, fmt.Errorf("%w: 订单 %s 本期没有可展示的产品", ErrLetterNoProducts, order.OrderNo)
+		}
 		return billingpdf.Letter{}, invalidf("机构还没有可展示的产品额度，无法生成通知函")
 	}
 

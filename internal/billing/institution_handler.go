@@ -1262,6 +1262,10 @@ func writeInstitutionError(w http.ResponseWriter, err error) {
 		httputil.WriteError(w, http.StatusConflict, "ORDER_NOT_INVOICEABLE", "订单已作废/取消/退款，不能开票", nil)
 	case errors.Is(err, ErrInvoiceExceedsOrder):
 		httputil.WriteError(w, http.StatusBadRequest, "INVOICE_EXCEEDS_ORDER", "开票金额超过订单应收", nil)
+	case errors.Is(err, ErrLetterNoProducts):
+		// 业务状态而非系统错误：前端按错误码给销售明确提示（本次未包含本期生效产品）。
+		httputil.WriteError(w, http.StatusBadRequest, "LETTER_NO_PRODUCTS",
+			"本次开通未包含本期生效的产品，暂不生成通知函", nil)
 	case errors.Is(err, ErrDocumentNotFound):
 		httputil.WriteError(w, http.StatusNotFound, "DOCUMENT_NOT_FOUND", "文档不存在", nil)
 	case errors.Is(err, ErrPeerNotFound):

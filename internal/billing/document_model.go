@@ -42,6 +42,10 @@ var (
 	ErrDocumentNotFound = errors.New("billing: document not found")
 	// ErrDocumentNoExists 表示编号撞号（插入唯一索引冲突），服务层换号重试（409 内部用）。
 	ErrDocumentNoExists = errors.New("billing: document no already exists")
+	// ErrLetterNoProducts 表示本次正式通知函没有本期可展示的产品：
+	// 最近开通/续费订单产品为空，或这些产品本期没有可用额度（全为未来生效/已清零）。
+	// 这是业务状态而不是系统错误：不生成空产品行的函，接口映射为 400 LETTER_NO_PRODUCTS。
+	ErrLetterNoProducts = errors.New("billing: notice letter has no displayable products in current period")
 )
 
 // Document 是 tenant_documents 的一行（Content 只在下载时读取）。
