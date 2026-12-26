@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -106,39 +107,40 @@ func parseAndValidateEMRResult(raw string, template *emrtemplate.PublishedVersio
 		result.Issues = append(result.Issues, GenerationIssue{
 			Type:     GenerationIssueInvalidFormat,
 			Severity: GenerationIssueSeverityWarning,
-			Message:  "模型输出包含 JSON 之外的文本，已提取 JSON 对象",
+			Message:  "模型返回内容包含多余文字，已提取其中的结构化内容",
 		})
 	}
 
 	var envelope map[string]json.RawMessage
 	decoder := json.NewDecoder(strings.NewReader(normalized))
 	if err := decoder.Decode(&envelope); err != nil {
-		return fail(fmt.Sprintf("模型返回不是合法 JSON：%v；原始片段：%s", err, truncateForError(trimmed)), GenerationIssueUnparseable)
+		return fail("模型返回内容无法解析为结构化内容", GenerationIssueUnparseable)
 	}
 	if len(envelope) == 0 {
-		return fail("模型返回的 JSON 对象为空", GenerationIssueUnparseable)
+		return fail("模型返回的结构化内容为空", GenerationIssueUnparseable)
 	}
 
 	for key := range envelope {
 		if key != "working_content" && key != "unresolved_items" {
 			result.Issues = append(result.Issues, GenerationIssue{
-				Type:     GenerationIssueUnknownField,
-				Severity: GenerationIssueSeverityWarning,
-				Message:  fmt.Sprintf("模型返回了未识别的顶层字段：%s（已忽略）", key),
+				FieldName: "未识别内容",
+				Type:      GenerationIssueUnknownField,
+				Severity:  GenerationIssueSeverityWarning,
+				Message:   "模型返回了未识别的顶层内容（已忽略）",
 			})
 		}
 	}
 
 	workingRaw, ok := envelope["working_content"]
 	if !ok || strings.TrimSpace(string(workingRaw)) == "null" {
-		return fail("模型返回缺少 working_content", GenerationIssueUnparseable)
+		return fail("模型返回缺少病历正文内容", GenerationIssueUnparseable)
 	}
 	var working map[string]any
 	if err := json.Unmarshal(workingRaw, &working); err != nil {
-		return fail(fmt.Sprintf("working_content 不是合法 JSON 对象：%v", err), GenerationIssueUnparseable)
+		return fail("模型返回的病历正文不是有效内容", GenerationIssueUnparseable)
 	}
 	if len(working) == 0 {
-		return fail("模型返回的 working_content 为空", GenerationIssueUnparseable)
+		return fail("模型返回的病历正文为空", GenerationIssueUnparseable)
 	}
 
 	// unresolved_items 是模型自报的待确认项。格式有问题时只记警告，不能因此丢掉整张病历。
@@ -149,30 +151,33 @@ func parseAndValidateEMRResult(raw string, template *emrtemplate.PublishedVersio
 		}
 		if err := json.Unmarshal(unresolvedRaw, &parsed); err != nil {
 			result.Issues = append(result.Issues, GenerationIssue{
-				Type:     GenerationIssueInvalidFormat,
-				Severity: GenerationIssueSeverityWarning,
-				Message:  fmt.Sprintf("unresolved_items 必须是对象数组：%v（已忽略）", err),
+				FieldName: "待确认项",
+				Type:      GenerationIssueInvalidFormat,
+				Severity:  GenerationIssueSeverityWarning,
+				Message:   "模型返回的待确认项格式不正确（已忽略）",
 			})
 		} else {
 			allowedSections := sectionLookup(template)
-			for index, item := range parsed {
+			for _, item := range parsed {
 				fieldCode := strings.TrimSpace(item.FieldCode)
 				reason := strings.TrimSpace(item.Reason)
 				section, allowed := allowedSections[fieldCode]
 				if fieldCode == "" {
 					result.Issues = append(result.Issues, GenerationIssue{
-						Type:     GenerationIssueInvalidFormat,
-						Severity: GenerationIssueSeverityWarning,
-						Message:  fmt.Sprintf("unresolved_items[%d] 缺少 field_code（已忽略）", index),
+						FieldName: "待确认项",
+						Type:      GenerationIssueInvalidFormat,
+						Severity:  GenerationIssueSeverityWarning,
+						Message:   "待确认项缺少对应栏位（已忽略）",
 					})
 					continue
 				}
 				if !allowed {
 					result.Issues = append(result.Issues, GenerationIssue{
 						FieldCode: fieldCode,
+						FieldName: "模板外栏位",
 						Type:      GenerationIssueUnknownField,
 						Severity:  GenerationIssueSeverityWarning,
-						Message:   fmt.Sprintf("unresolved_items[%d] 包含模板之外的栏位：%s（已忽略）", index, fieldCode),
+						Message:   "待确认项指向模板之外的栏位（已忽略）",
 					})
 					continue
 				}
@@ -182,7 +187,7 @@ func parseAndValidateEMRResult(raw string, template *emrtemplate.PublishedVersio
 						FieldName: sectionName(section),
 						Type:      GenerationIssueInvalidFormat,
 						Severity:  GenerationIssueSeverityWarning,
-						Message:   fmt.Sprintf("unresolved_items[%d] 缺少 reason（已忽略）", index),
+						Message:   "待确认项缺少待确认原因（已忽略）",
 					})
 					continue
 				}
@@ -196,15 +201,16 @@ func parseAndValidateEMRResult(raw string, template *emrtemplate.PublishedVersio
 					Type:      GenerationIssueUnresolved,
 					Severity:  GenerationIssueSeverityWarning,
 					Required:  section != nil && section.IsRequired,
-					Message:   reason,
+					Message:   localizeGenerationIssueText(reason, template),
 				})
 			}
 		}
 	} else {
 		result.Issues = append(result.Issues, GenerationIssue{
-			Type:     GenerationIssueInvalidFormat,
-			Severity: GenerationIssueSeverityWarning,
-			Message:  "模型返回缺少 unresolved_items（已按空处理）",
+			FieldName: "待确认项",
+			Type:      GenerationIssueInvalidFormat,
+			Severity:  GenerationIssueSeverityWarning,
+			Message:   "模型返回缺少待确认项（已按无待确认项处理）",
 		})
 	}
 
@@ -228,7 +234,7 @@ func parseAndValidateEMRResult(raw string, template *emrtemplate.PublishedVersio
 				Type:      issueType,
 				Severity:  severity,
 				Required:  section.IsRequired,
-				Message:   fmt.Sprintf("模型未返回栏位「%s」(%s)，已保留空占位", sectionName(section), code),
+				Message:   fmt.Sprintf("模型未返回栏位「%s」，已保留空占位", sectionName(section)),
 			})
 			// 任何模板栏位缺失都标记为「需补全」；is_required 决定严重级别，不阻断保存/提交。
 			result.Status = GenerationStatusIncomplete
@@ -256,7 +262,7 @@ func parseAndValidateEMRResult(raw string, template *emrtemplate.PublishedVersio
 				Type:      GenerationIssueEmptyRequired,
 				Severity:  GenerationIssueSeverityBlocking,
 				Required:  true,
-				Message:   fmt.Sprintf("必填栏位「%s」(%s) 返回为空，需医生补全", sectionName(section), code),
+				Message:   fmt.Sprintf("必填栏位「%s」返回为空，需医生补全", sectionName(section)),
 			})
 			result.Status = GenerationStatusIncomplete
 		}
@@ -273,10 +279,15 @@ func parseAndValidateEMRResult(raw string, template *emrtemplate.PublishedVersio
 	for _, code := range unknownCodes {
 		result.Issues = append(result.Issues, GenerationIssue{
 			FieldCode: code,
+			FieldName: "模板外栏位",
 			Type:      GenerationIssueUnknownField,
 			Severity:  GenerationIssueSeverityWarning,
-			Message:   fmt.Sprintf("模型返回了模板之外的栏位：%s（已忽略）", code),
+			Message:   "模型返回了模板之外的栏位（已忽略）",
 		})
+	}
+
+	for index := range result.Issues {
+		result.Issues[index].Message = localizeGenerationIssueText(result.Issues[index].Message, template)
 	}
 
 	return result
@@ -337,7 +348,7 @@ func sectionName(section *emrtemplate.Section) string {
 	if name := strings.TrimSpace(section.Name); name != "" {
 		return name
 	}
-	return section.Code
+	return "未命名栏位"
 }
 
 func placeholderGenerationContent(template *emrtemplate.PublishedVersionDetail) map[string]any {
@@ -380,7 +391,7 @@ func normalizeGenerationSectionValue(section *emrtemplate.Section, value any) (a
 			return placeholderSectionValue(section), []GenerationIssue{{
 				Type:     GenerationIssueInvalidFormat,
 				Severity: GenerationIssueSeverityWarning,
-				Message:  fmt.Sprintf("栏位「%s」诊断结构无效：%v，已保留空诊断", sectionName(section), err),
+				Message:  diagnosisValidationIssueMessage(section, err),
 			}}
 		}
 		return value, nil
@@ -414,11 +425,11 @@ func normalizeInlineTemplateValueDetailed(value any, template string) (string, s
 	case map[string]any:
 		raw, ok := typed["slots"]
 		if !ok {
-			return emrtemplate.AssembleInlineTemplate(segments, defaults, defaults), "固定句式栏位必须返回 {\"slots\":[...]}，已回退默认句式"
+			return emrtemplate.AssembleInlineTemplate(segments, defaults, defaults), "该栏位未按固定句式分段填写，已回退默认句式"
 		}
 		slots, ok := toStringSlice(raw)
 		if !ok || len(slots) != len(defaults) {
-			return emrtemplate.AssembleInlineTemplate(segments, defaults, defaults), fmt.Sprintf("固定句式 slots 数量或类型不符（需要 %d 个文本槽位），已回退默认句式", len(defaults))
+			return emrtemplate.AssembleInlineTemplate(segments, defaults, defaults), fmt.Sprintf("固定句式的文本槽位数量或格式不符（需要 %d 个），已回退默认句式", len(defaults))
 		}
 		return emrtemplate.AssembleInlineTemplate(segments, defaults, slots), ""
 	case string:
@@ -439,7 +450,7 @@ func normalizeGenerationStructuredValue(value any, section *emrtemplate.Section)
 		return map[string]any{}, []GenerationIssue{{
 			Type:     GenerationIssueInvalidFormat,
 			Severity: GenerationIssueSeverityWarning,
-			Message:  "结构化栏位必须返回 JSON 对象，已保留空对象",
+			Message:  "结构化栏位的内容格式不正确，已保留空内容",
 		}}
 	}
 	allowed := make(map[string]struct{})
@@ -466,7 +477,7 @@ func normalizeGenerationStructuredValue(value any, section *emrtemplate.Section)
 			issues = append(issues, GenerationIssue{
 				Type:     GenerationIssueInvalidFormat,
 				Severity: GenerationIssueSeverityWarning,
-				Message:  fmt.Sprintf("包含未定义子字段 %q（已忽略）", key),
+				Message:  "包含未定义子字段（已忽略）",
 			})
 			continue
 		}
@@ -492,7 +503,7 @@ func normalizeGenerationStructuredValue(value any, section *emrtemplate.Section)
 				issues = append(issues, GenerationIssue{
 					Type:     GenerationIssueInvalidFormat,
 					Severity: GenerationIssueSeverityWarning,
-					Message:  fmt.Sprintf("结构化分组 %q 必须是对象或对象数组（已忽略）", key),
+					Message:  "结构化分组必须是对象或对象数组（已忽略）",
 				})
 				continue
 			}
@@ -500,7 +511,7 @@ func normalizeGenerationStructuredValue(value any, section *emrtemplate.Section)
 			issues = append(issues, GenerationIssue{
 				Type:     GenerationIssueInvalidFormat,
 				Severity: GenerationIssueSeverityWarning,
-				Message:  fmt.Sprintf("结构化分组 %q 必须是对象或对象数组（已忽略）", key),
+				Message:  "结构化分组必须是对象或对象数组（已忽略）",
 			})
 			continue
 		}
@@ -511,7 +522,7 @@ func normalizeGenerationStructuredValue(value any, section *emrtemplate.Section)
 						FieldCode: section.Code,
 						Type:      GenerationIssueInvalidFormat,
 						Severity:  GenerationIssueSeverityWarning,
-						Message:   fmt.Sprintf("结构化分组 %q 包含未定义子字段 %q（已忽略）", key, childKey),
+						Message:   "结构化分组包含未定义子字段（已忽略）",
 					})
 					continue
 				}
@@ -585,6 +596,152 @@ func rawGenerationValueIsEmpty(value any) bool {
 	}
 }
 
+// diagnosisValidationIssueMessage 把 emrdiagnosis 返回的结构键错误翻译成医生可读的中文，
+// 避免问题清单直接暴露 diagnosis、items 等内部键名。
+func diagnosisValidationIssueMessage(section *emrtemplate.Section, err error) string {
+	return fmt.Sprintf("栏位「%s」%s，已保留空诊断", sectionName(section), diagnosisValidationDetail(err))
+}
+
+// diagnosisValidationDetail 只翻译 emrdiagnosis 的固定错误类型，不透传带内部键名的原始错误。
+func diagnosisValidationDetail(err error) string {
+	if err == nil {
+		return "诊断内容格式不正确"
+	}
+	switch {
+	case strings.Contains(err.Error(), "不允许字段"):
+		return "不允许附加子项"
+	case strings.Contains(err.Error(), "必须是结构化对象"):
+		return "必须是结构化内容"
+	default:
+		return "诊断内容格式不正确"
+	}
+}
+
+// localizeGenerationIssueText 把模型自由文本中可能带回的栏位编码、内部键名替换成中文，
+// 保证问题清单的 message 不出现英文字段码。
+func localizeGenerationIssueText(text string, template *emrtemplate.PublishedVersionDetail) string {
+	if strings.TrimSpace(text) == "" {
+		return text
+	}
+	labels := map[string]string{
+		"working_content":  "病历正文",
+		"unresolved_items": "待确认项",
+		"field_code":       "栏位信息",
+		"diagnosis_name":   "诊断名称",
+		"icd10_code":       "疾病编码",
+		"pattern_name":     "证候名称",
+		"slots":            "文本槽位",
+		"items":            "子项",
+		"reason":           "原因",
+		"diagnosis":        "诊断",
+		"tcm_diagnosis":    "中医诊断",
+		"JSON":             "结构化数据",
+		"json":             "结构化数据",
+	}
+	for _, section := range templateSections(template) {
+		code := strings.TrimSpace(section.Code)
+		name := strings.TrimSpace(section.Name)
+		if code != "" && name != "" {
+			labels[code] = name
+		}
+	}
+	keys := make([]string, 0, len(labels))
+	for key := range labels {
+		keys = append(keys, key)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if len(keys[i]) != len(keys[j]) {
+			return len(keys[i]) > len(keys[j])
+		}
+		return keys[i] < keys[j]
+	})
+	for _, key := range keys {
+		text = strings.ReplaceAll(text, key, labels[key])
+	}
+	return text
+}
+
+var (
+	legacyDiagnosisInvalidPattern        = regexp.MustCompile(`^栏位「([^」]+)」诊断结构无效：.*，已保留空诊断$`)
+	legacySlotsCountPattern              = regexp.MustCompile(`固定句式 slots 数量或类型不符（需要 (\d+) 个文本槽位），已回退默认句式`)
+	legacyUnresolvedIndexPattern         = regexp.MustCompile(`unresolved_items\[(\d+)\]`)
+	legacyUnresolvedOutsidePattern       = regexp.MustCompile(`^unresolved_items\[(\d+)\] 包含模板之外的栏位：.*（已忽略）$`)
+	legacyUnresolvedMissingFieldPattern  = regexp.MustCompile(`^unresolved_items\[(\d+)\] 缺少 field_code（已忽略）$`)
+	legacyUnresolvedMissingReasonPattern = regexp.MustCompile(`^unresolved_items\[(\d+)\] 缺少 reason（已忽略）$`)
+	legacyQuotedKeyPattern               = regexp.MustCompile(`"[A-Za-z][A-Za-z0-9_]*"`)
+	legacyParenCodePattern               = regexp.MustCompile(`\s*[（(][A-Za-z][A-Za-z0-9_]*[）)]`)
+	legacySnakeCodePattern               = regexp.MustCompile(`\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b`)
+	legacyMultipleSpacesPattern          = regexp.MustCompile(`[ \t]{2,}`)
+)
+
+// normalizeLegacyGenerationIssueCopy 兼容历史已落库的问题文案与失败原因：读取时只做展示层中文化，
+// 不回写数据库，确保旧病历（如生产 2784）也不必重新生成即可隐藏字段码和英文键。
+func normalizeLegacyGenerationIssueCopy(message string) string {
+	text := strings.TrimSpace(message)
+	if text == "" {
+		return text
+	}
+	if matches := legacyDiagnosisInvalidPattern.FindStringSubmatch(text); len(matches) == 2 {
+		detail := "诊断内容格式不正确"
+		switch {
+		case strings.Contains(text, "不允许字段"):
+			detail = "不允许附加子项"
+		case strings.Contains(text, "必须是结构化对象"):
+			detail = "必须是结构化内容"
+		}
+		text = fmt.Sprintf("栏位「%s」%s，已保留空诊断", matches[1], detail)
+	}
+	text = legacySlotsCountPattern.ReplaceAllString(text, "固定句式的文本槽位数量或格式不符（需要 $1 个），已回退默认句式")
+	text = legacyUnresolvedOutsidePattern.ReplaceAllString(text, "待确认项指向模板之外的栏位（已忽略）")
+	text = legacyUnresolvedMissingFieldPattern.ReplaceAllString(text, "待确认项缺少对应栏位（已忽略）")
+	text = legacyUnresolvedMissingReasonPattern.ReplaceAllString(text, "待确认项缺少待确认原因（已忽略）")
+	for _, rewrite := range []struct{ prefix, replacement string }{
+		{"加载电子病历模型配置失败：", "加载电子病历模型配置失败，请稍后重试或联系管理员"},
+		{"调用模型网关失败：", "调用模型服务失败，请稍后重试或联系管理员"},
+		{"LLM 网关返回为空", "模型服务返回为空"},
+		{"模型返回了未识别的顶层字段：", "模型返回了未识别的顶层内容（已忽略）"},
+		{"模型返回了模板之外的栏位：", "模型返回了模板之外的栏位（已忽略）"},
+		{"unresolved_items 必须是对象数组", "模型返回的待确认项格式不正确（已忽略）"},
+		{"模型返回缺少 unresolved_items", "模型返回缺少待确认项（已按无待确认项处理）"},
+		{"模型返回缺少 working_content", "模型返回缺少病历正文内容"},
+		{"working_content 不是合法 JSON 对象", "模型返回的病历正文不是有效内容"},
+		{"模型返回的 working_content 为空", "模型返回的病历正文为空"},
+		{"模型返回的 JSON 对象为空", "模型返回的结构化内容为空"},
+		{"模型返回不是合法 JSON", "模型返回内容无法解析为结构化内容"},
+		{"模型输出包含 JSON 之外的文本", "模型返回内容包含多余文字，已提取其中的结构化内容"},
+		{"固定句式栏位必须返回", "该栏位未按固定句式分段填写，已回退默认句式"},
+		{"结构化栏位必须返回 JSON 对象", "结构化栏位的内容格式不正确，已保留空内容"},
+	} {
+		if strings.HasPrefix(text, rewrite.prefix) {
+			text = rewrite.replacement
+			break
+		}
+	}
+	text = legacyUnresolvedIndexPattern.ReplaceAllString(text, "待确认项")
+	text = legacyQuotedKeyPattern.ReplaceAllString(text, "")
+	text = legacyParenCodePattern.ReplaceAllString(text, "")
+	for _, pair := range []struct{ from, to string }{
+		{"working_content", "病历正文"},
+		{"unresolved_items", "待确认项"},
+		{"tcm_diagnosis", "中医诊断"},
+		{"diagnosis_name", "诊断名称"},
+		{"icd10_code", "疾病编码"},
+		{"pattern_name", "证候名称"},
+		{"field_code", "栏位信息"},
+		{"slots", "文本槽位"},
+		{"items", "子项"},
+		{"reason", "原因"},
+		{"diagnosis", "诊断"},
+		{"JSON", "结构化数据"},
+		{"json", "结构化数据"},
+	} {
+		text = strings.ReplaceAll(text, pair.from, pair.to)
+	}
+	text = legacySnakeCodePattern.ReplaceAllString(text, "")
+	text = legacyMultipleSpacesPattern.ReplaceAllString(text, " ")
+	return strings.TrimSpace(text)
+}
+
 func decodeGenerationIssues(raw []byte) []GenerationIssue {
 	if len(raw) == 0 {
 		return nil
@@ -592,6 +749,9 @@ func decodeGenerationIssues(raw []byte) []GenerationIssue {
 	var issues []GenerationIssue
 	if err := json.Unmarshal(raw, &issues); err != nil {
 		return nil
+	}
+	for index := range issues {
+		issues[index].Message = normalizeLegacyGenerationIssueCopy(issues[index].Message)
 	}
 	return issues
 }
