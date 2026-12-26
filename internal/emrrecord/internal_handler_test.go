@@ -1,6 +1,7 @@
 package emrrecord
 
 import (
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -34,7 +35,7 @@ func TestParseAndValidateEMRResult(t *testing.T) {
 		if result.Status != GenerationStatusIncomplete {
 			t.Fatalf("status = %q, want %q", result.Status, GenerationStatusIncomplete)
 		}
-		if !hasGenerationIssue(result.Issues, func(issue GenerationIssue) bool { return strings.Contains(issue.Message, "不允许字段") }) {
+		if !hasGenerationIssue(result.Issues, func(issue GenerationIssue) bool { return strings.Contains(issue.Message, "不允许附加子项") }) {
 			t.Fatalf("expected legacy diagnosis issue, got %#v", result.Issues)
 		}
 		diagnosis, ok := result.WorkingContent["diagnosis"].(map[string]any)
@@ -98,7 +99,7 @@ func TestParseAndValidateEMRResult(t *testing.T) {
 			t.Fatalf("status = %q, want %q; issues=%#v", result.Status, GenerationStatusValid, result.Issues)
 		}
 		if !hasGenerationIssue(result.Issues, func(issue GenerationIssue) bool {
-			return strings.Contains(issue.Message, "unresolved_items 必须是对象数组")
+			return strings.Contains(issue.Message, "待确认项格式不正确")
 		}) {
 			t.Fatalf("expected unresolved shape warning, got %#v", result.Issues)
 		}
@@ -112,7 +113,7 @@ func TestParseAndValidateEMRResult(t *testing.T) {
 		if len(result.UnresolvedItems) != 0 {
 			t.Fatalf("malformed unresolved item must be skipped: %#v", result.UnresolvedItems)
 		}
-		if !hasGenerationIssue(result.Issues, func(issue GenerationIssue) bool { return strings.Contains(issue.Message, "缺少 reason") }) {
+		if !hasGenerationIssue(result.Issues, func(issue GenerationIssue) bool { return strings.Contains(issue.Message, "缺少待确认原因") }) {
 			t.Fatalf("expected unresolved reason warning, got %#v", result.Issues)
 		}
 	})
@@ -141,7 +142,7 @@ func TestParseAndValidateEMRResult(t *testing.T) {
 		if result.Status != GenerationStatusFailed {
 			t.Fatalf("status = %q, want %q", result.Status, GenerationStatusFailed)
 		}
-		if !strings.Contains(result.FailureReason, "不是合法 JSON") {
+		if !strings.Contains(result.FailureReason, "无法解析") {
 			t.Fatalf("failure reason = %q", result.FailureReason)
 		}
 		if len(result.WorkingContent) != len(template.Sections) {
@@ -292,6 +293,124 @@ func TestParseAndValidateEMRResult(t *testing.T) {
 			t.Fatalf("expected empty required issue, got %#v", result.Issues)
 		}
 	})
+}
+
+func TestGenerationIssueCopyHasNoEnglishFieldCodes(t *testing.T) {
+	template := &emrtemplate.PublishedVersionDetail{Sections: []*emrtemplate.Section{
+		{Code: "chief_complaint", Name: "主诉", IsRequired: true},
+		{Code: "diagnosis", Name: "西医诊断", IsRequired: true},
+		{Code: "surgery_injury_site", Name: "受伤/发病部位"},
+		{Code: "surgery_wound", Name: "伤口情况", InputType: "固定句式", Structure: map[string]any{"template": "伤口情况（　）"}},
+		{Code: "physical_exam", Name: "体格检查", InputType: "结构化内容", Structure: map[string]any{"vitals": []any{"temperature"}}},
+	}}
+	result := parseAndValidateEMRResult(`{
+		"working_content": {
+			"chief_complaint": "",
+			"diagnosis": {"items": ["x"]},
+			"surgery_wound": {"bad": "shape"},
+			"physical_exam": {"vitals": "170", "unknown": "x"},
+			"template_outside": "x"
+		},
+		"unresolved_items": [
+			{"reason": "需确认"},
+			{"field_code": "not_in_template", "reason": "需确认"},
+			{"field_code": "surgery_injury_site", "reason": "surgery_injury_site 需要医生确认"},
+			{"field_code": "surgery_wound"}
+		],
+		"extra_top": 1
+	}`, template)
+	if len(result.Issues) == 0 {
+		t.Fatal("expected generation issues")
+	}
+	asciiLetter := regexp.MustCompile(`[A-Za-z]`)
+	for _, issue := range result.Issues {
+		if asciiLetter.MatchString(issue.Message) {
+			t.Fatalf("issue message contains English field code or key: %#v", issue)
+		}
+		if asciiLetter.MatchString(issue.FieldName) {
+			t.Fatalf("issue field name contains English field code: %#v", issue)
+		}
+	}
+	// 展示文案中文化，但落库字段编码保持不变，供模板和业务逻辑继续使用。
+	if !hasGenerationIssue(result.Issues, func(issue GenerationIssue) bool {
+		return issue.FieldCode == "surgery_injury_site" && issue.FieldName == "受伤/发病部位"
+	}) {
+		t.Fatalf("expected true field code to be preserved for internal use, got %#v", result.Issues)
+	}
+	if !hasGenerationIssue(result.Issues, func(issue GenerationIssue) bool {
+		return issue.Message == "受伤/发病部位 需要医生确认"
+	}) {
+		t.Fatalf("expected unresolved reason field code to be localized, got %#v", result.Issues)
+	}
+}
+
+func TestGenerationFailureReasonHasNoEnglishFieldCodes(t *testing.T) {
+	template := &emrtemplate.PublishedVersionDetail{Sections: []*emrtemplate.Section{{Code: "chief_complaint", Name: "主诉", IsRequired: true}}}
+	result := parseAndValidateEMRResult("不是结构化内容", template)
+	if result.Status != GenerationStatusFailed {
+		t.Fatalf("status = %q, want %q", result.Status, GenerationStatusFailed)
+	}
+	asciiLetter := regexp.MustCompile(`[A-Za-z]`)
+	if asciiLetter.MatchString(result.FailureReason) {
+		t.Fatalf("failure reason contains English technical terms: %q", result.FailureReason)
+	}
+	for _, issue := range result.Issues {
+		if asciiLetter.MatchString(issue.Message) {
+			t.Fatalf("failure issue contains English technical terms: %#v", issue)
+		}
+	}
+}
+
+func TestDecodeGenerationIssuesNormalizesLegacyCopy(t *testing.T) {
+	raw := []byte(`[
+		{"field_code":"diagnosis","field_name":"西医诊断","type":"invalid_format","severity":"warning","message":"栏位「西医诊断」诊断结构无效：diagnosis 不允许字段 items，已保留空诊断"},
+		{"field_code":"surgery_injury_site","field_name":"受伤/发病部位","type":"missing_optional","severity":"warning","message":"模型未返回栏位「受伤/发病部位」(surgery_injury_site)，已保留空占位"},
+		{"type":"invalid_format","severity":"warning","message":"unresolved_items[0] 缺少 field_code（已忽略）"},
+		{"type":"invalid_format","severity":"warning","message":"unresolved_items[0] 包含模板之外的栏位：unknown_field（已忽略）"},
+		{"type":"invalid_format","severity":"warning","message":"模型输出包含 JSON 之外的文本，已提取 JSON 对象"},
+		{"type":"unknown_field","severity":"warning","message":"模型返回了未识别的顶层字段：foo（已忽略）"},
+		{"type":"invalid_format","severity":"warning","message":"固定句式 slots 数量或类型不符（需要 1 个文本槽位），已回退默认句式"}
+	]`)
+	issues := decodeGenerationIssues(raw)
+	if len(issues) == 0 {
+		t.Fatal("expected decoded issues")
+	}
+	asciiLetter := regexp.MustCompile(`[A-Za-z]`)
+	for _, issue := range issues {
+		if asciiLetter.MatchString(issue.Message) {
+			t.Fatalf("legacy issue message still contains English field code or key: %#v", issue)
+		}
+	}
+	if issues[0].Message != "栏位「西医诊断」不允许附加子项，已保留空诊断" {
+		t.Fatalf("legacy diagnosis message = %q", issues[0].Message)
+	}
+	if issues[1].Message != "模型未返回栏位「受伤/发病部位」，已保留空占位" {
+		t.Fatalf("legacy missing-field message = %q", issues[1].Message)
+	}
+	if issues[2].Message != "待确认项缺少对应栏位（已忽略）" {
+		t.Fatalf("legacy unresolved message = %q", issues[2].Message)
+	}
+	if issues[6].Message != "固定句式的文本槽位数量或格式不符（需要 1 个），已回退默认句式" {
+		t.Fatalf("legacy slots message = %q", issues[6].Message)
+	}
+}
+
+func TestNormalizeLegacyGenerationFailureReasons(t *testing.T) {
+	cases := map[string]string{
+		"加载电子病历模型配置失败：database pool is not configured": "加载电子病历模型配置失败，请稍后重试或联系管理员",
+		"调用模型网关失败：timeout":                             "调用模型服务失败，请稍后重试或联系管理员",
+		"LLM 网关返回为空":                                   "模型服务返回为空",
+	}
+	asciiLetter := regexp.MustCompile(`[A-Za-z]`)
+	for input, want := range cases {
+		got := normalizeLegacyGenerationIssueCopy(input)
+		if got != want {
+			t.Fatalf("normalize(%q) = %q, want %q", input, got, want)
+		}
+		if asciiLetter.MatchString(got) {
+			t.Fatalf("normalized failure reason contains English: %q", got)
+		}
+	}
 }
 
 func hasGenerationIssue(issues []GenerationIssue, match func(GenerationIssue) bool) bool {

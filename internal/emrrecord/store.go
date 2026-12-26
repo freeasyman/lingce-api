@@ -106,6 +106,7 @@ func scanRecord(row pgx.Row) (*Record, error) {
 	item.WorkingContent = decodeObject(content)
 	item.WorkingDigest = digest(item.WorkingContent)
 	item.GenerationIssues = decodeGenerationIssues(generationIssues)
+	item.GenerationFailureReason = normalizeLegacyGenerationIssueCopy(item.GenerationFailureReason)
 	return item, nil
 }
 

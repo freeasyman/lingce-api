@@ -163,13 +163,16 @@ updates 只能使用当前模板中的栏位编码。没有足够信息时返回
 				if retryErr := json.Unmarshal([]byte(candidate), &envelope); retryErr == nil {
 					trimmed = candidate
 				} else {
-					return nil, fmt.Errorf("增量病历结果不是合法 JSON：%w；原始片段：%s", err, truncateForError(trimmed))
+					log.Printf("emr incremental generation: 解析模型结果失败: %v；原始片段：%s", err, truncateForError(trimmed))
+					return nil, fmt.Errorf("增量病历结果无法解析为结构化内容")
 				}
 			} else {
-				return nil, fmt.Errorf("增量病历结果不是合法 JSON：%w；原始片段：%s", err, truncateForError(trimmed))
+				log.Printf("emr incremental generation: 解析模型结果失败: %v；原始片段：%s", err, truncateForError(trimmed))
+				return nil, fmt.Errorf("增量病历结果无法解析为结构化内容")
 			}
 		} else {
-			return nil, fmt.Errorf("增量病历结果不是合法 JSON：%w；原始片段：%s", err, truncateForError(trimmed))
+			log.Printf("emr incremental generation: 解析模型结果失败: %v；原始片段：%s", err, truncateForError(trimmed))
+			return nil, fmt.Errorf("增量病历结果无法解析为结构化内容")
 		}
 	}
 	// Some model configurations still follow the historical full-draft shape.
@@ -207,7 +210,8 @@ updates 只能使用当前模板中的栏位编码。没有足够信息时返回
 		}
 		if code == "diagnosis" || code == "tcm_diagnosis" {
 			if err := emrdiagnosis.ValidateField(code, value); err != nil {
-				return nil, err
+				log.Printf("emr incremental generation: 诊断结构无效 record=%s: %v", record.ID, err)
+				return nil, fmt.Errorf("栏位「%s」%s", sectionName(section), diagnosisValidationDetail(err))
 			}
 			updates[code] = value
 			continue
@@ -329,7 +333,8 @@ func (h *InternalHandler) generateDraft(ctx context.Context, payload EmrWorkerRe
 	config, err := h.loadModelConfig(ctx, payload.TenantID)
 	if err != nil {
 		outcome.LLMStatus = "failed"
-		outcome.Result = generationFailureResult(prepared.Template, fmt.Sprintf("加载电子病历模型配置失败：%v", err), GenerationIssueConfigFailed)
+		log.Printf("emr generation: 加载电子病历模型配置失败 tenant=%d: %v", payload.TenantID, err)
+		outcome.Result = generationFailureResult(prepared.Template, "加载电子病历模型配置失败，请稍后重试或联系管理员", GenerationIssueConfigFailed)
 		return outcome
 	}
 	outcome.Config = config
@@ -339,12 +344,13 @@ func (h *InternalHandler) generateDraft(ctx context.Context, payload EmrWorkerRe
 	outcome.ResponseJSON = responseJSON
 	if err != nil {
 		outcome.LLMStatus = "failed"
-		outcome.Result = generationFailureResult(prepared.Template, fmt.Sprintf("调用模型网关失败：%v", err), GenerationIssueLLMFailed)
+		log.Printf("emr generation: 调用模型网关失败 request_id=%s: %v", requestID, err)
+		outcome.Result = generationFailureResult(prepared.Template, "调用模型服务失败，请稍后重试或联系管理员", GenerationIssueLLMFailed)
 		return outcome
 	}
 	if llmResponse == nil {
 		outcome.LLMStatus = "failed"
-		outcome.Result = generationFailureResult(prepared.Template, "LLM 网关返回为空", GenerationIssueLLMFailed)
+		outcome.Result = generationFailureResult(prepared.Template, "模型服务返回为空", GenerationIssueLLMFailed)
 		return outcome
 	}
 	outcome.LLMResponse = llmResponse
