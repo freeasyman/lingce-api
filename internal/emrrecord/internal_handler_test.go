@@ -11,126 +11,296 @@ import (
 func TestParseAndValidateEMRResult(t *testing.T) {
 	template := &emrtemplate.PublishedVersionDetail{
 		Sections: []*emrtemplate.Section{
-			{Code: "chief_complaint"},
-			{Code: "diagnosis", InputType: "结构化内容", Structure: map[string]any{"items": []any{"diagnosis_name", "icd10_code", "basis"}}},
+			{Code: "chief_complaint", Name: "主诉", IsRequired: true},
+			{Code: "diagnosis", Name: "西医诊断", IsRequired: true, InputType: "结构化内容", Structure: map[string]any{"items": []any{"diagnosis_name", "icd10_code", "basis"}}},
 		},
 	}
 
 	t.Run("accepts complete fenced JSON", func(t *testing.T) {
-		content, unresolved, err := parseAndValidateEMRResult("```json\n{\n  \"working_content\": {\"chief_complaint\": \"咳嗽\", \"diagnosis\": {\"diagnosis_name\": \"待明确\", \"icd10_code\": \"\", \"basis\": \"\"}},\n  \"unresolved_items\": [{\"field_code\": \"diagnosis\", \"reason\": \"诊断需要医生核对\"}]\n}\n```", template)
-		if err != nil {
-			t.Fatalf("parse result: %v", err)
+		result := parseAndValidateEMRResult("```json\n{\n  \"working_content\": {\"chief_complaint\": \"咳嗽\", \"diagnosis\": {\"diagnosis_name\": \"待明确\", \"icd10_code\": \"\", \"basis\": \"\"}},\n  \"unresolved_items\": [{\"field_code\": \"diagnosis\", \"reason\": \"诊断需要医生核对\"}]\n}\n```", template)
+		if result.Status != GenerationStatusValid {
+			t.Fatalf("status = %q, want %q; issues=%#v", result.Status, GenerationStatusValid, result.Issues)
 		}
-		if content["chief_complaint"] != "咳嗽" {
-			t.Fatalf("unexpected chief complaint: %#v", content["chief_complaint"])
+		if result.WorkingContent["chief_complaint"] != "咳嗽" {
+			t.Fatalf("unexpected chief complaint: %#v", result.WorkingContent["chief_complaint"])
 		}
-		if len(unresolved) != 1 {
-			t.Fatalf("unexpected unresolved item count: %d", len(unresolved))
-		}
-	})
-
-	t.Run("rejects legacy diagnosis aliases", func(t *testing.T) {
-		_, _, err := parseAndValidateEMRResult(`{"working_content":{"chief_complaint":"咳嗽","diagnosis":{"text":"咳嗽"}},"unresolved_items":[]}`, template)
-		if err == nil || !strings.Contains(err.Error(), "不允许字段") {
-			t.Fatalf("expected legacy diagnosis field rejection, got %v", err)
+		if len(result.UnresolvedItems) != 1 {
+			t.Fatalf("unexpected unresolved item count: %d", len(result.UnresolvedItems))
 		}
 	})
 
-	t.Run("rejects missing template field", func(t *testing.T) {
-		_, _, err := parseAndValidateEMRResult(`{"working_content":{"chief_complaint":"咳嗽"},"unresolved_items":[]}`, template)
-		if err == nil || !strings.Contains(err.Error(), "diagnosis") {
-			t.Fatalf("expected missing diagnosis error, got %v", err)
+	t.Run("records legacy diagnosis aliases instead of rejecting the record", func(t *testing.T) {
+		result := parseAndValidateEMRResult(`{"working_content":{"chief_complaint":"咳嗽","diagnosis":{"text":"咳嗽"}},"unresolved_items":[]}`, template)
+		if result.Status != GenerationStatusIncomplete {
+			t.Fatalf("status = %q, want %q", result.Status, GenerationStatusIncomplete)
+		}
+		if !hasGenerationIssue(result.Issues, func(issue GenerationIssue) bool { return strings.Contains(issue.Message, "不允许字段") }) {
+			t.Fatalf("expected legacy diagnosis issue, got %#v", result.Issues)
+		}
+		diagnosis, ok := result.WorkingContent["diagnosis"].(map[string]any)
+		if !ok || diagnosis["diagnosis_name"] != "" {
+			t.Fatalf("invalid diagnosis must be replaced by empty diagnosis: %#v", result.WorkingContent["diagnosis"])
 		}
 	})
 
-	t.Run("rejects unknown template field", func(t *testing.T) {
-		_, _, err := parseAndValidateEMRResult(`{"working_content":{"chief_complaint":"咳嗽","diagnosis":{"diagnosis_name":"","icd10_code":"","basis":""},"unknown":"不允许"},"unresolved_items":[]}`, template)
-		if err == nil || !strings.Contains(err.Error(), "模板之外") {
-			t.Fatalf("expected unknown field error, got %v", err)
+	t.Run("missing required template field is saved as incomplete with issue", func(t *testing.T) {
+		result := parseAndValidateEMRResult(`{"working_content":{"chief_complaint":"咳嗽"},"unresolved_items":[]}`, template)
+		if result.Status != GenerationStatusIncomplete {
+			t.Fatalf("status = %q, want %q", result.Status, GenerationStatusIncomplete)
+		}
+		if _, ok := result.WorkingContent["diagnosis"]; !ok {
+			t.Fatalf("missing diagnosis must still be present as placeholder: %#v", result.WorkingContent)
+		}
+		if !hasGenerationIssue(result.Issues, func(issue GenerationIssue) bool {
+			return issue.FieldCode == "diagnosis" && issue.Type == GenerationIssueMissingRequired && issue.Severity == GenerationIssueSeverityBlocking
+		}) {
+			t.Fatalf("expected missing required diagnosis issue, got %#v", result.Issues)
 		}
 	})
 
-	t.Run("rejects string unresolved items", func(t *testing.T) {
-		_, _, err := parseAndValidateEMRResult(`{"working_content":{"chief_complaint":"咳嗽","diagnosis":{"diagnosis_name":"","icd10_code":"","basis":""}},"unresolved_items":["诊断需要核对"]}`, template)
-		if err == nil || !strings.Contains(err.Error(), "对象数组") {
-			t.Fatalf("expected unresolved item shape error, got %v", err)
+	t.Run("missing optional template field is saved as incomplete with warning issue", func(t *testing.T) {
+		optionalTemplate := &emrtemplate.PublishedVersionDetail{Sections: []*emrtemplate.Section{
+			{Code: "chief_complaint", Name: "主诉", IsRequired: true},
+			{Code: "surgery_injury_site", Name: "受伤/发病部位", IsRequired: false},
+		}}
+		result := parseAndValidateEMRResult(`{"working_content":{"chief_complaint":"咳嗽"},"unresolved_items":[]}`, optionalTemplate)
+		if result.Status != GenerationStatusIncomplete {
+			t.Fatalf("status = %q, want %q", result.Status, GenerationStatusIncomplete)
+		}
+		if result.WorkingContent["surgery_injury_site"] != "" {
+			t.Fatalf("optional missing field must be empty placeholder: %#v", result.WorkingContent["surgery_injury_site"])
+		}
+		if !hasGenerationIssue(result.Issues, func(issue GenerationIssue) bool {
+			return issue.FieldCode == "surgery_injury_site" && issue.Type == GenerationIssueMissingOptional && issue.Severity == GenerationIssueSeverityWarning
+		}) {
+			t.Fatalf("expected missing optional issue, got %#v", result.Issues)
 		}
 	})
 
-	t.Run("rejects unresolved item without reason", func(t *testing.T) {
-		_, _, err := parseAndValidateEMRResult(`{"working_content":{"chief_complaint":"咳嗽","diagnosis":{"diagnosis_name":"","icd10_code":"","basis":""}},"unresolved_items":[{"field_code":"diagnosis"}]}`, template)
-		if err == nil || !strings.Contains(err.Error(), "缺少 reason") {
-			t.Fatalf("expected unresolved item reason error, got %v", err)
+	t.Run("unknown template field is ignored with warning", func(t *testing.T) {
+		result := parseAndValidateEMRResult(`{"working_content":{"chief_complaint":"咳嗽","diagnosis":{"diagnosis_name":"咳嗽","icd10_code":"","basis":""},"unknown":"不允许"},"unresolved_items":[]}`, template)
+		if result.Status != GenerationStatusValid {
+			t.Fatalf("status = %q, want %q; issues=%#v", result.Status, GenerationStatusValid, result.Issues)
+		}
+		if _, ok := result.WorkingContent["unknown"]; ok {
+			t.Fatalf("unknown field must not be saved: %#v", result.WorkingContent)
+		}
+		if !hasGenerationIssue(result.Issues, func(issue GenerationIssue) bool {
+			return issue.FieldCode == "unknown" && issue.Type == GenerationIssueUnknownField
+		}) {
+			t.Fatalf("expected unknown field warning, got %#v", result.Issues)
+		}
+	})
+
+	t.Run("string unresolved items become format warnings", func(t *testing.T) {
+		result := parseAndValidateEMRResult(`{"working_content":{"chief_complaint":"咳嗽","diagnosis":{"diagnosis_name":"咳嗽","icd10_code":"","basis":""}},"unresolved_items":["诊断需要核对"]}`, template)
+		if result.Status != GenerationStatusValid {
+			t.Fatalf("status = %q, want %q; issues=%#v", result.Status, GenerationStatusValid, result.Issues)
+		}
+		if !hasGenerationIssue(result.Issues, func(issue GenerationIssue) bool {
+			return strings.Contains(issue.Message, "unresolved_items 必须是对象数组")
+		}) {
+			t.Fatalf("expected unresolved shape warning, got %#v", result.Issues)
+		}
+	})
+
+	t.Run("unresolved item without reason becomes warning and is skipped", func(t *testing.T) {
+		result := parseAndValidateEMRResult(`{"working_content":{"chief_complaint":"咳嗽","diagnosis":{"diagnosis_name":"咳嗽","icd10_code":"","basis":""}},"unresolved_items":[{"field_code":"diagnosis"}]}`, template)
+		if result.Status != GenerationStatusValid {
+			t.Fatalf("status = %q, want %q", result.Status, GenerationStatusValid)
+		}
+		if len(result.UnresolvedItems) != 0 {
+			t.Fatalf("malformed unresolved item must be skipped: %#v", result.UnresolvedItems)
+		}
+		if !hasGenerationIssue(result.Issues, func(issue GenerationIssue) bool { return strings.Contains(issue.Message, "缺少 reason") }) {
+			t.Fatalf("expected unresolved reason warning, got %#v", result.Issues)
+		}
+	})
+
+	t.Run("empty response creates failed placeholder with all template fields", func(t *testing.T) {
+		result := parseAndValidateEMRResult("   ", template)
+		if result.Status != GenerationStatusFailed {
+			t.Fatalf("status = %q, want %q", result.Status, GenerationStatusFailed)
+		}
+		if result.FailureReason == "" {
+			t.Fatal("failed result must carry failure reason")
+		}
+		if _, ok := result.WorkingContent["chief_complaint"]; !ok {
+			t.Fatalf("placeholder must contain chief_complaint: %#v", result.WorkingContent)
+		}
+		if _, ok := result.WorkingContent["diagnosis"]; !ok {
+			t.Fatalf("placeholder must contain diagnosis: %#v", result.WorkingContent)
+		}
+		if !hasGenerationIssue(result.Issues, func(issue GenerationIssue) bool { return issue.Type == GenerationIssueUnparseable }) {
+			t.Fatalf("expected unparseable issue, got %#v", result.Issues)
+		}
+	})
+
+	t.Run("non JSON response creates failed placeholder", func(t *testing.T) {
+		result := parseAndValidateEMRResult("医生：您好，今天感觉怎么样？", template)
+		if result.Status != GenerationStatusFailed {
+			t.Fatalf("status = %q, want %q", result.Status, GenerationStatusFailed)
+		}
+		if !strings.Contains(result.FailureReason, "不是合法 JSON") {
+			t.Fatalf("failure reason = %q", result.FailureReason)
+		}
+		if len(result.WorkingContent) != len(template.Sections) {
+			t.Fatalf("placeholder fields = %d, want %d", len(result.WorkingContent), len(template.Sections))
+		}
+	})
+
+	t.Run("JSON with trailing text is salvaged", func(t *testing.T) {
+		result := parseAndValidateEMRResult(`{"working_content":{"chief_complaint":"咳嗽","diagnosis":{"diagnosis_name":"咳嗽","icd10_code":"","basis":""}},"unresolved_items":[]} 以上是结果`, template)
+		if result.Status != GenerationStatusValid {
+			t.Fatalf("status = %q, want %q; issues=%#v", result.Status, GenerationStatusValid, result.Issues)
+		}
+		if result.WorkingContent["chief_complaint"] != "咳嗽" {
+			t.Fatalf("extracted content = %#v", result.WorkingContent)
+		}
+	})
+
+	t.Run("empty working_content is generation failure", func(t *testing.T) {
+		result := parseAndValidateEMRResult(`{"working_content":{},"unresolved_items":[]}`, template)
+		if result.Status != GenerationStatusFailed {
+			t.Fatalf("status = %q, want %q", result.Status, GenerationStatusFailed)
+		}
+	})
+
+	t.Run("missing working_content is generation failure", func(t *testing.T) {
+		result := parseAndValidateEMRResult(`{"unresolved_items":[]}`, template)
+		if result.Status != GenerationStatusFailed {
+			t.Fatalf("status = %q, want %q", result.Status, GenerationStatusFailed)
 		}
 	})
 
 	t.Run("preserves structured physical exam object", func(t *testing.T) {
-		template := &emrtemplate.PublishedVersionDetail{Sections: []*emrtemplate.Section{
+		examTemplate := &emrtemplate.PublishedVersionDetail{Sections: []*emrtemplate.Section{
 			{Code: "physical_exam", InputType: "结构化内容", Structure: map[string]any{"vitals": []any{"temperature"}, "metrics": []any{"height"}}},
 		}}
-		content, _, err := parseAndValidateEMRResult(`{"working_content":{"physical_exam":{"temperature":"45","height":"160","text":"脉象提示气虚"}},"unresolved_items":[]}`, template)
-		if err != nil {
-			t.Fatalf("parse structured result: %v", err)
+		result := parseAndValidateEMRResult(`{"working_content":{"physical_exam":{"temperature":"45","height":"160","text":"脉象提示气虚"}},"unresolved_items":[]}`, examTemplate)
+		if result.Status != GenerationStatusValid {
+			t.Fatalf("status = %q; issues=%#v", result.Status, result.Issues)
 		}
-		value, ok := content["physical_exam"].(map[string]any)
+		value, ok := result.WorkingContent["physical_exam"].(map[string]any)
 		if !ok || value["temperature"] != "45" || value["height"] != "160" || value["text"] != "脉象提示气虚" {
-			t.Fatalf("unexpected structured physical exam: %#v", content["physical_exam"])
+			t.Fatalf("unexpected structured physical exam: %#v", result.WorkingContent["physical_exam"])
 		}
 	})
 
-	t.Run("rejects unknown structured subfield", func(t *testing.T) {
-		template := &emrtemplate.PublishedVersionDetail{Sections: []*emrtemplate.Section{
+	t.Run("unknown structured subfield is skipped with warning", func(t *testing.T) {
+		examTemplate := &emrtemplate.PublishedVersionDetail{Sections: []*emrtemplate.Section{
 			{Code: "physical_exam", InputType: "结构化内容", Structure: map[string]any{"vitals": []any{"temperature"}}},
 		}}
-		_, _, err := parseAndValidateEMRResult(`{"working_content":{"physical_exam":{"temperature":"36.5","unknown":"x"}},"unresolved_items":[]}`, template)
-		if err == nil || !strings.Contains(err.Error(), "未定义子字段") {
-			t.Fatalf("expected unknown structured field error, got %v", err)
+		result := parseAndValidateEMRResult(`{"working_content":{"physical_exam":{"temperature":"36.5","unknown":"x"}},"unresolved_items":[]}`, examTemplate)
+		if result.Status != GenerationStatusValid {
+			t.Fatalf("status = %q, want %q", result.Status, GenerationStatusValid)
+		}
+		value := result.WorkingContent["physical_exam"].(map[string]any)
+		if value["temperature"] != "36.5" {
+			t.Fatalf("valid subfield must be kept: %#v", value)
+		}
+		if _, ok := value["unknown"]; ok {
+			t.Fatalf("unknown subfield must be dropped: %#v", value)
+		}
+		if !hasGenerationIssue(result.Issues, func(issue GenerationIssue) bool { return strings.Contains(issue.Message, "未定义子字段") }) {
+			t.Fatalf("expected unknown subfield issue, got %#v", result.Issues)
 		}
 	})
 
 	t.Run("flattens grouped structured physical exam object", func(t *testing.T) {
-		template := &emrtemplate.PublishedVersionDetail{Sections: []*emrtemplate.Section{
+		examTemplate := &emrtemplate.PublishedVersionDetail{Sections: []*emrtemplate.Section{
 			{Code: "physical_exam", InputType: "结构化内容", Structure: map[string]any{
 				"vitals":     []any{"temperature", "blood_pressure"},
 				"metrics":    []any{"height", "weight", "bmi"},
 				"text_items": []any{"general_exam", "positive_findings"},
 			}},
 		}}
-		content, _, err := parseAndValidateEMRResult(`{"working_content":{"physical_exam":{"vitals":{"temperature":"36.5","blood_pressure":"120/80"},"metrics":{"height":"170"},"text_items":{"general_exam":"精神可"}}},"unresolved_items":[]}`, template)
-		if err != nil {
-			t.Fatalf("parse grouped structured result: %v", err)
+		result := parseAndValidateEMRResult(`{"working_content":{"physical_exam":{"vitals":{"temperature":"36.5","blood_pressure":"120/80"},"metrics":{"height":"170"},"text_items":{"general_exam":"精神可"}}},"unresolved_items":[]}`, examTemplate)
+		if result.Status != GenerationStatusValid {
+			t.Fatalf("status = %q; issues=%#v", result.Status, result.Issues)
 		}
-		value, ok := content["physical_exam"].(map[string]any)
+		value, ok := result.WorkingContent["physical_exam"].(map[string]any)
 		if !ok || value["temperature"] != "36.5" || value["blood_pressure"] != "120/80" || value["height"] != "170" || value["general_exam"] != "精神可" {
-			t.Fatalf("unexpected flattened physical exam: %#v", content["physical_exam"])
+			t.Fatalf("unexpected flattened physical exam: %#v", result.WorkingContent["physical_exam"])
 		}
 	})
 
 	t.Run("accepts empty physical exam groups as empty objects", func(t *testing.T) {
-		template := &emrtemplate.PublishedVersionDetail{Sections: []*emrtemplate.Section{
+		examTemplate := &emrtemplate.PublishedVersionDetail{Sections: []*emrtemplate.Section{
 			{Code: "physical_exam", InputType: "结构化内容", Structure: map[string]any{
 				"vitals": []any{"temperature"}, "metrics": []any{"height"}, "text_items": []any{"general_exam"},
 			}},
 		}}
-		content, _, err := parseAndValidateEMRResult(`{"working_content":{"physical_exam":{"vitals":"","metrics":"","text_items":""}},"unresolved_items":[]}`, template)
-		if err != nil {
-			t.Fatalf("parse empty structured groups: %v", err)
+		result := parseAndValidateEMRResult(`{"working_content":{"physical_exam":{"vitals":"","metrics":"","text_items":""}},"unresolved_items":[]}`, examTemplate)
+		if result.Status != GenerationStatusValid {
+			t.Fatalf("status = %q; issues=%#v", result.Status, result.Issues)
 		}
-		value := content["physical_exam"].(map[string]any)
+		value := result.WorkingContent["physical_exam"].(map[string]any)
 		if len(value) != 0 {
 			t.Fatalf("empty groups must not introduce observations: %#v", value)
 		}
 	})
 
-	t.Run("rejects populated malformed physical exam group", func(t *testing.T) {
-		template := &emrtemplate.PublishedVersionDetail{Sections: []*emrtemplate.Section{
+	t.Run("malformed populated physical exam group is skipped with warning", func(t *testing.T) {
+		examTemplate := &emrtemplate.PublishedVersionDetail{Sections: []*emrtemplate.Section{
 			{Code: "physical_exam", InputType: "结构化内容", Structure: map[string]any{"metrics": []any{"height"}}},
 		}}
-		_, _, err := parseAndValidateEMRResult(`{"working_content":{"physical_exam":{"metrics":"170"}},"unresolved_items":[]}`, template)
-		if err == nil {
-			t.Fatal("populated malformed group must not be silently discarded")
+		result := parseAndValidateEMRResult(`{"working_content":{"physical_exam":{"metrics":"170"}},"unresolved_items":[]}`, examTemplate)
+		if result.Status != GenerationStatusValid {
+			t.Fatalf("status = %q, want %q", result.Status, GenerationStatusValid)
+		}
+		if len(result.WorkingContent["physical_exam"].(map[string]any)) != 0 {
+			t.Fatalf("malformed group must be ignored: %#v", result.WorkingContent["physical_exam"])
+		}
+		if !hasGenerationIssue(result.Issues, func(issue GenerationIssue) bool {
+			return strings.Contains(issue.Message, "必须是对象或对象数组")
+		}) {
+			t.Fatalf("expected malformed group issue, got %#v", result.Issues)
 		}
 	})
+
+	t.Run("inline template missing field keeps template default sentence", func(t *testing.T) {
+		inlineTemplate := &emrtemplate.PublishedVersionDetail{Sections: []*emrtemplate.Section{
+			{Code: "surgery_injury_site", Name: "受伤/发病部位", InputType: "固定句式", Structure: map[string]any{"template": "受伤/发病部位（　）"}},
+		}}
+		result := parseAndValidateEMRResult(`{"working_content":{},"unresolved_items":[]}`, inlineTemplate)
+		if result.Status != GenerationStatusFailed {
+			// empty working_content is a failed generation; use a present other field to test inline default
+			t.Fatalf("unexpected status %q", result.Status)
+		}
+		inlineTemplate2 := &emrtemplate.PublishedVersionDetail{Sections: []*emrtemplate.Section{
+			{Code: "chief_complaint", Name: "主诉", IsRequired: true},
+			{Code: "surgery_injury_site", Name: "受伤/发病部位", InputType: "固定句式", Structure: map[string]any{"template": "受伤/发病部位（　）"}},
+		}}
+		result = parseAndValidateEMRResult(`{"working_content":{"chief_complaint":"咳嗽"},"unresolved_items":[]}`, inlineTemplate2)
+		if result.Status != GenerationStatusIncomplete {
+			t.Fatalf("status = %q, want %q", result.Status, GenerationStatusIncomplete)
+		}
+		if result.WorkingContent["surgery_injury_site"] != "受伤/发病部位　" {
+			t.Fatalf("inline default = %#v", result.WorkingContent["surgery_injury_site"])
+		}
+	})
+
+	t.Run("required present but empty is marked incomplete", func(t *testing.T) {
+		result := parseAndValidateEMRResult(`{"working_content":{"chief_complaint":"","diagnosis":{"diagnosis_name":"","icd10_code":"","basis":""}},"unresolved_items":[]}`, template)
+		if result.Status != GenerationStatusIncomplete {
+			t.Fatalf("status = %q, want %q", result.Status, GenerationStatusIncomplete)
+		}
+		if !hasGenerationIssue(result.Issues, func(issue GenerationIssue) bool {
+			return issue.FieldCode == "chief_complaint" && issue.Type == GenerationIssueEmptyRequired
+		}) {
+			t.Fatalf("expected empty required issue, got %#v", result.Issues)
+		}
+	})
+}
+
+func hasGenerationIssue(issues []GenerationIssue, match func(GenerationIssue) bool) bool {
+	for _, issue := range issues {
+		if match(issue) {
+			return true
+		}
+	}
+	return false
 }
 
 func TestRenderPromptUsesGenerationRequirementsOnly(t *testing.T) {

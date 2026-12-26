@@ -284,41 +284,89 @@ func (h *InternalHandler) GenerateDirect(ctx context.Context, payload EmrWorkerR
 	if err != nil {
 		return nil, err
 	}
-	config, err := h.loadModelConfig(ctx, payload.TenantID)
-	if err != nil {
-		return nil, err
-	}
-	llmRequest := buildEMRLLMRequest(payload, requestID, prepared, config)
-	llmResponse, _, _, err := h.callLLM(ctx, llmRequest)
-	if err != nil {
-		return nil, err
-	}
-	if llmResponse == nil {
-		return nil, fmt.Errorf("LLM 网关返回为空")
-	}
-	workingContent, unresolvedItems, err := parseAndValidateEMRResult(llmResponse.Content, prepared.Template)
-	if err != nil {
-		return nil, err
-	}
+	draft := h.generateDraft(ctx, payload, requestID, prepared)
 	startedAt := h.resolveRecordedAt(ctx, payload)
 	if startedAt.IsZero() {
 		log.Printf("emr generation: recorded_at 无法解析，回退当前时间 tenant=%d recording=%d", payload.TenantID, payload.RecordingID)
 		startedAt = time.Now()
 	}
-	outcome, err := h.saveGeneratedWorkingDraft(ctx, payload, requestID, prepared, config, llmResponse, workingContent, unresolvedItems, startedAt)
+	// 先落库再扣量：模型调用/解析失败也会保存占位病历，写库失败则不扣。
+	outcome, err := h.saveAndChargeGeneratedDraft(ctx, payload, requestID, prepared, draft.Config, draft.LLMResponse, draft.Result, startedAt)
 	if err != nil {
 		return nil, err
 	}
-	// 草稿已成功落库：扣 record + hour（失败只告警，不影响本次生成结果）。
-	h.chargeGeneratedDraft(ctx, payload, outcome.Record)
-	if err := h.appendGeneratedProcessRecord(ctx, payload, requestID, outcome, llmResponse); err != nil {
+	if err := h.appendGeneratedProcessRecord(ctx, payload, requestID, outcome, draft.LLMResponse, draft.Result); err != nil {
 		return nil, err
 	}
 	return map[string]any{
 		"code": "EMR_GENERATED", "status": "generated", "request_id": requestID,
-		"record_id": outcome.Record.ID, "working_content": workingContent,
-		"unresolved_items": unresolvedItems,
+		"record_id": outcome.Record.ID, "working_content": draft.Result.WorkingContent,
+		"unresolved_items":          draft.Result.UnresolvedItems,
+		"generation_status":         draft.Result.Status,
+		"generation_issues":         draft.Result.Issues,
+		"generation_failure_reason": draft.Result.FailureReason,
 	}, nil
+}
+
+// draftGenerationOutcome 汇总一次「读模型配置 → 调网关 → 解析校验」的结果。
+// 任何一步失败都转成可落库的 emrGenerationResult（生成失败占位），不再向外返回 error。
+type draftGenerationOutcome struct {
+	Config       *emrModelConfig
+	LLMResponse  *llmgateway.TextInferenceResponse
+	RequestJSON  string
+	ResponseJSON string
+	LLMStatus    string
+	Result       *emrGenerationResult
+}
+
+func (h *InternalHandler) generateDraft(ctx context.Context, payload EmrWorkerRequest, requestID string, prepared *preparedPrompt) *draftGenerationOutcome {
+	outcome := &draftGenerationOutcome{LLMStatus: "succeeded"}
+	config, err := h.loadModelConfig(ctx, payload.TenantID)
+	if err != nil {
+		outcome.LLMStatus = "failed"
+		outcome.Result = generationFailureResult(prepared.Template, fmt.Sprintf("加载电子病历模型配置失败：%v", err), GenerationIssueConfigFailed)
+		return outcome
+	}
+	outcome.Config = config
+	llmRequest := buildEMRLLMRequest(payload, requestID, prepared, config)
+	llmResponse, requestJSON, responseJSON, err := h.callLLM(ctx, llmRequest)
+	outcome.RequestJSON = requestJSON
+	outcome.ResponseJSON = responseJSON
+	if err != nil {
+		outcome.LLMStatus = "failed"
+		outcome.Result = generationFailureResult(prepared.Template, fmt.Sprintf("调用模型网关失败：%v", err), GenerationIssueLLMFailed)
+		return outcome
+	}
+	if llmResponse == nil {
+		outcome.LLMStatus = "failed"
+		outcome.Result = generationFailureResult(prepared.Template, "LLM 网关返回为空", GenerationIssueLLMFailed)
+		return outcome
+	}
+	outcome.LLMResponse = llmResponse
+	outcome.Result = parseAndValidateEMRResult(llmResponse.Content, prepared.Template)
+	return outcome
+}
+
+// saveAndChargeGeneratedDraft 保证「先落库，再扣量」：只有 SaveGeneratedWorkingDraft
+// 成功才调用 chargeGeneratedDraft；写库失败直接返回错误，不产生扣量。
+func (h *InternalHandler) saveAndChargeGeneratedDraft(
+	ctx context.Context,
+	payload EmrWorkerRequest,
+	requestID string,
+	prepared *preparedPrompt,
+	config *emrModelConfig,
+	llmResponse *llmgateway.TextInferenceResponse,
+	result *emrGenerationResult,
+	startedAt time.Time,
+) (*GeneratedWorkingDraftOutcome, error) {
+	outcome, err := h.saveGeneratedWorkingDraft(ctx, payload, requestID, prepared, config, llmResponse, result, startedAt)
+	if err != nil {
+		return nil, err
+	}
+	// 草稿已成功落库（合格 / 需补全 / 生成失败占位）→ 扣 1 人次 emr.visit。
+	// 幂等键 emr:record:<id>:draft 保证重复生成不会重复扣；失败只告警，不回滚。
+	h.chargeGeneratedDraft(ctx, payload, outcome.Record)
+	return outcome, nil
 }
 
 // NewInternalHandler 创建 Worker 正式生成 Handler。
@@ -406,83 +454,88 @@ func (h *InternalHandler) Generate(w http.ResponseWriter, r *http.Request) {
 	requestID := fmt.Sprintf("emr-%d", time.Now().UnixNano())
 	prepared, err := h.preparePrompt(r.Context(), payload)
 	if err != nil {
+		// 没有模板/员工/提示词时无法构造病历壳，仍按原错误返回；其余生成失败均落占位病历。
 		h.writeFailure(w, payload, err)
 		return
 	}
 
-	config, err := h.loadModelConfig(r.Context(), payload.TenantID)
-	if err != nil {
-		h.writeGenerationFailure(w, payload, requestID, prepared, nil, "", "", err)
-		return
-	}
-	llmRequest := buildEMRLLMRequest(payload, requestID, prepared, config)
-	llmResponse, requestJSON, responseJSON, err := h.callLLM(r.Context(), llmRequest)
-	if err != nil {
-		h.writeGenerationFailure(w, payload, requestID, prepared, config, requestJSON, responseJSON, err)
-		return
-	}
-	if llmResponse == nil {
-		err := fmt.Errorf("LLM 网关返回为空")
-		h.writeGenerationFailure(w, payload, requestID, prepared, config, requestJSON, responseJSON, err)
-		return
-	}
-	workingContent, unresolvedItems, err := parseAndValidateEMRResult(llmResponse.Content, prepared.Template)
-	if err != nil {
-		h.writeGenerationFailure(w, payload, requestID, prepared, config, requestJSON, responseJSON, err)
-		return
-	}
-
+	draft := h.generateDraft(r.Context(), payload, requestID, prepared)
 	startedAt := h.resolveRecordedAt(r.Context(), payload)
 	if startedAt.IsZero() {
 		log.Printf("emr generation: recorded_at 无法解析，回退当前时间 tenant=%d recording=%d", payload.TenantID, payload.RecordingID)
 		startedAt = time.Now()
 	}
-	writeOutcome, err := h.saveGeneratedWorkingDraft(r.Context(), payload, requestID, prepared, config, llmResponse, workingContent, unresolvedItems, startedAt)
+	// 先确保落库（合格 / 需补全 / 生成失败占位）再扣 1 人次；写库失败不扣。
+	writeOutcome, err := h.saveAndChargeGeneratedDraft(r.Context(), payload, requestID, prepared, draft.Config, draft.LLMResponse, draft.Result, startedAt)
 	if err != nil {
-		h.writeGenerationFailure(w, payload, requestID, prepared, config, requestJSON, responseJSON, err)
+		h.writeGenerationFailure(w, payload, requestID, prepared, draft.Config, draft.RequestJSON, draft.ResponseJSON, err)
 		return
 	}
-	// 草稿已成功落库：扣 record + hour（失败只告警，不影响本次生成结果）。
-	h.chargeGeneratedDraft(r.Context(), payload, writeOutcome.Record)
 	// 医生我与患者分析/沟通复盘（SEGUE）迁到听写病历产品侧生成：入队后由后台任务执行，
 	// 不阻塞 EMR 响应。任务本身不会再次扣量（emr.visit 已包含该分析）。
 	if h.pool != nil {
 		h.enqueueDoctorPatientAnalysisDetached(payload.TenantID, payload.RecordingID)
 	}
-	if err := h.appendGeneratedProcessRecord(r.Context(), payload, requestID, writeOutcome, llmResponse); err != nil {
-		h.writeGenerationFailure(w, payload, requestID, prepared, config, requestJSON, responseJSON, err)
+	if err := h.appendGeneratedProcessRecord(r.Context(), payload, requestID, writeOutcome, draft.LLMResponse, draft.Result); err != nil {
+		h.writeGenerationFailure(w, payload, requestID, prepared, draft.Config, draft.RequestJSON, draft.ResponseJSON, err)
 		return
 	}
 	if h.resultBinder != nil {
 		if err := h.resultBinder.BindWorkerResult(r.Context(), payload.TenantID, payload.RecordingID, payload.EncounterID, writeOutcome.Record.ID); err != nil {
-			h.writeGenerationFailure(w, payload, requestID, prepared, config, requestJSON, responseJSON, err)
+			h.writeGenerationFailure(w, payload, requestID, prepared, draft.Config, draft.RequestJSON, draft.ResponseJSON, err)
 			return
 		}
 	}
 
+	llmRequestID := ""
+	provider := ""
+	modelCode := ""
+	if draft.Config != nil {
+		provider = draft.Config.Provider
+		modelCode = draft.Config.ModelCode
+	}
+	if draft.LLMResponse != nil {
+		llmRequestID = draft.LLMResponse.RequestID
+		if strings.TrimSpace(draft.LLMResponse.Provider) != "" {
+			provider = draft.LLMResponse.Provider
+		}
+		if strings.TrimSpace(draft.LLMResponse.ModelCode) != "" {
+			modelCode = draft.LLMResponse.ModelCode
+		}
+	}
+	message := "病历工作稿已生成并写入 emr_records"
+	switch draft.Result.Status {
+	case GenerationStatusIncomplete:
+		message = "病历工作稿已保存，但存在需补全项，请医生查看问题清单"
+	case GenerationStatusFailed:
+		message = "病历生成失败，已保存可编辑的占位病历，请医生重新生成或补全"
+	}
 	response := map[string]any{
-		"code":             "EMR_GENERATED",
-		"status":           "generated",
-		"message":          "病历工作稿已生成并写入 emr_records",
-		"request_id":       requestID,
-		"tenant_id":        payload.TenantID,
-		"recording_id":     payload.RecordingID,
-		"encounter_id":     payload.EncounterID,
-		"employee_id":      payload.EmployeeID,
-		"customer_id":      payload.CustomerID,
-		"template_code":    prepared.Template.Version.TemplateCode,
-		"template_version": prepared.Template.Version.VersionNo,
-		"field_count":      len(prepared.Template.Sections),
-		"llm_status":       "succeeded",
-		"llm_request_id":   llmResponse.RequestID,
-		"provider":         llmResponse.Provider,
-		"model_code":       llmResponse.ModelCode,
-		"record_id":        writeOutcome.Record.ID,
-		"record_created":   writeOutcome.Created,
-		"before_status":    writeOutcome.BeforeStatus,
-		"after_status":     writeOutcome.AfterStatus,
-		"working_content":  workingContent,
-		"unresolved_items": unresolvedItems,
+		"code":                      "EMR_GENERATED",
+		"status":                    "generated",
+		"message":                   message,
+		"request_id":                requestID,
+		"tenant_id":                 payload.TenantID,
+		"recording_id":              payload.RecordingID,
+		"encounter_id":              payload.EncounterID,
+		"employee_id":               payload.EmployeeID,
+		"customer_id":               payload.CustomerID,
+		"template_code":             prepared.Template.Version.TemplateCode,
+		"template_version":          prepared.Template.Version.VersionNo,
+		"field_count":               len(prepared.Template.Sections),
+		"llm_status":                draft.LLMStatus,
+		"llm_request_id":            llmRequestID,
+		"provider":                  provider,
+		"model_code":                modelCode,
+		"record_id":                 writeOutcome.Record.ID,
+		"record_created":            writeOutcome.Created,
+		"before_status":             writeOutcome.BeforeStatus,
+		"after_status":              writeOutcome.AfterStatus,
+		"generation_status":         draft.Result.Status,
+		"generation_issues":         draft.Result.Issues,
+		"generation_failure_reason": draft.Result.FailureReason,
+		"working_content":           draft.Result.WorkingContent,
+		"unresolved_items":          draft.Result.UnresolvedItems,
 	}
 	logRequest := map[string]any{
 		"request":  payload,
@@ -512,19 +565,23 @@ func (h *InternalHandler) Generate(w http.ResponseWriter, r *http.Request) {
 			"visit_type":    prepared.Template.Version.VisitType,
 			"field_count":   len(prepared.Template.Sections),
 		},
-		"prompt_code":      "emr-working-draft-generation",
-		"system_prompt":    prepared.SystemPrompt,
-		"user_prompt":      prepared.UserPrompt,
-		"model_config":     config,
-		"gateway_request":  requestJSON,
-		"gateway_response": responseJSON,
-		"llm_response":     llmResponse,
-		"record_id":        writeOutcome.Record.ID,
-		"record_created":   writeOutcome.Created,
-		"before_status":    writeOutcome.BeforeStatus,
-		"after_status":     writeOutcome.AfterStatus,
-		"working_content":  workingContent,
-		"unresolved_items": unresolvedItems,
+		"prompt_code":               "emr-working-draft-generation",
+		"system_prompt":             prepared.SystemPrompt,
+		"user_prompt":               prepared.UserPrompt,
+		"model_config":              draft.Config,
+		"gateway_request":           draft.RequestJSON,
+		"gateway_response":          draft.ResponseJSON,
+		"llm_response":              draft.LLMResponse,
+		"llm_status":                draft.LLMStatus,
+		"generation_status":         draft.Result.Status,
+		"generation_issues":         draft.Result.Issues,
+		"generation_failure_reason": draft.Result.FailureReason,
+		"record_id":                 writeOutcome.Record.ID,
+		"record_created":            writeOutcome.Created,
+		"before_status":             writeOutcome.BeforeStatus,
+		"after_status":              writeOutcome.AfterStatus,
+		"working_content":           draft.Result.WorkingContent,
+		"unresolved_items":          draft.Result.UnresolvedItems,
 	}, nil); err != nil {
 		httputil.WriteInternalError(w, err.Error())
 		return
@@ -541,7 +598,7 @@ func (h *InternalHandler) Generate(w http.ResponseWriter, r *http.Request) {
 //
 // 署名：Codex
 // 时间：2026-09-13
-func (h *InternalHandler) appendGeneratedProcessRecord(ctx context.Context, req EmrWorkerRequest, requestID string, outcome *GeneratedWorkingDraftOutcome, response *llmgateway.TextInferenceResponse) error {
+func (h *InternalHandler) appendGeneratedProcessRecord(ctx context.Context, req EmrWorkerRequest, requestID string, outcome *GeneratedWorkingDraftOutcome, response *llmgateway.TextInferenceResponse, result *emrGenerationResult) error {
 	if h == nil || h.process == nil {
 		return nil
 	}
@@ -551,24 +608,58 @@ func (h *InternalHandler) appendGeneratedProcessRecord(ctx context.Context, req 
 	recordID := outcome.Record.ID
 	beforeStatus := outcome.BeforeStatus
 	afterStatus := outcome.AfterStatus
+	actionResult := "成功"
+	failureReason := ""
+	actionNote := ""
+	generationStatus := ""
+	issues := []GenerationIssue(nil)
+	if result != nil {
+		generationStatus = result.Status
+		issues = result.Issues
+		switch result.Status {
+		case GenerationStatusFailed:
+			actionResult = "失败"
+			failureReason = strings.TrimSpace(result.FailureReason)
+			if failureReason == "" {
+				failureReason = "AI 病历生成失败，已保存占位病历"
+			}
+			actionNote = "AI 生成失败，已保存可编辑占位病历"
+		case GenerationStatusIncomplete:
+			actionNote = "AI 生成结果需补全，已保存草稿"
+		}
+	}
+	outputInfo := map[string]any{
+		"request_id":                requestID,
+		"recording_id":              req.RecordingID,
+		"encounter_id":              req.EncounterID,
+		"record_created":            outcome.Created,
+		"operation":                 "emr_working_draft_generation",
+		"generation_status":         generationStatus,
+		"generation_issues":         issues,
+		"generation_failure_reason": failureReason,
+		"llm_status":                "succeeded",
+	}
+	if result != nil {
+		outputInfo["unresolved_count"] = len(result.UnresolvedItems)
+	}
+	if response != nil {
+		outputInfo["llm_request_id"] = response.RequestID
+		outputInfo["model_code"] = response.ModelCode
+	} else {
+		outputInfo["llm_status"] = "failed"
+	}
 	_, err := h.process.Append(ctx, emrprocess.AppendRequest{
-		TenantID:     req.TenantID,
-		RecordID:     &recordID,
-		ActionType:   "导入",
-		ActionResult: "成功",
-		ActorType:    "系统",
-		Source:       "系统任务",
-		BeforeStatus: stringPtrIfNotEmpty(beforeStatus),
-		AfterStatus:  stringPtrIfNotEmpty(afterStatus),
-		OutputInfo: map[string]any{
-			"request_id":     requestID,
-			"recording_id":   req.RecordingID,
-			"encounter_id":   req.EncounterID,
-			"record_created": outcome.Created,
-			"llm_request_id": response.RequestID,
-			"model_code":     response.ModelCode,
-			"operation":      "emr_working_draft_generation",
-		},
+		TenantID:      req.TenantID,
+		RecordID:      &recordID,
+		ActionType:    "导入",
+		ActionResult:  actionResult,
+		ActorType:     "系统",
+		Source:        "系统任务",
+		BeforeStatus:  stringPtrIfNotEmpty(beforeStatus),
+		AfterStatus:   stringPtrIfNotEmpty(afterStatus),
+		OutputInfo:    outputInfo,
+		FailureReason: failureReason,
+		ActionNote:    actionNote,
 	})
 	if err != nil {
 		return fmt.Errorf("append generated emr process record: %w", err)
@@ -590,12 +681,17 @@ func (h *InternalHandler) saveGeneratedWorkingDraft(
 	prepared *preparedPrompt,
 	config *emrModelConfig,
 	llmResponse *llmgateway.TextInferenceResponse,
-	workingContent map[string]any,
-	unresolvedItems []any,
+	result *emrGenerationResult,
 	startedAt time.Time,
 ) (*GeneratedWorkingDraftOutcome, error) {
 	if h == nil || h.pool == nil {
 		return nil, fmt.Errorf("database pool is not configured")
+	}
+	if result == nil {
+		result = generationFailureResult(prepared.Template, "生成结果为空，已保存占位病历", GenerationIssueUnparseable)
+	}
+	if result.WorkingContent == nil {
+		result.WorkingContent = placeholderGenerationContent(prepared.Template)
 	}
 	visitType := prepared.Template.Version.VisitType
 	if visitType == "通用" {
@@ -609,10 +705,14 @@ func (h *InternalHandler) saveGeneratedWorkingDraft(
 		"prompt_code":        "emr-working-draft-generation",
 		"template_code":      prepared.Template.Version.TemplateCode,
 		"template_version":   prepared.Template.Version.VersionNo,
-		"model_provider":     config.Provider,
-		"model_code":         config.ModelCode,
-		"llm_request_id":     llmResponse.RequestID,
-		"unresolved_items":   unresolvedItems,
+		"unresolved_items":   result.UnresolvedItems,
+	}
+	if config != nil {
+		sourceReferences["model_provider"] = config.Provider
+		sourceReferences["model_code"] = config.ModelCode
+	}
+	if llmResponse != nil {
+		sourceReferences["llm_request_id"] = llmResponse.RequestID
 	}
 	encounterContext := map[string]any{
 		"tenant_id":               req.TenantID,
@@ -632,18 +732,21 @@ func (h *InternalHandler) saveGeneratedWorkingDraft(
 		patientSnapshot["name"] = req.CustomerName
 	}
 	return h.recordStore.SaveGeneratedWorkingDraft(ctx, req.TenantID, GeneratedWorkingDraftRequest{
-		EncounterID:      req.EncounterID,
-		CustomerID:       int64PtrIfPositive(req.CustomerID),
-		PatientSnapshot:  patientSnapshot,
-		TemplateID:       prepared.Template.Version.ID,
-		DocumentType:     prepared.Template.Version.DocumentType,
-		VisitType:        visitType,
-		DoctorID:         req.EmployeeID,
-		StartedAt:        startedAt,
-		EncounterContext: encounterContext,
-		SourceReferences: sourceReferences,
-		Content:          workingContent,
-		CreatedBy:        req.EmployeeID,
+		EncounterID:             req.EncounterID,
+		CustomerID:              int64PtrIfPositive(req.CustomerID),
+		PatientSnapshot:         patientSnapshot,
+		TemplateID:              prepared.Template.Version.ID,
+		DocumentType:            prepared.Template.Version.DocumentType,
+		VisitType:               visitType,
+		DoctorID:                req.EmployeeID,
+		StartedAt:               startedAt,
+		EncounterContext:        encounterContext,
+		SourceReferences:        sourceReferences,
+		Content:                 result.WorkingContent,
+		GenerationStatus:        result.Status,
+		GenerationIssues:        result.Issues,
+		GenerationFailureReason: result.FailureReason,
+		CreatedBy:               req.EmployeeID,
 	})
 }
 
@@ -835,94 +938,6 @@ func (h *InternalHandler) callLLM(ctx context.Context, request llmgateway.TextIn
 	}
 	response, requestBody, responseBody, err := h.llm.TextInferenceWithRaw(ctx, request)
 	return response, string(requestBody), string(responseBody), err
-}
-
-func parseAndValidateEMRResult(raw string, template *emrtemplate.PublishedVersionDetail) (map[string]any, []any, error) {
-	trimmed := strings.TrimSpace(raw)
-	if strings.HasPrefix(trimmed, "```") {
-		lines := strings.Split(trimmed, "\n")
-		if len(lines) >= 2 {
-			lines = lines[1:]
-			if strings.HasPrefix(strings.TrimSpace(lines[len(lines)-1]), "```") {
-				lines = lines[:len(lines)-1]
-			}
-			trimmed = strings.TrimSpace(strings.Join(lines, "\n"))
-		}
-	}
-	if trimmed == "" {
-		return nil, nil, fmt.Errorf("LLM 返回内容为空")
-	}
-	var envelope struct {
-		WorkingContent  map[string]any  `json:"working_content"`
-		UnresolvedItems json.RawMessage `json:"unresolved_items"`
-	}
-	decoder := json.NewDecoder(strings.NewReader(trimmed))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&envelope); err != nil {
-		return nil, nil, fmt.Errorf("解析病历生成结果失败：%w", err)
-	}
-	if envelope.WorkingContent == nil {
-		return nil, nil, fmt.Errorf("病历生成结果缺少 working_content")
-	}
-	if len(envelope.UnresolvedItems) == 0 || string(envelope.UnresolvedItems) == "null" {
-		return nil, nil, fmt.Errorf("病历生成结果缺少 unresolved_items")
-	}
-	var unresolvedItems []struct {
-		FieldCode string `json:"field_code"`
-		Reason    string `json:"reason"`
-	}
-	if err := json.Unmarshal(envelope.UnresolvedItems, &unresolvedItems); err != nil {
-		return nil, nil, fmt.Errorf("unresolved_items 必须是对象数组：%w", err)
-	}
-	allowed := make(map[string]struct{}, len(template.Sections))
-	for _, section := range template.Sections {
-		allowed[section.Code] = struct{}{}
-		if _, ok := envelope.WorkingContent[section.Code]; !ok {
-			return nil, nil, fmt.Errorf("病历生成结果缺少模板栏位：%s", section.Code)
-		}
-	}
-	for code := range envelope.WorkingContent {
-		if _, ok := allowed[code]; !ok {
-			return nil, nil, fmt.Errorf("病历生成结果包含模板之外的栏位：%s", code)
-		}
-	}
-	normalizedContent := make(map[string]any, len(template.Sections))
-	for _, section := range template.Sections {
-		if section.Code == "diagnosis" || section.Code == "tcm_diagnosis" {
-			value := envelope.WorkingContent[section.Code]
-			if err := emrdiagnosis.ValidateField(section.Code, value); err != nil {
-				return nil, nil, err
-			}
-			normalizedContent[section.Code] = value
-		} else if template, ok := inlineTemplateOf(section); ok {
-			normalizedContent[section.Code] = normalizeInlineTemplateValue(envelope.WorkingContent[section.Code], template)
-		} else if sectionUsesStructuredContent(section) {
-			value, err := validateAndNormalizeSectionValue(envelope.WorkingContent[section.Code], section)
-			if err != nil {
-				return nil, nil, fmt.Errorf("栏位 %s 结构化内容无效：%w", section.Code, err)
-			}
-			normalizedContent[section.Code] = value
-		} else {
-			normalizedContent[section.Code] = formatEMRContentValue(envelope.WorkingContent[section.Code])
-		}
-	}
-	unresolvedOutput := make([]any, len(unresolvedItems))
-	for index, item := range unresolvedItems {
-		if strings.TrimSpace(item.FieldCode) == "" {
-			return nil, nil, fmt.Errorf("unresolved_items[%d] 缺少 field_code", index)
-		}
-		if _, ok := allowed[item.FieldCode]; !ok {
-			return nil, nil, fmt.Errorf("unresolved_items[%d] 包含模板之外的栏位：%s", index, item.FieldCode)
-		}
-		if strings.TrimSpace(item.Reason) == "" {
-			return nil, nil, fmt.Errorf("unresolved_items[%d] 缺少 reason", index)
-		}
-		unresolvedOutput[index] = map[string]any{
-			"field_code": item.FieldCode,
-			"reason":     item.Reason,
-		}
-	}
-	return normalizedContent, unresolvedOutput, nil
 }
 
 func sectionUsesStructuredContent(section *emrtemplate.Section) bool {
@@ -1338,40 +1353,28 @@ func (h *InternalHandler) RunRegeneration(ctx context.Context, payload EmrWorker
 	if err != nil {
 		return nil, err
 	}
-	config, err := h.loadModelConfig(ctx, payload.TenantID)
+	draft := h.generateDraft(ctx, payload, requestID, prepared)
+	writeOutcome, err := h.saveAndChargeGeneratedDraft(ctx, payload, requestID, prepared, draft.Config, draft.LLMResponse, draft.Result, parseRecordedAt(payload.RecordedAt))
 	if err != nil {
 		return nil, err
 	}
-	llmResponse, _, _, err := h.callLLM(ctx, buildEMRLLMRequest(payload, requestID, prepared, config))
-	if err != nil {
-		return nil, err
-	}
-	if llmResponse == nil {
-		return nil, fmt.Errorf("LLM 网关返回为空")
-	}
-	workingContent, unresolvedItems, err := parseAndValidateEMRResult(llmResponse.Content, prepared.Template)
-	if err != nil {
-		return nil, err
-	}
-	writeOutcome, err := h.saveGeneratedWorkingDraft(ctx, payload, requestID, prepared, config, llmResponse, workingContent, unresolvedItems, parseRecordedAt(payload.RecordedAt))
-	if err != nil {
-		return nil, err
-	}
-	h.chargeGeneratedDraft(ctx, payload, writeOutcome.Record)
-	if err := h.appendGeneratedProcessRecord(ctx, payload, requestID, writeOutcome, llmResponse); err != nil {
+	if err := h.appendGeneratedProcessRecord(ctx, payload, requestID, writeOutcome, draft.LLMResponse, draft.Result); err != nil {
 		return nil, err
 	}
 	if h.resultBinder != nil {
 		_ = h.resultBinder.BindWorkerResult(ctx, payload.TenantID, payload.RecordingID, payload.EncounterID, writeOutcome.Record.ID)
 	}
 	return map[string]any{
-		"code":             "EMR_GENERATED",
-		"status":           "generated",
-		"message":          "病历已按指定就诊类型重新生成",
-		"record_id":        writeOutcome.Record.ID,
-		"template_code":    prepared.Template.Version.TemplateCode,
-		"working_content":  workingContent,
-		"unresolved_items": unresolvedItems,
+		"code":                      "EMR_GENERATED",
+		"status":                    "generated",
+		"message":                   "病历已按指定就诊类型重新生成",
+		"record_id":                 writeOutcome.Record.ID,
+		"template_code":             prepared.Template.Version.TemplateCode,
+		"working_content":           draft.Result.WorkingContent,
+		"unresolved_items":          draft.Result.UnresolvedItems,
+		"generation_status":         draft.Result.Status,
+		"generation_issues":         draft.Result.Issues,
+		"generation_failure_reason": draft.Result.FailureReason,
 	}, nil
 }
 
@@ -1614,16 +1617,31 @@ func (h *InternalHandler) appendBetaLog(entry map[string]any, callErr error) err
 	if err := os.MkdirAll(filepath.Dir(h.betaLogPath), 0o755); err != nil {
 		return fmt.Errorf("create emr beta log directory: %w", err)
 	}
-	if err := os.WriteFile(h.betaLogPath, []byte(record), 0o644); err != nil {
+	if err := appendLogRecord(h.betaLogPath, record); err != nil {
 		return fmt.Errorf("write emr beta log: %w", err)
 	}
 	return nil
 }
 
-// appendDebugLog 将最近一次请求和对应返回覆盖写入同一个文本文件。
+// appendLogRecord 以 O_APPEND 追加写入，避免后一条请求覆盖前一条。
+// 日志体量由部署侧 logrotate/目录清理兜底；这里保持文件名稳定，便于运维 tail。
+func appendLogRecord(path, record string) error {
+	file, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	if _, err := file.WriteString(record); err != nil {
+		return err
+	}
+	return nil
+}
+
+// appendDebugLog 将每次请求和对应返回追加写入同一个文本文件。
 //
-// 使用互斥锁避免多个 Worker 请求同时到达时交错写入。日志目录不存在
-// 时自动创建；除此之外不执行数据库写入或任何业务动作。
+// 历史实现用 os.WriteFile 覆盖写，后一条会冲掉前一条；改为 O_APPEND 追加，
+// 完整保留每次生成（尤其是失败时的缺失/非法栏位清单）。使用互斥锁避免多个
+// Worker 请求同时到达时交错写入。日志目录不存在时自动创建。
 //
 // 署名：Codex
 // 时间：2026-09-12
@@ -1651,7 +1669,7 @@ func (h *InternalHandler) appendDebugLog(request, response map[string]any) error
 	if err := os.MkdirAll(filepath.Dir(h.logPath), 0o755); err != nil {
 		return fmt.Errorf("create emr debug log directory: %w", err)
 	}
-	if err := os.WriteFile(h.logPath, []byte(entry), 0o644); err != nil {
+	if err := appendLogRecord(h.logPath, entry); err != nil {
 		return fmt.Errorf("write emr debug log: %w", err)
 	}
 	return nil

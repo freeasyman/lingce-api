@@ -51,6 +51,12 @@ type Record struct {
 	QualityStatus       string     `json:"quality_status,omitempty"`
 	QualityStatusReason string     `json:"quality_status_reason,omitempty"`
 	QualityStatusAt     *time.Time `json:"quality_status_at,omitempty"`
+	// GenerationStatus 是最近一次 AI 生成结果：合格 / 需补全 / 生成失败。
+	// 与 status（草稿/需补全/已完成…）分开：status 描述流转阶段，本字段只描述生成质量。
+	GenerationStatus        string            `json:"generation_status,omitempty"`
+	GenerationIssues        []GenerationIssue `json:"generation_issues,omitempty"`
+	GenerationFailureReason string            `json:"generation_failure_reason,omitempty"`
+	GenerationStatusAt      *time.Time        `json:"generation_status_at,omitempty"`
 	// RelatedOrders 仅详情接口填充：按 encounter 聚合 HIS 处方/检验/检查/治疗/收费/文书（只读）。
 	RelatedOrders *RelatedOrders `json:"related_orders,omitempty"`
 }
@@ -143,7 +149,12 @@ type GeneratedWorkingDraftRequest struct {
 	EncounterContext map[string]any
 	SourceReferences map[string]any
 	Content          map[string]any
-	CreatedBy        int64
+	// GenerationStatus/Issues/FailureReason 记录本次 AI 生成的分级校验结果；
+	// 空状态表示调用方不是 AI 生成链路。
+	GenerationStatus        string
+	GenerationIssues        []GenerationIssue
+	GenerationFailureReason string
+	CreatedBy               int64
 }
 
 type GeneratedWorkingDraftOutcome struct {

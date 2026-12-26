@@ -38,6 +38,7 @@ const recordColumns = `
 	COALESCE(r.updated_at, r.created_at), r.updated_at,
 	COALESCE(r.current_score_status, '未评分'), r.current_total_score, COALESCE(r.current_grade, ''), COALESCE(r.current_score_version, ''), r.current_quality_run_id,
 	COALESCE(r.quality_status, ''), COALESCE(r.quality_status_reason, ''), r.quality_status_at,
+	COALESCE(r.generation_status, ''), COALESCE(r.generation_issues_json, '[]'::jsonb), COALESCE(r.generation_failure_reason, ''), r.generation_status_at,
 	COALESCE((SELECT rec.duration FROM recordings rec WHERE rec.id = NULLIF(r.source_references_json->>'recording_id','')::bigint), 0)::int`
 
 // recordListColumns 供「列表」使用：只回列表界面上真正会渲染的字段。
@@ -78,11 +79,12 @@ const recordListColumns = `
 	COALESCE(r.updated_at, r.created_at), r.updated_at,
 	COALESCE(r.current_score_status, '未评分'), r.current_total_score, COALESCE(r.current_grade, ''), COALESCE(r.current_score_version, ''), r.current_quality_run_id,
 	COALESCE(r.quality_status, ''), COALESCE(r.quality_status_reason, ''), r.quality_status_at,
+	COALESCE(r.generation_status, ''), COALESCE(r.generation_issues_json, '[]'::jsonb), COALESCE(r.generation_failure_reason, ''), r.generation_status_at,
 	COALESCE((SELECT rec.duration FROM recordings rec WHERE rec.id = NULLIF(r.source_references_json->>'recording_id','')::bigint), 0)::int`
 
 func scanRecord(row pgx.Row) (*Record, error) {
 	item := &Record{}
-	var patient, encounterContext, sourceReferences, content []byte
+	var patient, encounterContext, sourceReferences, content, generationIssues []byte
 	err := row.Scan(
 		&item.ID, &item.TenantID, &item.EncounterID, &item.PatientID, &patient,
 		&item.TemplateVersionID, &item.DocumentType, &item.VisitType, &item.DepartmentID, &item.DoctorID,
@@ -92,6 +94,7 @@ func scanRecord(row pgx.Row) (*Record, error) {
 		&item.SubmittedAt, &item.ArchivedAt, &item.VoidedAt, &item.CreatedBy, &item.CreatedAt,
 		&item.LastSavedAt, &item.UpdatedAt, &item.CurrentScoreStatus, &item.CurrentTotalScore, &item.CurrentGrade, &item.CurrentScoreVersion, &item.CurrentQualityRunID,
 		&item.QualityStatus, &item.QualityStatusReason, &item.QualityStatusAt,
+		&item.GenerationStatus, &generationIssues, &item.GenerationFailureReason, &item.GenerationStatusAt,
 		&item.RecordingDurationSeconds,
 	)
 	if err != nil {
@@ -102,6 +105,7 @@ func scanRecord(row pgx.Row) (*Record, error) {
 	item.SourceReferences = decodeObject(sourceReferences)
 	item.WorkingContent = decodeObject(content)
 	item.WorkingDigest = digest(item.WorkingContent)
+	item.GenerationIssues = decodeGenerationIssues(generationIssues)
 	return item, nil
 }
 
@@ -688,6 +692,21 @@ func (s *Store) SaveGeneratedWorkingDraft(ctx context.Context, tenantID int64, r
 	encounterContext := encodeObject(req.EncounterContext)
 	sourceReferences := encodeObject(req.SourceReferences)
 	content := encodeObject(req.Content)
+	generationStatus := strings.TrimSpace(req.GenerationStatus)
+	issuesRaw, err := json.Marshal(req.GenerationIssues)
+	if err != nil {
+		return nil, fmt.Errorf("marshal generation issues: %w", err)
+	}
+	if req.GenerationIssues == nil {
+		issuesRaw = []byte("[]")
+	}
+	// 生成结果不合格或失败时，流水状态同步标记为「需补全」：与
+	// generation_status 一起让列表/详情都能看到；二者仍分开维护。
+	insertStatus := "草稿"
+	if generationStatus == GenerationStatusIncomplete || generationStatus == GenerationStatusFailed {
+		insertStatus = "需补全"
+	}
+
 	var templateCode string
 	if err := s.pool.QueryRow(ctx, `SELECT code FROM emr_templates WHERE id=$1 AND tenant_id IN (0,$2)`, req.TemplateID, tenantID).Scan(&templateCode); err != nil {
 		return nil, fmt.Errorf("load generated emr template: %w", err)
@@ -704,25 +723,30 @@ func (s *Store) SaveGeneratedWorkingDraft(ctx context.Context, tenantID int64, r
 
 	var recordID string
 	var beforeStatus string
+	var existingContentRaw []byte
 	err = tx.QueryRow(ctx, `
-		SELECT id, status
+		SELECT id, status, content_json
 		FROM emr_records
 		WHERE tenant_id=$1 AND encounter_id=$2
 		FOR UPDATE
-	`, tenantID, req.EncounterID).Scan(&recordID, &beforeStatus)
+	`, tenantID, req.EncounterID).Scan(&recordID, &beforeStatus, &existingContentRaw)
 	created := false
+	preserveContent := false
 	if err == pgx.ErrNoRows {
 		err = tx.QueryRow(ctx, `
 			INSERT INTO emr_records
 				(tenant_id, encounter_id, customer_id, patient_snapshot_json, template_id,
 				 document_type, visit_type, department_id, doctor_id,
 				 started_at, ended_at, encounter_context_json, source_references_json,
-				 content_json, status, created_by)
-			VALUES ($1,$2,$3,$4::jsonb,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13::jsonb,$14::jsonb,'草稿',$15)
+				 content_json, status, created_by,
+				 generation_status, generation_issues_json, generation_failure_reason, generation_status_at)
+			VALUES ($1,$2,$3,$4::jsonb,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13::jsonb,$14::jsonb,$15,$16,
+				 $17,$18::jsonb,$19,NOW())
 			RETURNING id
 		`, tenantID, req.EncounterID, req.CustomerID, patient, req.TemplateID,
 			documentType, visitType, req.DepartmentID, req.DoctorID, startedAt, req.EndedAt,
-			encounterContext, sourceReferences, content, req.CreatedBy).Scan(&recordID)
+			encounterContext, sourceReferences, content, insertStatus, req.CreatedBy,
+			generationStatus, string(issuesRaw), req.GenerationFailureReason).Scan(&recordID)
 		if err != nil {
 			return nil, fmt.Errorf("create generated emr record: %w", err)
 		}
@@ -736,29 +760,62 @@ func (s *Store) SaveGeneratedWorkingDraft(ctx context.Context, tenantID int64, r
 		if !editable(beforeStatus) {
 			return nil, fmt.Errorf("病历当前状态为%s，不能被录音生成结果覆盖", beforeStatus)
 		}
-		if _, err := tx.Exec(ctx, `
-			UPDATE emr_records
-			SET customer_id=$3,
-			    patient_snapshot_json=$4::jsonb,
-			    template_id=$5,
-			    document_type=$6,
-			    visit_type=$7,
-			    department_id=$8,
-			    doctor_id=$9,
-			    started_at=$10,
-			    ended_at=$11,
-			    encounter_context_json=$12::jsonb,
-			    source_references_json=$13::jsonb,
-			    content_json=$14::jsonb,
-			    updated_at=NOW()
-			WHERE id=$1 AND tenant_id=$2
-		`, recordID, tenantID, req.CustomerID, patient, req.TemplateID,
-			documentType, visitType, req.DepartmentID, req.DoctorID, startedAt, req.EndedAt,
-			encounterContext, sourceReferences, content); err != nil {
-			return nil, fmt.Errorf("update generated emr record: %w", err)
-		}
-		if err := syncCustomerFromPatientSnapshot(ctx, tx, tenantID, recordID, req.PatientSnapshot); err != nil {
-			return nil, fmt.Errorf("sync customer from generated emr snapshot: %w", err)
+		// 重新生成失败时，如果已有病历正文，绝不拿空壳覆盖医生已有内容；
+		// 只更新生成状态/问题清单/失败原因，原文与流转状态保持不变。
+		existingContent := decodeObject(existingContentRaw)
+		preserveContent = generationStatus == GenerationStatusFailed && len(existingContent) > 0 && !rawGenerationValueIsEmpty(existingContent)
+		if preserveContent {
+			if _, err := tx.Exec(ctx, `
+				UPDATE emr_records
+				SET generation_status=$3,
+				    generation_issues_json=$4::jsonb,
+				    generation_failure_reason=$5,
+				    generation_status_at=NOW(),
+				    updated_at=NOW()
+				WHERE id=$1 AND tenant_id=$2
+			`, recordID, tenantID, generationStatus, string(issuesRaw), req.GenerationFailureReason); err != nil {
+				return nil, fmt.Errorf("update generated emr failure metadata: %w", err)
+			}
+		} else {
+			newStatus := beforeStatus
+			if beforeStatus == "草稿" || beforeStatus == "需补全" {
+				switch generationStatus {
+				case GenerationStatusValid:
+					newStatus = "草稿"
+				case GenerationStatusIncomplete, GenerationStatusFailed:
+					newStatus = "需补全"
+				}
+			}
+			if _, err := tx.Exec(ctx, `
+				UPDATE emr_records
+				SET customer_id=$3,
+				    patient_snapshot_json=$4::jsonb,
+				    template_id=$5,
+				    document_type=$6,
+				    visit_type=$7,
+				    department_id=$8,
+				    doctor_id=$9,
+				    started_at=$10,
+				    ended_at=$11,
+				    encounter_context_json=$12::jsonb,
+				    source_references_json=$13::jsonb,
+				    content_json=$14::jsonb,
+				    status=$15,
+				    generation_status=$16,
+				    generation_issues_json=$17::jsonb,
+				    generation_failure_reason=$18,
+				    generation_status_at=NOW(),
+				    updated_at=NOW()
+				WHERE id=$1 AND tenant_id=$2
+			`, recordID, tenantID, req.CustomerID, patient, req.TemplateID,
+				documentType, visitType, req.DepartmentID, req.DoctorID, startedAt, req.EndedAt,
+				encounterContext, sourceReferences, content, newStatus,
+				generationStatus, string(issuesRaw), req.GenerationFailureReason); err != nil {
+				return nil, fmt.Errorf("update generated emr record: %w", err)
+			}
+			if err := syncCustomerFromPatientSnapshot(ctx, tx, tenantID, recordID, req.PatientSnapshot); err != nil {
+				return nil, fmt.Errorf("sync customer from generated emr snapshot: %w", err)
+			}
 		}
 	}
 
@@ -771,7 +828,13 @@ func (s *Store) SaveGeneratedWorkingDraft(ctx context.Context, tenantID int64, r
 		return nil, fmt.Errorf("load generated emr record for baseline: %w", err)
 	}
 	if current.CurrentSnapshotID == nil {
-		if _, err := insertSnapshot(ctx, tx, current, req.CreatedBy, req.Content, req.PatientSnapshot, content, snapshotDigest(current, req.Content, req.PatientSnapshot)); err != nil {
+		snapshotContent := req.Content
+		snapshotPatient := req.PatientSnapshot
+		if preserveContent {
+			snapshotContent = current.WorkingContent
+			snapshotPatient = current.PatientSnapshot
+		}
+		if _, err := insertSnapshot(ctx, tx, current, req.CreatedBy, snapshotContent, snapshotPatient, encodeObject(snapshotContent), snapshotDigest(current, snapshotContent, snapshotPatient)); err != nil {
 			return nil, fmt.Errorf("create generated emr baseline snapshot: %w", err)
 		}
 	}
@@ -1158,7 +1221,7 @@ func (s *Store) listTemplateSections(ctx context.Context, versionID string) ([]*
 		COALESCE(NULLIF(tf.name_override,''), f.name),
 		f.content_category,
 		COALESCE(NULLIF(tf.input_type_override,''), f.input_type),
-		TRUE,tf.is_visible,tf.display_order,
+		TRUE,tf.is_visible,tf.is_required,tf.display_order,
 		COALESCE(NULLIF(tf.description,''), f.description),
 		f.options_json,
 		COALESCE(NULLIF(tf.structure_json,'{}'::jsonb), f.structure_json)
@@ -1171,7 +1234,7 @@ func (s *Store) listTemplateSections(ctx context.Context, versionID string) ([]*
 	for rows.Next() {
 		item := &emrtemplate.Section{}
 		var optionsRaw, structureRaw []byte
-		if err := rows.Scan(&item.ID, &item.TemplateVersionID, &item.Code, &item.Name, &item.ContentCategory, &item.InputType, &item.IsCommon, &item.IsVisible, &item.DisplayOrder, &item.Description, &optionsRaw, &structureRaw); err != nil {
+		if err := rows.Scan(&item.ID, &item.TemplateVersionID, &item.Code, &item.Name, &item.ContentCategory, &item.InputType, &item.IsCommon, &item.IsVisible, &item.IsRequired, &item.DisplayOrder, &item.Description, &optionsRaw, &structureRaw); err != nil {
 			return nil, err
 		}
 		item.Options = map[string]any{}
