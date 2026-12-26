@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -16,6 +17,341 @@ import (
 
 type Store struct {
 	pool *pgxpool.Pool
+}
+
+// ActiveRealtimeSession 是同医生门禁返回的当前进行中实时接诊摘要。
+type ActiveRealtimeSession struct {
+	EncounterID    int64
+	ProviderID     int64
+	RecordID       string
+	PatientName    string
+	StartedAt      time.Time
+	LastActivityAt time.Time
+}
+
+// RealtimeSessionState 是单个实时接诊的生命周期快照，供 WS 入口和清理任务判断。
+type RealtimeSessionState struct {
+	EncounterID    int64
+	TenantID       int64
+	ProviderID     int64
+	RecordID       string
+	PatientName    string
+	StartedAt      time.Time
+	LastActivityAt time.Time
+	EndedAt        *time.Time
+	Status         string
+}
+
+func (s *RealtimeSessionState) Active() bool {
+	if s == nil || s.EndedAt != nil {
+		return false
+	}
+	switch s.Status {
+	case "completed", "cancelled", "closed", "archived", "interrupted":
+		return false
+	default:
+		return true
+	}
+}
+
+// ClosedRealtimeSession 记录一次状态收敛的结果；nil 表示该接诊已不是进行中。
+type ClosedRealtimeSession struct {
+	EncounterID int64
+	TenantID    int64
+	ProviderID  int64
+	RecordID    string
+	PatientName string
+	StartedAt   time.Time
+	Status      string
+	Reason      string
+}
+
+type realtimeRowQuerier interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}
+
+const realtimeTerminalStatuses = "('completed','cancelled','closed','archived','interrupted')"
+
+// FindActiveRealtimeSession 在当前租户/医生范围内查找仍然存活且未结束的实时接诊。
+// 历史 ended_at IS NULL 但长期无活动的残留会自然落到存活窗口之外，不会在上线后
+// 立刻把医生锁死；它们由后台清理任务收敛并写审计。
+func (s *Store) FindActiveRealtimeSession(ctx context.Context, tenantID, providerID int64, maxStartedAt, minLastActivity time.Time) (*ActiveRealtimeSession, error) {
+	return findActiveRealtimeSession(ctx, s.pool, tenantID, providerID, maxStartedAt, minLastActivity)
+}
+
+func findActiveRealtimeSession(ctx context.Context, db realtimeRowQuerier, tenantID, providerID int64, maxStartedAt, minLastActivity time.Time) (*ActiveRealtimeSession, error) {
+	item := &ActiveRealtimeSession{}
+	err := db.QueryRow(ctx, `
+		SELECT e.id, COALESCE(e.provider_id, 0), COALESCE(e.patient_name, ''),
+		       COALESCE(e.started_at, e.created_at),
+		       COALESCE(e.realtime_last_activity_at, e.started_at, e.created_at),
+		       COALESCE(r.id::text, '')
+		FROM encounters e
+		LEFT JOIN emr_records r ON r.tenant_id=e.tenant_id AND r.encounter_id=e.id
+		WHERE e.tenant_id=$1 AND e.provider_id=$2 AND e.source_type='realtime'
+		  AND e.ended_at IS NULL
+		  AND e.status NOT IN `+realtimeTerminalStatuses+`
+		  AND COALESCE(e.started_at, e.created_at) > $3
+		  AND COALESCE(e.realtime_last_activity_at, e.started_at, e.created_at) > $4
+		ORDER BY COALESCE(e.realtime_last_activity_at, e.started_at, e.created_at) DESC, e.id DESC
+		LIMIT 1
+	`, tenantID, providerID, maxStartedAt, minLastActivity).Scan(
+		&item.EncounterID, &item.ProviderID, &item.PatientName, &item.StartedAt, &item.LastActivityAt, &item.RecordID,
+	)
+	if err == pgx.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("find active realtime session: %w", err)
+	}
+	return item, nil
+}
+
+func (s *Store) GetRealtimeSession(ctx context.Context, tenantID, encounterID int64) (*RealtimeSessionState, error) {
+	item := &RealtimeSessionState{}
+	err := s.pool.QueryRow(ctx, `
+		SELECT e.id, e.tenant_id, COALESCE(e.provider_id, 0), COALESCE(e.patient_name, ''),
+		       COALESCE(e.started_at, e.created_at),
+		       COALESCE(e.realtime_last_activity_at, e.started_at, e.created_at),
+		       e.ended_at, e.status, COALESCE(r.id::text, '')
+		FROM encounters e
+		LEFT JOIN emr_records r ON r.tenant_id=e.tenant_id AND r.encounter_id=e.id
+		WHERE e.tenant_id=$1 AND e.id=$2 AND e.source_type='realtime'
+	`, tenantID, encounterID).Scan(
+		&item.EncounterID, &item.TenantID, &item.ProviderID, &item.PatientName,
+		&item.StartedAt, &item.LastActivityAt, &item.EndedAt, &item.Status, &item.RecordID,
+	)
+	if err == pgx.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("load realtime session: %w", err)
+	}
+	return item, nil
+}
+
+// TouchRealtimeSessionActivity 节流刷新最近活动时间。音频、WS 心跳/心跳应答、
+// 转写纠错都会调用；数据库写入由 touchAfter 控制，避免每个音频帧都打一次库。
+func (s *Store) TouchRealtimeSessionActivity(ctx context.Context, tenantID, encounterID int64, kind string, touchAfter time.Time) error {
+	kind = strings.TrimSpace(kind)
+	if len(kind) > 32 {
+		kind = kind[:32]
+	}
+	_, err := s.pool.Exec(ctx, `
+		UPDATE encounters
+		SET realtime_last_activity_at=NOW(), realtime_last_activity_kind=$3
+		WHERE tenant_id=$1 AND id=$2 AND source_type='realtime'
+		  AND ended_at IS NULL
+		  AND status NOT IN `+realtimeTerminalStatuses+`
+		  AND (realtime_last_activity_at IS NULL OR realtime_last_activity_at < $4)
+	`, tenantID, encounterID, kind, touchAfter)
+	if err != nil {
+		return fmt.Errorf("touch realtime session activity: %w", err)
+	}
+	return nil
+}
+
+// ListStaleRealtimeSessions 返回已超过无活动阈值或最大时长、仍标记为进行中的
+// 实时接诊，包括历史上没有 realtime_last_activity_at 的残留行。
+func (s *Store) ListStaleRealtimeSessions(ctx context.Context, inactiveBefore, maxStartedBefore time.Time, limit int, tenantIDs ...int64) ([]*RealtimeSessionState, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	args := []any{inactiveBefore, maxStartedBefore, limit}
+	tenantFilter := ""
+	if len(tenantIDs) > 0 && tenantIDs[0] > 0 {
+		args = append(args, tenantIDs[0])
+		tenantFilter = " AND e.tenant_id=$4"
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT e.id, e.tenant_id, COALESCE(e.provider_id, 0), COALESCE(e.patient_name, ''),
+		       COALESCE(e.started_at, e.created_at),
+		       COALESCE(e.realtime_last_activity_at, e.started_at, e.created_at),
+		       e.ended_at, e.status, COALESCE(r.id::text, '')
+		FROM encounters e
+		LEFT JOIN emr_records r ON r.tenant_id=e.tenant_id AND r.encounter_id=e.id
+		WHERE e.source_type='realtime' AND e.ended_at IS NULL
+		  AND e.status NOT IN `+realtimeTerminalStatuses+`
+		  AND (
+		    COALESCE(e.realtime_last_activity_at, e.started_at, e.created_at) < $1
+		    OR COALESCE(e.started_at, e.created_at) < $2
+		  )
+		  `+tenantFilter+`
+		ORDER BY COALESCE(e.started_at, e.created_at) ASC, e.id ASC
+		LIMIT $3
+	`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list stale realtime sessions: %w", err)
+	}
+	defer rows.Close()
+	items := make([]*RealtimeSessionState, 0)
+	for rows.Next() {
+		item := &RealtimeSessionState{}
+		if err := rows.Scan(
+			&item.EncounterID, &item.TenantID, &item.ProviderID, &item.PatientName,
+			&item.StartedAt, &item.LastActivityAt, &item.EndedAt, &item.Status, &item.RecordID,
+		); err != nil {
+			return nil, fmt.Errorf("scan stale realtime session: %w", err)
+		}
+		items = append(items, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate stale realtime sessions: %w", err)
+	}
+	return items, nil
+}
+
+// EnsureRealtimeSession 在同一个事务里完成“同医生进行中检查 + encounter 创建”。
+// 事务级 advisory lock 按 tenant+provider 串行化并发创建；第二个请求即使同时到达，
+// 也会在锁释放后看到第一条进行中接诊并返回它，而不是新建 encounter。
+func (s *Store) EnsureRealtimeSession(ctx context.Context, req encounter.RealtimeRequest, maxStartedAt, minLastActivity time.Time) (int64, *ActiveRealtimeSession, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return 0, nil, fmt.Errorf("begin realtime session claim: %w", err)
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, fmt.Sprintf("emr_realtime_session:%d:%d", req.TenantID, req.ProviderID)); err != nil {
+		return 0, nil, fmt.Errorf("lock realtime session claim: %w", err)
+	}
+	// 同一 client_request_id 的重试必须先返回原会话，不能被自己的进行中会话拦截。
+	var existingID int64
+	err = tx.QueryRow(ctx, `
+		SELECT id FROM encounters
+		WHERE tenant_id=$1 AND source_type='realtime' AND source_id=$2
+	`, req.TenantID, encounter.RealtimeSourceID(req.ClientRequestID)).Scan(&existingID)
+	if err == nil {
+		if err := tx.Commit(ctx); err != nil {
+			return 0, nil, fmt.Errorf("commit existing realtime session: %w", err)
+		}
+		return existingID, nil, nil
+	}
+	if err != pgx.ErrNoRows {
+		return 0, nil, fmt.Errorf("load existing realtime session: %w", err)
+	}
+	active, err := findActiveRealtimeSession(ctx, tx, req.TenantID, req.ProviderID, maxStartedAt, minLastActivity)
+	if err != nil {
+		return 0, nil, err
+	}
+	if active != nil {
+		return 0, active, nil
+	}
+	encounterID, err := encounter.NewStore(s.pool).EnsureRealtimeTx(ctx, tx, req)
+	if err != nil {
+		return 0, nil, err
+	}
+	startedAt := req.StartedAt
+	if startedAt.IsZero() {
+		startedAt = time.Now().UTC()
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE encounters
+		SET realtime_last_activity_at=$3, realtime_last_activity_kind='start', updated_at=NOW()
+		WHERE tenant_id=$1 AND id=$2
+	`, req.TenantID, encounterID, startedAt); err != nil {
+		return 0, nil, fmt.Errorf("initialize realtime session activity: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, nil, fmt.Errorf("commit realtime session claim: %w", err)
+	}
+	return encounterID, nil, nil
+}
+
+// CloseRealtimeSession 把进行中的实时接诊收敛到终态，并在中断时把可编辑病历
+// 标为“需补全”（现有等价状态，不是失败）。门禁以 ended_at IS NULL 为准，这里
+// 先释放锁，后续录音/转写保存即使耗时也不会让医生继续被锁。
+func (s *Store) CloseRealtimeSession(ctx context.Context, tenantID, encounterID int64, status, reason string, actorID int64, actorType string) (*ClosedRealtimeSession, error) {
+	if status != "completed" && status != "interrupted" {
+		return nil, fmt.Errorf("invalid realtime session close status: %s", status)
+	}
+	reason = strings.TrimSpace(reason)
+	if len(reason) > 32 {
+		reason = reason[:32]
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("begin close realtime session: %w", err)
+	}
+	defer tx.Rollback(ctx)
+	closed := &ClosedRealtimeSession{EncounterID: encounterID, TenantID: tenantID, Status: status, Reason: reason}
+	err = tx.QueryRow(ctx, `
+		UPDATE encounters
+		SET ended_at=NOW(),
+		    status=$3,
+		    realtime_ended_reason=$4,
+		    updated_at=NOW()
+		WHERE tenant_id=$1 AND id=$2 AND source_type='realtime' AND ended_at IS NULL
+		RETURNING COALESCE(provider_id, 0), COALESCE(patient_name, ''),
+		          COALESCE(started_at, created_at)
+	`, tenantID, encounterID, status, reason).Scan(&closed.ProviderID, &closed.PatientName, &closed.StartedAt)
+	if err == pgx.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("close realtime session: %w", err)
+	}
+	if err := tx.QueryRow(ctx, `
+		SELECT COALESCE(id::text, '') FROM emr_records
+		WHERE tenant_id=$1 AND encounter_id=$2
+	`, tenantID, encounterID).Scan(&closed.RecordID); err != nil && err != pgx.ErrNoRows {
+		return nil, fmt.Errorf("load closed realtime record: %w", err)
+	}
+	if status == "interrupted" {
+		if _, err := tx.Exec(ctx, `
+			UPDATE emr_records
+			SET status='需补全', updated_at=NOW()
+			WHERE tenant_id=$1 AND encounter_id=$2 AND status IN ('草稿','需补全','退回')
+		`, tenantID, encounterID); err != nil {
+			return nil, fmt.Errorf("mark interrupted realtime record: %w", err)
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("commit close realtime session: %w", err)
+	}
+	s.writeRealtimeSessionAudit(ctx, closed, actorID, actorType)
+	return closed, nil
+}
+
+func (s *Store) writeRealtimeSessionAudit(ctx context.Context, closed *ClosedRealtimeSession, actorID int64, actorType string) {
+	actionCode := "emr.realtime.session.completed"
+	actionName := "实时接诊结束"
+	if closed.Status == "interrupted" {
+		actionCode = "emr.realtime.session.interrupted"
+		actionName = "实时接诊中断"
+	}
+	summary, err := json.Marshal(map[string]any{
+		"encounter_id":         closed.EncounterID,
+		"provider_id":          closed.ProviderID,
+		"record_id":            closed.RecordID,
+		"patient_name":         closed.PatientName,
+		"started_at":           closed.StartedAt,
+		"ended_at":             time.Now().UTC(),
+		"end_reason":           closed.Reason,
+		"status":               closed.Status,
+		"actor_type":           actorType,
+		"actor_id":             actorID,
+		"record_status_after":  "需补全",
+		"record_status_change": closed.Status == "interrupted",
+	})
+	if err != nil {
+		slog.Error("marshal realtime session audit summary", "tenant_id", closed.TenantID, "encounter_id", closed.EncounterID, "error", err)
+		return
+	}
+	_, err = s.pool.Exec(ctx, `
+		INSERT INTO system_action_logs (
+			tenant_id, actor_id, actor_role_code, log_type, action_code, action_name,
+			object_type, object_id, object_name, result, request_summary, created_at
+		) VALUES (
+			$1, NULLIF($2::bigint, 0), NULLIF($3::text, ''), 'emr_realtime_session',
+			$4, $5, 'encounter', $6, $7, 'success', $8::jsonb, NOW()
+		)
+	`, closed.TenantID, actorID, actorType, actionCode, actionName,
+		fmt.Sprintf("%d", closed.EncounterID), closed.PatientName, string(summary))
+	if err != nil {
+		// 审计失败不回滚业务状态，但必须留下服务端日志。
+		slog.Error("write realtime session audit failed",
+			"tenant_id", closed.TenantID, "encounter_id", closed.EncounterID,
+			"status", closed.Status, "reason", closed.Reason, "error", err)
+	}
 }
 
 type badgeSessionRow struct {

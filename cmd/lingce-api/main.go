@@ -453,6 +453,9 @@ func main() {
 	// Realtime microphone recordings skip Worker, so EMR submits their final
 	// transcript to the internal compliance endpoint after persistence.
 	emrRealtimeService.ConfigureComplianceDelivery(complianceAPIURL, cfg.External.InternalWorkerToken)
+	// 实时接诊失联/超时清理：首次同步执行，之后每分钟扫描；历史 ended_at IS NULL
+	// 的残留也会被收敛并写审计。
+	emrRealtimeService.StartRealtimeSessionSweeper(context.Background())
 	emrInternalHandler.SetResultBinder(emrRealtimeService)
 	emrRealtimeHandler := emrrealtime.NewHandler(emrRealtimeService, emrPermissionService)
 	emrRealtimeHandler.RegisterRoutes(mux, cfg.JWT.Secret)
