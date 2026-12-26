@@ -32,7 +32,7 @@ func (s *Store) GetRealtimeByRequestID(ctx context.Context, tenantID int64, clie
 		SELECT id
 		FROM encounters
 		WHERE tenant_id=$1 AND source_type='realtime' AND source_id=$2
-	`, tenantID, realtimeSourceID(clientRequestID)).Scan(&encounterID)
+	`, tenantID, RealtimeSourceID(clientRequestID)).Scan(&encounterID)
 	if err == pgx.ErrNoRows {
 		return 0, false, nil
 	}
@@ -43,6 +43,21 @@ func (s *Store) GetRealtimeByRequestID(ctx context.Context, tenantID int64, clie
 }
 
 func (s *Store) EnsureRealtime(ctx context.Context, req RealtimeRequest) (int64, error) {
+	return ensureRealtime(ctx, s.pool, req)
+}
+
+// EnsureRealtimeTx 与 EnsureRealtime 使用同一份 SQL，但运行在调用方事务内。
+// 实时接诊门禁需要把“检查进行中会话 + 创建 encounter”放进同一个带 advisory lock
+// 的事务里，避免同一医生并发创建出两条进行中的接诊。
+func (s *Store) EnsureRealtimeTx(ctx context.Context, tx pgx.Tx, req RealtimeRequest) (int64, error) {
+	return ensureRealtime(ctx, tx, req)
+}
+
+type realtimeQuerier interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}
+
+func ensureRealtime(ctx context.Context, db realtimeQuerier, req RealtimeRequest) (int64, error) {
 	if req.TenantID <= 0 || req.ProviderID <= 0 || strings.TrimSpace(req.ClientRequestID) == "" {
 		return 0, fmt.Errorf("realtime encounter request is invalid")
 	}
@@ -51,7 +66,7 @@ func (s *Store) EnsureRealtime(ctx context.Context, req RealtimeRequest) (int64,
 		startedAt = time.Now().UTC()
 	}
 	var encounterID int64
-	err := s.pool.QueryRow(ctx, `
+	err := db.QueryRow(ctx, `
 		WITH next_encounter AS (
 			SELECT nextval(pg_get_serial_sequence('encounters', 'id')) AS id
 		)
@@ -66,7 +81,7 @@ func (s *Store) EnsureRealtime(ctx context.Context, req RealtimeRequest) (int64,
 		ON CONFLICT (tenant_id, source_type, source_id) DO UPDATE
 		SET updated_at=encounters.updated_at
 		RETURNING id
-	`, req.TenantID, realtimeSourceID(req.ClientRequestID), req.PatientID, strings.TrimSpace(req.PatientName), req.ProviderID, req.DepartmentID, startedAt).Scan(&encounterID)
+	`, req.TenantID, RealtimeSourceID(req.ClientRequestID), req.PatientID, strings.TrimSpace(req.PatientName), req.ProviderID, req.DepartmentID, startedAt).Scan(&encounterID)
 	if err != nil {
 		return 0, fmt.Errorf("ensure realtime encounter: %w", err)
 	}
@@ -89,6 +104,10 @@ func BindPatientTx(ctx context.Context, tx pgx.Tx, tenantID, encounterID int64, 
 }
 
 func realtimeSourceID(clientRequestID string) int64 {
+	return RealtimeSourceID(clientRequestID)
+}
+
+func RealtimeSourceID(clientRequestID string) int64 {
 	digest := sha256.Sum256([]byte(clientRequestID))
 	value := int64(binary.BigEndian.Uint64(digest[:8]) & 0x7fffffffffffffff)
 	if value == 0 {
