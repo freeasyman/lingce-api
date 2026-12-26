@@ -3,6 +3,7 @@ package emrrecord
 import (
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"sort"
 	"strings"
 
@@ -519,6 +520,33 @@ func normalizeGenerationStructuredValue(value any, section *emrtemplate.Section)
 		}
 	}
 	return result, issues
+}
+
+// workingContentHasActualValue 判断一份工作稿正文是否包含实际栏位内容。
+// 空对象、只有空字符串/空数组/空结构体的占位草稿，以及内容与当前模板占位
+// 完全一致的草稿，都视为「尚无正文」；这样重新生成时才能用完整结果覆盖
+// 空草稿，而不会误把占位当成医生正文保护起来。固定句式栏位的占位可能包含
+// 模板自带的固定文字（如「无」「术前检查」），所以必须以模板占位为基准比较。
+func workingContentHasActualValue(content map[string]any, placeholderContent map[string]any) bool {
+	for key, value := range content {
+		if placeholderValue, ok := placeholderContent[key]; ok && reflect.DeepEqual(value, placeholderValue) {
+			continue
+		}
+		if rawGenerationValueIsEmpty(value) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+// shouldPreserveExistingWorkingContent 判断本次 AI 结果是否应保留已有正文：
+// 只有「已有实际正文」且「本次结果不是合格」时保留；合格结果正常覆盖。
+func shouldPreserveExistingWorkingContent(generationStatus string, existingContent, placeholderContent map[string]any) bool {
+	if generationStatus == GenerationStatusValid {
+		return false
+	}
+	return workingContentHasActualValue(existingContent, placeholderContent)
 }
 
 // rawGenerationValueIsEmpty 判断模型返回的原始栏位是否等价于空值。

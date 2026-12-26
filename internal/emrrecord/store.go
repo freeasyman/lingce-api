@@ -714,6 +714,11 @@ func (s *Store) SaveGeneratedWorkingDraft(ctx context.Context, tenantID int64, r
 	if err := emrdiagnosis.Validate(templateCode, req.Content, false); err != nil {
 		return nil, err
 	}
+	templateSections, err := s.listTemplateSections(ctx, req.TemplateID)
+	if err != nil {
+		return nil, fmt.Errorf("load generated emr template sections: %w", err)
+	}
+	placeholderContent := placeholderGenerationContent(&emrtemplate.PublishedVersionDetail{Sections: templateSections})
 
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -760,10 +765,11 @@ func (s *Store) SaveGeneratedWorkingDraft(ctx context.Context, tenantID int64, r
 		if !editable(beforeStatus) {
 			return nil, fmt.Errorf("病历当前状态为%s，不能被录音生成结果覆盖", beforeStatus)
 		}
-		// 重新生成失败时，如果已有病历正文，绝不拿空壳覆盖医生已有内容；
-		// 只更新生成状态/问题清单/失败原因，原文与流转状态保持不变。
+		// 重新生成结果不是「合格」时，如果已有实际病历正文，绝不拿空壳或更少
+		// 的内容覆盖医生已有内容；只更新生成状态/问题清单/失败原因，正文与
+		// 流转状态保持不变。空草稿和占位草稿不算已有正文，仍按原逻辑写入。
 		existingContent := decodeObject(existingContentRaw)
-		preserveContent = generationStatus == GenerationStatusFailed && len(existingContent) > 0 && !rawGenerationValueIsEmpty(existingContent)
+		preserveContent = shouldPreserveExistingWorkingContent(generationStatus, existingContent, placeholderContent)
 		if preserveContent {
 			if _, err := tx.Exec(ctx, `
 				UPDATE emr_records
@@ -850,10 +856,11 @@ func (s *Store) SaveGeneratedWorkingDraft(ctx context.Context, tenantID int64, r
 		return nil, fmt.Errorf("generated emr record disappeared after save")
 	}
 	return &GeneratedWorkingDraftOutcome{
-		Record:       record,
-		Created:      created,
-		BeforeStatus: beforeStatus,
-		AfterStatus:  record.Status,
+		Record:           record,
+		Created:          created,
+		BeforeStatus:     beforeStatus,
+		AfterStatus:      record.Status,
+		ContentPreserved: preserveContent,
 	}, nil
 }
 

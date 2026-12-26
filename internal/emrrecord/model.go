@@ -162,4 +162,7 @@ type GeneratedWorkingDraftOutcome struct {
 	Created      bool
 	BeforeStatus string
 	AfterStatus  string
+	// ContentPreserved 表示本次 AI 结果不合格/失败，但病历已有正文，因此没有
+	// 覆盖正文，只更新了生成状态与问题清单。此时也不应再触发草稿扣量。
+	ContentPreserved bool
 }

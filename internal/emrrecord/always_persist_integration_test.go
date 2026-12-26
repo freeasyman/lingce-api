@@ -519,6 +519,197 @@ func TestAlwaysPersistGenerateIntegration(t *testing.T) {
 		}
 	})
 
+	// 重新生成结果「需补全」时，如果已有正文，不能把更少的内容写回。
+	t.Run("incomplete regeneration preserves existing content", func(t *testing.T) {
+		const encounterID = int64(600003)
+		env.llm.set(generationContent("咳嗽", "急性支气管炎", "咽喉", true), http.StatusOK)
+		status, payload := env.generate(t, encounterID)
+		if status != http.StatusOK {
+			t.Fatalf("initial generation status = %d", status)
+		}
+		recordID, _ := payload["record_id"].(string)
+		beforeDeductions := len(env.billing.deductions)
+		env.llm.set(generationContent("咳嗽", "急性支气管炎", "", false), http.StatusOK)
+		status, payload = env.generate(t, encounterID)
+		if status != http.StatusOK {
+			t.Fatalf("incomplete regeneration status = %d; payload=%#v", status, payload)
+		}
+		record, err := env.store.Get(env.ctx, alwaysPersistTenantID, recordID)
+		if err != nil || record == nil {
+			t.Fatalf("load record: %v", err)
+		}
+		if record.WorkingContent["chief_complaint"] != "咳嗽" || record.WorkingContent["surgery_injury_site"] != "咽喉" {
+			t.Fatalf("existing content was overwritten: %#v", record.WorkingContent)
+		}
+		if record.GenerationStatus != GenerationStatusIncomplete {
+			t.Fatalf("generation_status = %q, want %q", record.GenerationStatus, GenerationStatusIncomplete)
+		}
+		if !hasGenerationIssue(record.GenerationIssues, func(issue GenerationIssue) bool {
+			return issue.FieldCode == "surgery_injury_site" && issue.Type == GenerationIssueMissingOptional
+		}) {
+			t.Fatalf("missing new issue list after preserved regeneration: %#v", record.GenerationIssues)
+		}
+		if got, _ := payload["content_preserved"].(bool); !got {
+			t.Fatalf("response content_preserved = %#v, want true", payload["content_preserved"])
+		}
+		if got := len(env.billing.deductions) - beforeDeductions; got != 0 {
+			t.Fatalf("preserved regeneration deducted %d times, want 0", got)
+		}
+		processes, err := env.process.List(env.ctx, alwaysPersistTenantID, recordID)
+		if err != nil {
+			t.Fatalf("list process records: %v", err)
+		}
+		foundPreserved := false
+		for _, item := range processes {
+			if item.OutputInfo["content_preserved"] == true && item.OutputInfo["generation_status"] == GenerationStatusIncomplete {
+				foundPreserved = true
+				if item.ActionNote == "" || !strings.Contains(item.ActionNote, "保留原病历正文") {
+					t.Fatalf("process action note = %q, want preserved-content explanation", item.ActionNote)
+				}
+			}
+		}
+		if !foundPreserved {
+			t.Fatalf("missing content_preserved process record: %#v", processes)
+		}
+	})
+
+	// 已有正文且本次结果「合格」：保持原行为，正常覆盖。
+	t.Run("valid regeneration still overwrites existing content", func(t *testing.T) {
+		const encounterID = int64(600004)
+		env.llm.set(generationContent("咳嗽", "急性支气管炎", "咽喉", true), http.StatusOK)
+		status, payload := env.generate(t, encounterID)
+		if status != http.StatusOK {
+			t.Fatalf("initial generation status = %d", status)
+		}
+		recordID, _ := payload["record_id"].(string)
+		env.llm.set(generationContent("发热", "肺炎", "肺部", true), http.StatusOK)
+		status, payload = env.generate(t, encounterID)
+		if status != http.StatusOK {
+			t.Fatalf("valid regeneration status = %d", status)
+		}
+		record, err := env.store.Get(env.ctx, alwaysPersistTenantID, recordID)
+		if err != nil || record == nil {
+			t.Fatalf("load record: %v", err)
+		}
+		if record.WorkingContent["chief_complaint"] != "发热" || record.WorkingContent["surgery_injury_site"] != "肺部" {
+			t.Fatalf("valid regeneration did not overwrite content: %#v", record.WorkingContent)
+		}
+		if record.GenerationStatus != GenerationStatusValid {
+			t.Fatalf("generation_status = %q, want %q", record.GenerationStatus, GenerationStatusValid)
+		}
+		if got, _ := payload["content_preserved"].(bool); got {
+			t.Fatalf("response content_preserved = %#v, want false", payload["content_preserved"])
+		}
+	})
+
+	// 无正文（空占位草稿）时仍需按原逻辑写入；占位不算已有正文。
+	t.Run("placeholder draft is not treated as existing content", func(t *testing.T) {
+		const encounterID = int64(600005)
+		env.llm.set("not-json", http.StatusOK)
+		status, payload := env.generate(t, encounterID)
+		if status != http.StatusOK {
+			t.Fatalf("placeholder generation status = %d", status)
+		}
+		recordID, _ := payload["record_id"].(string)
+		placeholder, err := env.store.Get(env.ctx, alwaysPersistTenantID, recordID)
+		if err != nil || placeholder == nil {
+			t.Fatalf("load placeholder record: %v", err)
+		}
+		if placeholder.GenerationStatus != GenerationStatusFailed {
+			t.Fatalf("placeholder generation_status = %q, want %q", placeholder.GenerationStatus, GenerationStatusFailed)
+		}
+		env.llm.set(generationContent("咳嗽", "急性支气管炎", "", false), http.StatusOK)
+		status, payload = env.generate(t, encounterID)
+		if status != http.StatusOK {
+			t.Fatalf("incomplete regeneration over placeholder status = %d", status)
+		}
+		record, err := env.store.Get(env.ctx, alwaysPersistTenantID, recordID)
+		if err != nil || record == nil {
+			t.Fatalf("load record: %v", err)
+		}
+		if record.WorkingContent["chief_complaint"] != "咳嗽" {
+			t.Fatalf("incomplete result was not written over placeholder: %#v", record.WorkingContent)
+		}
+		if got, _ := payload["content_preserved"].(bool); got {
+			t.Fatalf("response content_preserved = %#v, want false", payload["content_preserved"])
+		}
+	})
+
+	// 已有正文但该病历尚未扣过（例如非生成链路创建）时，保留正文的重新生成
+	// 也不能产生扣量。
+	t.Run("preserved regeneration skips charge for uncharged contentful record", func(t *testing.T) {
+		const encounterID = int64(600006)
+		detail, err := env.store.GetPublishedTemplateVersion(env.ctx, alwaysPersistTenantID, env.templateID)
+		if err != nil || detail == nil {
+			t.Fatalf("load template version: %v", err)
+		}
+		outcome, err := env.store.SaveGeneratedWorkingDraft(env.ctx, alwaysPersistTenantID, GeneratedWorkingDraftRequest{
+			EncounterID:     encounterID,
+			PatientSnapshot: map[string]any{"name": "张三"},
+			TemplateID:      env.templateID,
+			DocumentType:    "门诊病历",
+			VisitType:       "初诊",
+			DoctorID:        alwaysPersistEmployeeID,
+			StartedAt:       time.Now(),
+			EncounterContext: map[string]any{
+				"tenant_id": alwaysPersistTenantID, "encounter_id": encounterID,
+				"employee_id": alwaysPersistEmployeeID, "medical_department_code": "internal_medicine",
+			},
+			SourceReferences: map[string]any{"source_kind": "test"},
+			Content: map[string]any{
+				"chief_complaint":     "咳嗽",
+				"diagnosis":           map[string]any{"diagnosis_name": "急性支气管炎", "icd10_code": "", "basis": "主诉"},
+				"surgery_injury_site": "咽喉",
+			},
+			GenerationStatus: GenerationStatusValid,
+			CreatedBy:        alwaysPersistEmployeeID,
+		})
+		if err != nil || outcome == nil || outcome.Record == nil {
+			t.Fatalf("seed contentful record: %v", err)
+		}
+		beforeDeductions := len(env.billing.deductions)
+		env.llm.set(generationContent("咳嗽", "急性支气管炎", "", false), http.StatusOK)
+		status, payload := env.generate(t, encounterID)
+		if status != http.StatusOK {
+			t.Fatalf("preserved regeneration status = %d; payload=%#v", status, payload)
+		}
+		record, err := env.store.Get(env.ctx, alwaysPersistTenantID, outcome.Record.ID)
+		if err != nil || record == nil {
+			t.Fatalf("load record: %v", err)
+		}
+		if record.WorkingContent["surgery_injury_site"] != "咽喉" {
+			t.Fatalf("seed content was overwritten: %#v", record.WorkingContent)
+		}
+		if got, _ := payload["content_preserved"].(bool); !got {
+			t.Fatalf("response content_preserved = %#v, want true", payload["content_preserved"])
+		}
+		if got := len(env.billing.deductions) - beforeDeductions; got != 0 {
+			t.Fatalf("preserved regeneration charged %d times for uncharged record, want 0", got)
+		}
+
+		// 用户详情页走的是 RunRegeneration，同样要返回 content_preserved 且不覆盖正文。
+		result, err := env.handler.RunRegeneration(env.ctx, env.payload(encounterID))
+		if err != nil {
+			t.Fatalf("RunRegeneration: %v", err)
+		}
+		if got, _ := result["content_preserved"].(bool); !got {
+			t.Fatalf("RunRegeneration content_preserved = %#v, want true", result["content_preserved"])
+		}
+		if got, _ := result["generation_status"].(string); got != GenerationStatusIncomplete {
+			t.Fatalf("RunRegeneration generation_status = %q, want %q", got, GenerationStatusIncomplete)
+		}
+		runRecord, err := env.store.Get(env.ctx, alwaysPersistTenantID, outcome.Record.ID)
+		if err != nil || runRecord == nil {
+			t.Fatalf("load record after RunRegeneration: %v", err)
+		}
+		if runRecord.WorkingContent["surgery_injury_site"] != "咽喉" {
+			t.Fatalf("RunRegeneration overwrote content: %#v", runRecord.WorkingContent)
+		}
+		if got := len(env.billing.deductions) - beforeDeductions; got != 0 {
+			t.Fatalf("RunRegeneration charged %d times, want 0", got)
+		}
+	})
+
 	// 调试日志改为追加写：多次生成必须全部保留，失败时的缺失/非法栏位清单要完整写入。
 	debugLog, err := os.ReadFile(env.debugLogPath)
 	if err != nil {

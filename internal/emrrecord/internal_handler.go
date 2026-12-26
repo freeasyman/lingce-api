@@ -298,13 +298,18 @@ func (h *InternalHandler) GenerateDirect(ctx context.Context, payload EmrWorkerR
 	if err := h.appendGeneratedProcessRecord(ctx, payload, requestID, outcome, draft.LLMResponse, draft.Result); err != nil {
 		return nil, err
 	}
+	persistedContent := draft.Result.WorkingContent
+	if outcome.ContentPreserved {
+		persistedContent = outcome.Record.WorkingContent
+	}
 	return map[string]any{
 		"code": "EMR_GENERATED", "status": "generated", "request_id": requestID,
-		"record_id": outcome.Record.ID, "working_content": draft.Result.WorkingContent,
+		"record_id": outcome.Record.ID, "working_content": persistedContent,
 		"unresolved_items":          draft.Result.UnresolvedItems,
 		"generation_status":         draft.Result.Status,
 		"generation_issues":         draft.Result.Issues,
 		"generation_failure_reason": draft.Result.FailureReason,
+		"content_preserved":         outcome.ContentPreserved,
 	}, nil
 }
 
@@ -363,8 +368,12 @@ func (h *InternalHandler) saveAndChargeGeneratedDraft(
 	if err != nil {
 		return nil, err
 	}
-	// 草稿已成功落库（合格 / 需补全 / 生成失败占位）→ 扣 1 人次 emr.visit。
-	// 幂等键 emr:record:<id>:draft 保证重复生成不会重复扣；失败只告警，不回滚。
+	// 本次结果未采用、正文保持原样时没有产出新正文，不触发扣量。
+	// 其余情况（新建空草稿、合格覆盖、空草稿写入需补全/生成失败占位）按原规则
+	// 扣 1 人次 emr.visit；幂等键 emr:record:<id>:draft 保证同一病历不重复扣。
+	if outcome.ContentPreserved {
+		return outcome, nil
+	}
 	h.chargeGeneratedDraft(ctx, payload, outcome.Record)
 	return outcome, nil
 }
@@ -510,6 +519,13 @@ func (h *InternalHandler) Generate(w http.ResponseWriter, r *http.Request) {
 	case GenerationStatusFailed:
 		message = "病历生成失败，已保存可编辑的占位病历，请医生重新生成或补全"
 	}
+	if writeOutcome.ContentPreserved {
+		message = preservedGenerationMessage(draft.Result)
+	}
+	responseContent := draft.Result.WorkingContent
+	if writeOutcome.ContentPreserved {
+		responseContent = writeOutcome.Record.WorkingContent
+	}
 	response := map[string]any{
 		"code":                      "EMR_GENERATED",
 		"status":                    "generated",
@@ -534,8 +550,9 @@ func (h *InternalHandler) Generate(w http.ResponseWriter, r *http.Request) {
 		"generation_status":         draft.Result.Status,
 		"generation_issues":         draft.Result.Issues,
 		"generation_failure_reason": draft.Result.FailureReason,
-		"working_content":           draft.Result.WorkingContent,
+		"working_content":           responseContent,
 		"unresolved_items":          draft.Result.UnresolvedItems,
+		"content_preserved":         writeOutcome.ContentPreserved,
 	}
 	logRequest := map[string]any{
 		"request":  payload,
@@ -580,8 +597,9 @@ func (h *InternalHandler) Generate(w http.ResponseWriter, r *http.Request) {
 		"record_created":            writeOutcome.Created,
 		"before_status":             writeOutcome.BeforeStatus,
 		"after_status":              writeOutcome.AfterStatus,
-		"working_content":           draft.Result.WorkingContent,
+		"working_content":           responseContent,
 		"unresolved_items":          draft.Result.UnresolvedItems,
+		"content_preserved":         writeOutcome.ContentPreserved,
 	}, nil); err != nil {
 		httputil.WriteInternalError(w, err.Error())
 		return
@@ -616,6 +634,7 @@ func (h *InternalHandler) appendGeneratedProcessRecord(ctx context.Context, req 
 	if result != nil {
 		generationStatus = result.Status
 		issues = result.Issues
+		preserved := outcome.ContentPreserved
 		switch result.Status {
 		case GenerationStatusFailed:
 			actionResult = "失败"
@@ -624,8 +643,17 @@ func (h *InternalHandler) appendGeneratedProcessRecord(ctx context.Context, req 
 				failureReason = "AI 病历生成失败，已保存占位病历"
 			}
 			actionNote = "AI 生成失败，已保存可编辑占位病历"
+			if preserved {
+				if strings.TrimSpace(result.FailureReason) == "" {
+					failureReason = "AI 病历生成失败，已保留原病历正文"
+				}
+				actionNote = "AI 重新生成失败，未采用本次结果，已保留原病历正文"
+			}
 		case GenerationStatusIncomplete:
 			actionNote = "AI 生成结果需补全，已保存草稿"
+			if preserved {
+				actionNote = "AI 重新生成结果需补全，未采用本次结果，已保留原病历正文"
+			}
 		}
 	}
 	outputInfo := map[string]any{
@@ -637,6 +665,7 @@ func (h *InternalHandler) appendGeneratedProcessRecord(ctx context.Context, req 
 		"generation_status":         generationStatus,
 		"generation_issues":         issues,
 		"generation_failure_reason": failureReason,
+		"content_preserved":         outcome.ContentPreserved,
 		"llm_status":                "succeeded",
 	}
 	if result != nil {
@@ -665,6 +694,15 @@ func (h *InternalHandler) appendGeneratedProcessRecord(ctx context.Context, req 
 		return fmt.Errorf("append generated emr process record: %w", err)
 	}
 	return nil
+}
+
+// preservedGenerationMessage 统一「重新生成未采用」的对外提示口径。
+func preservedGenerationMessage(result *emrGenerationResult) string {
+	reason := "结果需补全"
+	if result != nil && result.Status == GenerationStatusFailed {
+		reason = "生成失败"
+	}
+	return fmt.Sprintf("本次重新生成未采用：%s，已保留原病历正文", reason)
 }
 
 func stringPtrIfNotEmpty(value string) *string {
@@ -1364,17 +1402,24 @@ func (h *InternalHandler) RunRegeneration(ctx context.Context, payload EmrWorker
 	if h.resultBinder != nil {
 		_ = h.resultBinder.BindWorkerResult(ctx, payload.TenantID, payload.RecordingID, payload.EncounterID, writeOutcome.Record.ID)
 	}
+	message := "病历已按指定就诊类型重新生成"
+	responseContent := draft.Result.WorkingContent
+	if writeOutcome.ContentPreserved {
+		message = preservedGenerationMessage(draft.Result)
+		responseContent = writeOutcome.Record.WorkingContent
+	}
 	return map[string]any{
 		"code":                      "EMR_GENERATED",
 		"status":                    "generated",
-		"message":                   "病历已按指定就诊类型重新生成",
+		"message":                   message,
 		"record_id":                 writeOutcome.Record.ID,
 		"template_code":             prepared.Template.Version.TemplateCode,
-		"working_content":           draft.Result.WorkingContent,
+		"working_content":           responseContent,
 		"unresolved_items":          draft.Result.UnresolvedItems,
 		"generation_status":         draft.Result.Status,
 		"generation_issues":         draft.Result.Issues,
 		"generation_failure_reason": draft.Result.FailureReason,
+		"content_preserved":         writeOutcome.ContentPreserved,
 	}, nil
 }
 

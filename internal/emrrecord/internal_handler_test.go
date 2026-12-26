@@ -406,3 +406,48 @@ func TestExtractGenerationRequirements(t *testing.T) {
 		t.Fatalf("expected empty requirement")
 	}
 }
+
+// 回归：已有正文的判断只认实际栏位内容，空对象/占位空壳不算正文；
+// 且只有本次结果不是「合格」时才应保留正文。
+func TestShouldPreserveExistingWorkingContent(t *testing.T) {
+	placeholder := map[string]any{
+		"chief_complaint":     "",
+		"diagnosis":           map[string]any{"diagnosis_name": "", "icd10_code": "", "basis": ""},
+		"surgery_injury_site": "",
+	}
+	templatePlaceholder := map[string]any{
+		"chief_complaint": "",
+		"physical_exam":   "术前检查",
+	}
+	// 固定句式栏位的占位可能自带固定文字，必须用模板占位作为比较基准。
+	unchangedInline := map[string]any{"chief_complaint": "", "physical_exam": "术前检查"}
+	if workingContentHasActualValue(unchangedInline, templatePlaceholder) {
+		t.Fatal("unchanged inline placeholder should not count as existing content")
+	}
+	changedInline := map[string]any{"chief_complaint": "", "physical_exam": "术前检查：双眼视力差 3 年"}
+	if !workingContentHasActualValue(changedInline, templatePlaceholder) {
+		t.Fatal("modified inline content should be detected")
+	}
+	if workingContentHasActualValue(placeholder, placeholder) {
+		t.Fatal("placeholder should not count as existing content")
+	}
+	if workingContentHasActualValue(map[string]any{}, placeholder) {
+		t.Fatal("empty content should not count as existing content")
+	}
+	actual := map[string]any{"chief_complaint": "咳嗽"}
+	if !workingContentHasActualValue(actual, placeholder) {
+		t.Fatal("actual content should be detected")
+	}
+	if shouldPreserveExistingWorkingContent(GenerationStatusValid, actual, placeholder) {
+		t.Fatal("valid result must be allowed to overwrite existing content")
+	}
+	if !shouldPreserveExistingWorkingContent(GenerationStatusIncomplete, actual, placeholder) {
+		t.Fatal("incomplete result must preserve existing content")
+	}
+	if !shouldPreserveExistingWorkingContent(GenerationStatusFailed, actual, placeholder) {
+		t.Fatal("failed result must preserve existing content")
+	}
+	if shouldPreserveExistingWorkingContent(GenerationStatusIncomplete, placeholder, placeholder) {
+		t.Fatal("incomplete result must be written over placeholder content")
+	}
+}
