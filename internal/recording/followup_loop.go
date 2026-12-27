@@ -901,7 +901,21 @@ func (h *Handler) ListDoctorPatients(w http.ResponseWriter, r *http.Request) {
 		args = append(args, status)
 		argIndex++
 	}
-	query += fmt.Sprintf(" ORDER BY NULLIF(TRIM(COALESCE(rt.target_date, '')), '') ASC NULLS LAST, rt.due_at ASC NULLS LAST, rt.id DESC LIMIT $%d OFFSET $%d", argIndex, argIndex+1)
+	// 排序：复诊目标日（默认升序，最近复诊在前）/ 提醒日 / 就诊日期，支持升降序。
+	orderBy := "NULLIF(TRIM(COALESCE(rt.target_date, '')), '') ASC NULLS LAST, rt.due_at ASC NULLS LAST, rt.id DESC"
+	switch strings.TrimSpace(r.URL.Query().Get("sort")) {
+	case "target_desc":
+		orderBy = "NULLIF(TRIM(COALESCE(rt.target_date, '')), '') DESC NULLS LAST, rt.due_at ASC NULLS LAST, rt.id DESC"
+	case "due_asc":
+		orderBy = "rt.due_at ASC NULLS LAST, rt.id DESC"
+	case "due_desc":
+		orderBy = "rt.due_at DESC NULLS LAST, rt.id DESC"
+	case "visit_asc":
+		orderBy = "COALESCE(rt.visit_at, r.recorded_at) ASC NULLS LAST, rt.id DESC"
+	case "visit_desc":
+		orderBy = "COALESCE(rt.visit_at, r.recorded_at) DESC NULLS LAST, rt.id DESC"
+	}
+	query += fmt.Sprintf(" ORDER BY %s LIMIT $%d OFFSET $%d", orderBy, argIndex, argIndex+1)
 	args = append(args, pageSize, (page-1)*pageSize)
 
 	rows, err := h.service.store.pool.Query(r.Context(), query, args...)
