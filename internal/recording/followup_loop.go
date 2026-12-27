@@ -355,6 +355,7 @@ type DoctorEscalationItem struct {
 	DoctorOrders   *string `json:"doctor_orders,omitempty"`
 	Medications    *string `json:"medications,omitempty"`
 	DueAt          *string `json:"due_at,omitempty"`
+	TargetDate     *string `json:"target_date,omitempty"`
 	// 本轮联系里医助新加的信号（老字段，保留兼容）。
 	Candidates []SignalCandidateItem `json:"candidates,omitempty"`
 	// 医生交代（任务背景，原文）。
@@ -390,7 +391,7 @@ func (h *Handler) ListDoctorEscalations(w http.ResponseWriter, r *http.Request) 
 		       COALESCE(NULLIF(c.name, ''), COALESCE(rt.customer_name, ''), ''),
 		       rt.patient_age, rt.patient_gender, rt.customer_phone,
 		       COALESCE(rt.doctor_name, ''), COALESCE(dept.name, ''),
-		       COALESCE(rt.visit_at, r.recorded_at), rt.diagnosis, rt.treatment_summary, rt.doctor_orders, rt.medications, rt.due_at, COALESCE(rt.background, '')
+		       COALESCE(rt.visit_at, r.recorded_at), rt.diagnosis, rt.treatment_summary, rt.doctor_orders, rt.medications, rt.due_at, COALESCE(rt.target_date, ''), COALESCE(rt.background, '')
 		FROM followup_task_escalations e
 		JOIN recording_tasks rt ON rt.id = e.task_id AND rt.tenant_id = e.tenant_id
 		LEFT JOIN customers c ON c.id = rt.customer_id AND c.tenant_id = rt.tenant_id
@@ -429,7 +430,7 @@ func (h *Handler) ListDoctorEscalations(w http.ResponseWriter, r *http.Request) 
 		if err := rows.Scan(&item.ID, &item.TaskID, &item.Round, &item.Severity, &item.IssueSummary, &item.ReportText, &item.ReportedBy,
 			&item.ReportedByName, &reportedAt, &viewedAt, &item.Reply, &item.ReplyKind, &repliedAt, &closedAt,
 			&item.PatientName, &item.PatientAge, &item.PatientGender, &item.CustomerPhone,
-			&item.DoctorName, &item.DepartmentName, &visitAt, &item.Diagnosis, &item.Treatment, &item.DoctorOrders, &item.Medications, &dueAt, &item.Background); err != nil {
+			&item.DoctorName, &item.DepartmentName, &visitAt, &item.Diagnosis, &item.Treatment, &item.DoctorOrders, &item.Medications, &dueAt, &item.TargetDate, &item.Background); err != nil {
 			httputil.WriteInternalError(w, err.Error())
 			return
 		}
@@ -795,6 +796,7 @@ type DoctorPatientItem struct {
 	DoctorOrders     *string `json:"doctor_orders,omitempty"`
 	Medications      *string `json:"medications,omitempty"`
 	DueAt            *string `json:"due_at,omitempty"`
+	TargetDate       *string `json:"target_date,omitempty"`
 	CompletedAt      *string `json:"completed_at,omitempty"`
 	ReturnedAt       *string `json:"returned_at,omitempty"`
 	ReturnReason     *string `json:"return_reason,omitempty"`
@@ -848,7 +850,7 @@ func (h *Handler) ListDoctorPatients(w http.ResponseWriter, r *http.Request) {
 		       rt.patient_age, rt.patient_gender, rt.customer_phone, rt.anonymous_patient,
 		       COALESCE(rt.doctor_name, ''), COALESCE(dept.name, ''),
 		       COALESCE(rt.visit_at, r.recorded_at), rt.diagnosis, rt.treatment_summary, rt.doctor_orders, rt.medications,
-		       rt.due_at, rt.completed_at, rt.returned_at, rt.return_reason,
+		       rt.due_at, rt.target_date, rt.completed_at, rt.returned_at, rt.return_reason,
 		       ` + followupStatusSQL("rt") + `,
 		       COALESCE(lc.label, ''), COALESCE(lc.execution_result, ''), lc.contacted_at,
 		       COALESCE(NULLIF(le.full_name, ''), COALESCE(le.name, ''), COALESCE(NULLIF(ae.full_name, ''), COALESCE(ae.name, ''), '')),
@@ -899,7 +901,7 @@ func (h *Handler) ListDoctorPatients(w http.ResponseWriter, r *http.Request) {
 		args = append(args, status)
 		argIndex++
 	}
-	query += fmt.Sprintf(" ORDER BY rt.due_at DESC NULLS LAST, rt.id DESC LIMIT $%d OFFSET $%d", argIndex, argIndex+1)
+	query += fmt.Sprintf(" ORDER BY NULLIF(TRIM(COALESCE(rt.target_date, '')), '') ASC NULLS LAST, rt.due_at ASC NULLS LAST, rt.id DESC LIMIT $%d OFFSET $%d", argIndex, argIndex+1)
 	args = append(args, pageSize, (page-1)*pageSize)
 
 	rows, err := h.service.store.pool.Query(r.Context(), query, args...)
@@ -916,7 +918,7 @@ func (h *Handler) ListDoctorPatients(w http.ResponseWriter, r *http.Request) {
 		var rowTotal int64
 		if err := rows.Scan(&item.ID, &item.Title, &item.PatientName, &item.PatientAge, &item.PatientGender, &item.CustomerPhone, &item.AnonymousPatient,
 			&item.DoctorName, &item.DepartmentName, &visitAt, &item.Diagnosis, &item.Treatment, &item.DoctorOrders, &item.Medications,
-			&dueAt, &completedAt, &returnedAt, &item.ReturnReason, &item.Status,
+			&dueAt, &item.TargetDate, &completedAt, &returnedAt, &item.ReturnReason, &item.Status,
 			&item.FollowLabel, &item.ExecutionResult, &contactedAt, &item.ExecutorName,
 			&item.EscalationCount, &item.OpenEscalation, &rowTotal); err != nil {
 			httputil.WriteInternalError(w, err.Error())
