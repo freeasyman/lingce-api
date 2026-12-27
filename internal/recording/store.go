@@ -2591,6 +2591,9 @@ func (s *Store) ListRecordingTasks(ctx context.Context, req TaskListRequest) ([]
 		args = append(args, *req.DepartmentID)
 		argIndex++
 	}
+	if req.HasTargetDate {
+		conditions = append(conditions, "NULLIF(TRIM(COALESCE(rt.target_date, '')), '') IS NOT NULL")
+	}
 	if req.DoctorName != nil && strings.TrimSpace(*req.DoctorName) != "" {
 		conditions = append(conditions, fmt.Sprintf("COALESCE(rt.doctor_name, '') = $%d", argIndex))
 		args = append(args, strings.TrimSpace(*req.DoctorName))

@@ -832,6 +832,41 @@ type generatedTask struct {
 	EditableFields  []string `json:"editable_fields"`
 }
 
+// normalizeGeneratedTargetDate 对模型输出的复诊目标日做确定性归位：
+// 完整日期（YYYY-MM-DD）或年月（YYYY-MM）若早于就诊时间，自动 +1 年，
+// 与 contact_time 的跨年兜底保持一致；空串与非日期格式原样返回。
+// 署名：Codex
+// 时间：2026-12-27
+func normalizeGeneratedTargetDate(raw, recordedAt string) string {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return ""
+	}
+	loc := time.UTC
+	if anchor, err := time.Parse(time.RFC3339, recordedAt); err == nil {
+		loc = anchor.Location()
+	}
+	tryParse := func(layout, value string) (time.Time, bool) {
+		t, err := time.ParseInLocation(layout, value, loc)
+		return t, err == nil
+	}
+	anchor, anchorErr := time.Parse(time.RFC3339, recordedAt)
+	anchorOK := anchorErr == nil
+	if len(v) == 10 {
+		if t, ok := tryParse("2006-01-02", v); ok && anchorOK && t.Before(anchor) {
+			return t.AddDate(1, 0, 0).Format("2006-01-02")
+		}
+		return v
+	}
+	if len(v) == 7 {
+		if t, ok := tryParse("2006-01", v); ok && anchorOK && t.Before(anchor.AddDate(0, -1, 0)) {
+			return t.AddDate(1, 0, 0).Format("2006-01")
+		}
+		return v
+	}
+	return v
+}
+
 const maxGeneratedFollowupTasks = 2
 
 // saveGeneratedTasks 解析 LLM 生成结果，并把每条任务持久化到 recording_tasks。
@@ -1375,7 +1410,7 @@ func (s *Service) persistGeneratedTasks(ctx context.Context, req GenerateRequest
 			strings.TrimSpace(req.DoctorName), assignedTo, editableFieldsJSON, promptVersion,
 			response.ModelCode, rawTask, strings.TrimSpace(task.PhoneScript), strings.TrimSpace(task.WechatContent), category, patientAge, patientGender, anonymousPatient, strings.TrimSpace(task.TimeBasis),
 			strings.TrimSpace(task.QuestionFocus), strings.TrimSpace(task.EscalationHint),
-			strings.TrimSpace(task.RiskLevel), strings.TrimSpace(task.RiskNotes), strings.TrimSpace(task.ComplianceNotes), strings.TrimSpace(task.TargetDate),
+			strings.TrimSpace(task.RiskLevel), strings.TrimSpace(task.RiskNotes), strings.TrimSpace(task.ComplianceNotes), normalizeGeneratedTargetDate(strings.TrimSpace(task.TargetDate), req.RecordedAt),
 		)
 		intentCode := strings.TrimSpace(task.IntentCode)
 		if !isKnownGeneratedIntent(intentCode) {

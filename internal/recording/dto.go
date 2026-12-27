@@ -1134,6 +1134,7 @@ type TaskListRequest struct {
 	Keyword          *string     `json:"keyword,omitempty"`
 	DepartmentID     *int64      `json:"department_id,omitempty"`
 	DoctorName       *string     `json:"doctor_name,omitempty"`
+	HasTargetDate    bool        `json:"has_target_date,omitempty"`
 	Priority         *string     `json:"priority,omitempty"`
 	DueBucket        *string     `json:"due_bucket,omitempty"`
 	Sort             *string     `json:"sort,omitempty"`
