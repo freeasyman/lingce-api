@@ -51,6 +51,9 @@ type fakeRepository struct {
 	entitlementCalls       int
 	entitlementErr         error
 
+	productAccessItems []ProductAccess
+	productAccessErr   error
+
 	servicePeriodTenantID int64
 	servicePeriod         *ServicePeriod
 	servicePeriodErr      error
@@ -108,7 +111,7 @@ type fakeRepository struct {
 	// 阶段 D：扣量。deductRows/deductKeys 模拟 product_entitlements 与
 	// entitlement_ledger 的部分唯一索引；usageLedger 保存已提交的 usage 流水，
 	// 让"同键第二次不重复扣"能在内存里断言。
-	subscriptionState string // "" / paused：扣量服务闸门
+	subscriptionState string // "" / inactive / expired：扣量服务闸门
 	deductTenantID    int64
 	deductRows        []Entitlement
 	deductKeys        map[string]struct{}
@@ -138,6 +141,14 @@ type fakeRepository struct {
 // GetSubscriptionState 模拟服务闸门；单测默认正常（空串）。
 func (f *fakeRepository) GetSubscriptionState(_ context.Context, _ int64) (string, error) {
 	return f.subscriptionState, nil
+}
+
+// ListProductAccess 模拟每产品门户状态（真实口径走 e2e）。
+func (f *fakeRepository) ListProductAccess(_ context.Context, _ int64, _ string, _ time.Time) ([]ProductAccess, error) {
+	if f.productAccessErr != nil {
+		return nil, f.productAccessErr
+	}
+	return f.productAccessItems, nil
 }
 
 // GetGateProductState / InsertGateAudit 满足 Repository：gate 的数据库用例走 e2e，

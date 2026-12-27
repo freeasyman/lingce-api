@@ -125,12 +125,12 @@ func TestEnsureCommunicationQuota(t *testing.T) {
 		}
 	})
 
-	t.Run("paused and expired are propagated", func(t *testing.T) {
+	t.Run("inactive and expired are propagated", func(t *testing.T) {
 		for _, tc := range []struct {
 			reason billing.GateRejectReason
 			want   error
 		}{
-			{billing.GateReasonPaused, billing.ErrSubscriptionPaused},
+			{billing.GateReasonInactive, billing.ErrTenantInactive},
 			{billing.GateReasonExpired, billing.ErrSubscriptionExpired},
 			{billing.GateReasonNotOpened, billing.ErrProductNotOpened},
 		} {

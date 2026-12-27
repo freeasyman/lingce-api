@@ -246,10 +246,11 @@ func planRenewal(current ServicePeriod, today time.Time, rows []Entitlement, gra
 			case balance > 0:
 				newStatus = entitlementStatusActive
 			case entitlementRenewableStatus(row.Status):
-				// 这期没余额（没续购这个产品/单位）→ paused，扣量与预检都不再消费它。
-				newStatus = entitlementStatusPaused
+				// 这期没续购这个产品/单位且没有余额结转 → 不再有效（expired），
+				// 不再写 paused；客户在门户看到「已到期」，重新购买后由新额度恢复 active。
+				newStatus = entitlementStatusExpired
 			default:
-				// expired / cleared 属于人工或到期状态，续费不把它们改成 paused，保持原状。
+				// expired / cleared / voided 属于人工或到期状态，保持原状。
 				newStatus = row.Status
 			}
 		}
@@ -337,10 +338,10 @@ func planRenewal(current ServicePeriod, today time.Time, rows []Entitlement, gra
 }
 
 // entitlementRenewableStatus 判断续费时"没余额但不该改动"的例外：
-// active/paused（以及历史空值）可以按余额改状态；expired/cleared 保持原状。
+// active（以及历史空值）可以按余额改状态；expired/cleared/voided 保持原状。
 func entitlementRenewableStatus(status string) bool {
 	switch normalizeEnum(status) {
-	case "", entitlementStatusActive, entitlementStatusPaused:
+	case "", entitlementStatusActive:
 		return true
 	default:
 		return false

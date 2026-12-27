@@ -90,7 +90,7 @@ func (f *fakeRepository) RenewOrder(_ context.Context, input RenewOrderInput) (O
 }
 
 // ListExpiringTenantIDs 用与 SQL 相同的候选条件：合同 active 且 expired_on < today，
-// 或存在 period_end < today 且 active/paused 的额度行。
+// 或存在 period_end < today 且 active 的额度行。
 func (f *fakeRepository) ListExpiringTenantIDs(_ context.Context, today string) ([]int64, error) {
 	f.expireListCalls++
 	if f.expireErr != nil {
@@ -120,7 +120,7 @@ func (f *fakeRepository) ListExpiringTenantIDs(_ context.Context, today string) 
 			continue
 		}
 		for _, row := range rows {
-			if row.Status != entitlementStatusActive && row.Status != entitlementStatusPaused {
+			if row.Status != entitlementStatusActive {
 				continue
 			}
 			periodEnd, err := time.Parse("2006-01-02", row.PeriodEnd)
@@ -158,7 +158,7 @@ func (f *fakeRepository) ExpireTenant(_ context.Context, tenantID int64, today s
 	rows := f.entitlementsByTenant[tenantID]
 	expiring := make([]Entitlement, 0, len(rows))
 	for _, row := range rows {
-		if row.Status != entitlementStatusActive && row.Status != entitlementStatusPaused {
+		if row.Status != entitlementStatusActive {
 			continue
 		}
 		periodEnd, err := time.Parse("2006-01-02", row.PeriodEnd)
@@ -185,7 +185,7 @@ func (f *fakeRepository) ExpireTenant(_ context.Context, tenantID int64, today s
 		})
 	}
 	for index := range rows {
-		if rows[index].Status != entitlementStatusActive && rows[index].Status != entitlementStatusPaused {
+		if rows[index].Status != entitlementStatusActive {
 			continue
 		}
 		periodEnd, err := time.Parse("2006-01-02", rows[index].PeriodEnd)
@@ -693,8 +693,8 @@ func TestActivateOrderRenewAddsRowsForNewUnits(t *testing.T) {
 		t.Fatalf("new row period_end = %q, want 2028-11-08", record.PeriodEnd)
 	}
 	hour := findEntitlement(t, result.Entitlements, "hour", QuotaTypeOfficial)
-	if hour.Balance != Decimal("0.00") || hour.Status != entitlementStatusPaused {
-		t.Fatalf("un-renewed exhausted unit must be paused, got %+v", hour)
+	if hour.Balance != Decimal("0.00") || hour.Status != entitlementStatusExpired {
+		t.Fatalf("un-renewed exhausted unit must be expired (not paused), got %+v", hour)
 	}
 	if repo.renewCalls != 1 {
 		t.Fatalf("renew calls = %d, want 1", repo.renewCalls)

@@ -205,3 +205,37 @@ func doRequest(t *testing.T, handler http.Handler, method, target, token, body s
 	handler.ServeHTTP(response, request)
 	return response
 }
+
+// 额度接口同包返回每产品 effective/opened_ever（门户不再自己用「有任意行」算开通）。
+func TestEntitlementsIncludesProductAccess(t *testing.T) {
+	repo := &fakeRepository{
+		entitlementItems: []Entitlement{{ProductCode: "tingxie", Unit: UnitPerson, Status: "active", Balance: Decimal("0")}},
+		productAccessItems: []ProductAccess{{
+			ProductCode: "tingxie", Effective: true, OpenedEver: true, Balance: Decimal("0"),
+		}, {
+			ProductCode: "suifang", Effective: false, OpenedEver: false, Balance: Decimal("0"),
+		}},
+	}
+	module := &Module{handler: NewHandler(NewService(repo))}
+	mux := http.NewServeMux()
+	module.RegisterRoutes(mux, testJWTSecret, "")
+	adminToken := mustToken(t, 1, auth.UserTypeAdmin, nil)
+
+	response := doRequest(t, mux, http.MethodGet, "/api/v1/tenants/9/entitlements?include_zero=true", adminToken, "")
+	if response.Code != http.StatusOK {
+		t.Fatalf("status = %d, body=%s", response.Code, response.Body.String())
+	}
+	var payload EntitlementListResponse
+	if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode response: %v (%s)", err, response.Body.String())
+	}
+	if len(payload.Products) != 2 {
+		t.Fatalf("products = %+v, want 2", payload.Products)
+	}
+	if !payload.Products[0].Effective || !payload.Products[0].OpenedEver {
+		t.Fatalf("tingxie 应 effective/opened_ever=true: %+v", payload.Products[0])
+	}
+	if payload.Products[1].Effective || payload.Products[1].OpenedEver {
+		t.Fatalf("suifang 应 effective/opened_ever=false: %+v", payload.Products[1])
+	}
+}

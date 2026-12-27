@@ -172,7 +172,8 @@ func Plan(rows []SourceRow) ([]TargetGroup, []Skipped, error) {
 				Edition:     row.Edition,
 				QuotaType:   row.QuotaType,
 				PeriodEnd:   row.PeriodEnd,
-				Status:      "paused",
+				// 产品行已取消 paused 语义；参与折算的源行统一落成 active。
+				Status: "active",
 			}
 			groups[key] = group
 			order = append(order, key)

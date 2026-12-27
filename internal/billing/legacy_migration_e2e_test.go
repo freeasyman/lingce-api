@@ -306,18 +306,18 @@ func TestLegacyMigrationGuards(t *testing.T) {
 		}
 	})
 
-	t.Run("已暂停", func(t *testing.T) {
-		channelName, salesName := env.seedChannelWithSales("暂停")
-		institution := env.createInstitution("暂停门诊", "口腔", []string{"口腔科"}, channelName, salesName)
+	t.Run("已停用", func(t *testing.T) {
+		channelName, salesName := env.seedChannelWithSales("停用")
+		institution := env.createInstitution("停用门诊", "口腔", []string{"口腔科"}, channelName, salesName)
 		env.seedLegacySubscription(institution.ID, "2026-03-15", today.AddDate(0, 0, 30).Format("2006-01-02"))
 		env.activateFormalUnpaid(institution.ID, "tingxie")
-		if _, err := env.svc.SuspendInstitution(ctx, institution.ID, billing.SuspendRequest{Reason: "测试暂停"}, env.adminID); err != nil {
-			t.Fatalf("暂停失败: %v", err)
+		if _, err := env.svc.SuspendInstitution(ctx, institution.ID, billing.SuspendRequest{Reason: "测试停用"}, env.adminID); err != nil {
+			t.Fatalf("停用失败: %v", err)
 		}
 		if _, err := env.svc.MigrateLegacy(ctx, institution.ID, billing.MigrateLegacyRequest{ProductCodes: []string{"tingxie"}}, env.adminID); err == nil {
-			t.Fatal("暂停中机构迁移应被拒绝")
-		} else if !strings.Contains(err.Error(), "暂停中的机构请先恢复") {
-			t.Fatalf("暂停中机构的报错文案不对: %v", err)
+			t.Fatal("停用中机构迁移应被拒绝")
+		} else if !strings.Contains(err.Error(), billing.MessageTenantInactive) {
+			t.Fatalf("停用中机构的报错文案不对: %v", err)
 		}
 	})
 }

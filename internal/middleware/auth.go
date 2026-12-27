@@ -33,6 +33,7 @@ const (
 	runtimeSessionInvalid
 	runtimeSessionTenantInactive
 	runtimeSessionSubscriptionExpired
+	runtimeSessionNoActiveProduct
 )
 
 // SetAuthValidationPool configures the DB pool for runtime token validity checks.
@@ -90,6 +91,9 @@ func Auth(jwtSecret string) func(http.Handler) http.Handler {
 			case runtimeSessionSubscriptionExpired:
 				httputil.WriteError(w, http.StatusForbidden, "SUBSCRIPTION_EXPIRED", "服务已到期，请联系您的专属顾问续费", nil)
 				return
+			case runtimeSessionNoActiveProduct:
+				httputil.WriteError(w, http.StatusForbidden, "NO_ACTIVE_PRODUCT", "当前没有可用产品，请联系顾问开通或续费", nil)
+				return
 			}
 
 			// Add claims to context
@@ -137,34 +141,40 @@ func validateRuntimeClaims(ctx context.Context, claims *auth.Claims) (runtimeSes
 			sessionVersion int
 			employeeActive bool
 			tenantActive   bool
-			tenantPaused   bool
 			tenantAllowed  bool
 			empErr         error
 			wg             sync.WaitGroup
 		)
 		if claims.Entry == auth.EntryPortal {
-			// 门户（新产品）：服务期看合同行。
-			var canAccess bool
-			var accessErr error
-			wg.Add(2)
+			// 门户（新产品）：服务期看合同行，并要求至少 1 个产品 ProductActive（与登录 gate 同口径）。
+			var (
+				canAccess  bool
+				accessErr  error
+				hasProduct bool
+				productErr error
+			)
+			wg.Add(3)
 			go func() {
 				defer wg.Done()
 				empErr = authValidationPool.QueryRow(ctx, `
 			SELECT COALESCE(e.session_version, 1) AS session_version,
 			       CASE WHEN lower(COALESCE(e.is_active::text, 'true')) IN ('1', 't', 'true', 'yes') THEN true ELSE false END AS employee_active,
-			       CASE WHEN t.is_active::text IN ('1','t','true','TRUE') THEN true ELSE false END AS tenant_active,
-			       (t.paused_at IS NOT NULL) AS tenant_paused
+			       CASE WHEN t.is_active::text IN ('1','t','true','TRUE') THEN true ELSE false END AS tenant_active
 			FROM employees e
 			JOIN tenants t ON t.id = e.tenant_id
 			WHERE e.id = $1
 			  AND e.tenant_id = $2
 			  AND e.deleted_at IS NULL
 			  AND t.deleted_at IS NULL
-		`, claims.UserID, *claims.TenantID).Scan(&sessionVersion, &employeeActive, &tenantActive, &tenantPaused)
+		`, claims.UserID, *claims.TenantID).Scan(&sessionVersion, &employeeActive, &tenantActive)
 			}()
 			go func() {
 				defer wg.Done()
 				canAccess, accessErr = contract.CanAccess(ctx, authValidationPool, *claims.TenantID, time.Now())
+			}()
+			go func() {
+				defer wg.Done()
+				hasProduct, productErr = contract.AnyProductActive(ctx, authValidationPool, *claims.TenantID, time.Now())
 			}()
 			wg.Wait()
 			if empErr != nil {
@@ -176,7 +186,7 @@ func validateRuntimeClaims(ctx context.Context, claims *auth.Claims) (runtimeSes
 			if !employeeActive || sessionVersion != claims.SessionVersion {
 				return runtimeSessionInvalid, nil
 			}
-			if !tenantActive || tenantPaused {
+			if !tenantActive {
 				return runtimeSessionTenantInactive, nil
 			}
 			if accessErr != nil {
@@ -184,6 +194,12 @@ func validateRuntimeClaims(ctx context.Context, claims *auth.Claims) (runtimeSes
 			}
 			if !canAccess {
 				return runtimeSessionSubscriptionExpired, nil
+			}
+			if productErr != nil {
+				return runtimeSessionInvalid, fmt.Errorf("product validity check failed: %w", productErr)
+			}
+			if !hasProduct {
+				return runtimeSessionNoActiveProduct, nil
 			}
 			return runtimeSessionOK, nil
 		}
@@ -193,7 +209,6 @@ func validateRuntimeClaims(ctx context.Context, claims *auth.Claims) (runtimeSes
 			SELECT COALESCE(e.session_version, 1) AS session_version,
 			       CASE WHEN lower(COALESCE(e.is_active::text, 'true')) IN ('1', 't', 'true', 'yes') THEN true ELSE false END AS employee_active,
 			       CASE WHEN t.is_active::text IN ('1','t','true','TRUE') THEN true ELSE false END AS tenant_active,
-			       (t.paused_at IS NOT NULL) AS tenant_paused,
 			       CASE
 			         WHEN EXISTS (SELECT 1 FROM subscription_periods sp WHERE sp.tenant_id = t.id)
 			           THEN EXISTS (
@@ -211,7 +226,7 @@ func validateRuntimeClaims(ctx context.Context, claims *auth.Claims) (runtimeSes
 			  AND e.tenant_id = $2
 			  AND e.deleted_at IS NULL
 			  AND t.deleted_at IS NULL
-		`, claims.UserID, *claims.TenantID).Scan(&sessionVersion, &employeeActive, &tenantActive, &tenantPaused, &tenantAllowed)
+		`, claims.UserID, *claims.TenantID).Scan(&sessionVersion, &employeeActive, &tenantActive, &tenantAllowed)
 		if err != nil {
 			if err == pgx.ErrNoRows {
 				return runtimeSessionInvalid, nil
@@ -221,7 +236,7 @@ func validateRuntimeClaims(ctx context.Context, claims *auth.Claims) (runtimeSes
 		if !employeeActive || sessionVersion != claims.SessionVersion {
 			return runtimeSessionInvalid, nil
 		}
-		if !tenantActive || tenantPaused {
+		if !tenantActive {
 			return runtimeSessionTenantInactive, nil
 		}
 		if !tenantAllowed {

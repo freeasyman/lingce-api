@@ -20,7 +20,6 @@ const (
 	ledgerSourceOfficial = "purchase"
 
 	entitlementStatusActive  = "active"
-	entitlementStatusPaused  = "paused"
 	entitlementStatusExpired = "expired"
 	entitlementStatusCleared = "cleared"
 
@@ -103,7 +102,10 @@ type DeductLine struct {
 	Official float64 `json:"official"`
 }
 
-// DeductResult 是扣量接口的响应体：逐单位明细 + 产品最新额度 + 是否已暂停交付。
+// DeductResult 是扣量接口的响应体：逐单位明细 + 产品最新额度 + 额度是否已耗尽。
+//
+// Paused 是兼容字段：现在表示「本次涉及的单位余额已 <= 0（额度用完）」，对应行的
+// status 仍是 active；余额耗尽不会再把额度行置 paused，也不会阻止客户进入产品查看数据。
 type DeductResult struct {
 	Lines    []DeductLine  `json:"lines"`
 	Balances []Entitlement `json:"balances"`
@@ -216,7 +218,7 @@ func (s *Service) Deduct(ctx context.Context, input DeductInput) (*DeductResult,
 	if err != nil {
 		return nil, err
 	}
-	// 服务闸门优先于额度与幂等：暂停/取消的机构一律拒绝。
+	// 服务闸门优先于额度与幂等：停用/取消的机构一律拒绝。
 	// 放在开启事务之前，保证被拒绝的请求不留下任何行锁与流水。
 	state, err := s.repo.GetSubscriptionState(ctx, request.tenantID)
 	if err != nil {
@@ -521,7 +523,8 @@ type deductionPlan struct {
 
 // planDeduction 是扣量算法的纯函数部分（不碰数据库），可以完整单测。
 //
-// 对每个 unit 独立按 结转 → 试用 → 正式 扣减：
+// 对每个 unit 独立按 结转 → 试用 → 正式 扣减；余额扣到 <= 0 时只记录「额度用完」，
+// 不再把额度行置 paused（保持 active，客户仍可进入产品查看数据）。
 //
 //	remaining := 需求量
 //	① 遍历 official 行，扣 min(remaining, rollover_bal)       → 流水 source=rollover
@@ -531,7 +534,7 @@ type deductionPlan struct {
 //	  的 used 上让余额变负，流水再记一条 source=对应来源，reason 标注"超出额度"
 //
 // 只要该 unit 还有可用额度（可用额度 > 0），就允许扣成负数；可用额度为 0 时
-// 返回 ErrInsufficientEntitlement，避免在已经暂停的入口上无限超扣。
+// 返回 ErrInsufficientEntitlement，避免在额度已经用完的入口上无限超扣。
 func planDeduction(request deductRequest, rows []Entitlement) (*deductionPlan, error) {
 	grouped := make(map[string][]*plannedRow, len(request.items))
 	for index := range rows {
@@ -636,19 +639,10 @@ func planDeduction(request deductRequest, rows []Entitlement) (*deductionPlan, e
 		}
 		plan.lines = append(plan.lines, line)
 
-		// 扣完后的单位总余额（用 granted + rollover - used 推导，与 SQL 重算口径一致）；
-		// <= 0 表示该单位额度已用完，把它的所有可用行置为 paused。paused 行不参与
-		// 扣量，也不会在这里被自动恢复——额度补发由开通/续费把行重新置为 active。
-		paused := unitRemainingBalance(unitRows) <= 0
+		// 扣完后余额即使 <= 0 也只是「额度用完」：额度行保持 active，不置 paused。
+		// 余额补发由开通/续费/加量把行重新置为 active，客户仍可进入产品查看数据。
 		for _, row := range unitRows {
-			if !row.usable {
-				continue
-			}
-			status := row.status
-			if paused {
-				status = entitlementStatusPaused
-			}
-			if !row.touched() && status == row.status {
+			if !row.usable || !row.touched() {
 				continue
 			}
 			plan.changes = append(plan.changes, DeductChange{
@@ -657,7 +651,7 @@ func planDeduction(request deductRequest, rows []Entitlement) (*deductionPlan, e
 				QuotaType:   row.quotaType,
 				RolloverBal: Decimal(centsToDecimal(row.newRolloverCents)),
 				Used:        Decimal(centsToDecimal(row.newUsedCents)),
-				Status:      status,
+				Status:      row.status, // 额度行状态保持不变（active 仍是 active）
 			})
 		}
 	}
@@ -746,18 +740,6 @@ func unitAvailable(rows []*plannedRow) int64 {
 	return total
 }
 
-// unitRemainingBalance 返回扣量后一个 unit 的总余额（分），用于判断是否暂停。
-func unitRemainingBalance(rows []*plannedRow) int64 {
-	total := int64(0)
-	for _, row := range rows {
-		if !row.usable {
-			continue
-		}
-		total += row.grantedCents + row.newRolloverCents - row.newUsedCents
-	}
-	return total
-}
-
 // overdraftTarget 选出承担超扣的那一行：优先最后一行可用 official，其次最后一行可用 trial。
 func overdraftTarget(rows []*plannedRow) (*plannedRow, string) {
 	var trial *plannedRow
@@ -779,13 +761,11 @@ func overdraftTarget(rows []*plannedRow) (*plannedRow, string) {
 }
 
 // entitlementUsable 判断一行额度是否可以继续消费：
-// active（含历史空值）可以；paused/expired/cleared 都不参与扣量与预检。
+// active（含历史空值）可以；expired/cleared 以及历史遗留的 paused 都不参与扣量与预检。
 func entitlementUsable(status string) bool {
 	switch strings.ToLower(strings.TrimSpace(status)) {
 	case "", entitlementStatusActive:
 		return true
-	case entitlementStatusPaused, entitlementStatusExpired, entitlementStatusCleared:
-		return false
 	default:
 		return false
 	}

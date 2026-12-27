@@ -284,11 +284,11 @@ func main() {
 	st, m, text = call("POST", fmt.Sprintf("%s/api/v1/ops/billing/institutions/%d/activate-trial", mainBase, idA), adminToken, map[string]any{"productCodes": []string{"tingxie"}, "days": 7})
 	check("T4.1 生效中重复开通试用被拒", st == 409, fmt.Sprintf("%d %s", st, text))
 
-	// ============ T5 暂停 / 恢复 ============
-	st, m, text = call("POST", fmt.Sprintf("%s/api/v1/ops/billing/institutions/%d/suspend", mainBase, idA), adminToken, map[string]any{"reason": "E2E 暂停测试"})
-	check("T5.1 暂停成功", st == 200, fmt.Sprintf("%d %s", st, text))
+	// ============ T5 停用 / 恢复（tenants.is_active） ============
+	st, m, text = call("POST", fmt.Sprintf("%s/api/v1/ops/billing/institutions/%d/suspend", mainBase, idA), adminToken, map[string]any{"reason": "E2E 停用测试"})
+	check("T5.1 停用成功", st == 200, fmt.Sprintf("%d %s", st, text))
 	st, m, _ = login(testBase, "/api/v1/auth/login/portal", map[string]any{"username": phoneA, "password": "123456"})
-	check("T5.2 暂停后仍可登录查看(设计:仅拦消费)", st == 200, fmt.Sprintf("status=%d(消费由 subscriptionGuard 拦截)", st))
+	check("T5.2 停用后门户登录被拒(TENANT_INACTIVE)", st == 401 && str(m, "code") == "TENANT_INACTIVE", fmt.Sprintf("status=%d code=%s", st, str(m, "code")))
 	st, m, text = call("POST", fmt.Sprintf("%s/api/v1/ops/billing/institutions/%d/resume", mainBase, idA), adminToken, map[string]any{})
 	check("T5.3 恢复成功", st == 200, fmt.Sprintf("%d %s", st, text))
 	st, m, _ = login(testBase, "/api/v1/auth/login/portal", map[string]any{"username": phoneA, "password": "123456"})

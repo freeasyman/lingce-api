@@ -2,7 +2,7 @@ package emrrecord
 
 // 听写病历的「AI 增强降级」契约。
 //
-// 核心操作（保存病历 / 提交病历）永远可用；质检是 AI 增强，产品未开通、服务暂停
+// 核心操作（保存病历 / 提交病历）永远可用；质检是 AI 增强，产品未开通、机构停用
 // 或到期时跳过质检，但必须把结果显性告知医生并落库：
 //   - 接口返回 quality.status / quality.message，前端据此提示；
 //   - emr_records.quality_status / quality_status_reason / quality_status_at 留痕，
@@ -29,8 +29,9 @@ const (
 	QualityStatusSkippedNoQuota = "skipped_no_quota"
 	// QualityStatusSkippedNotOpened 表示产品未开通（白送也要查开通），本次跳过质检但保存成功。
 	QualityStatusSkippedNotOpened = "skipped_not_opened"
-	// QualityStatusSkippedPaused 表示机构服务已暂停，本次提交跳过质检但保存成功。
-	QualityStatusSkippedPaused = "skipped_subscription_paused"
+	// QualityStatusSkippedInactive 表示机构已被停用，本次提交跳过质检但保存成功。
+	// 历史数据里的 skipped_subscription_paused 仍由前端按旧文案兼容读取。
+	QualityStatusSkippedInactive = "skipped_tenant_inactive"
 	// QualityStatusSkippedExpired 表示机构服务已到期，本次提交跳过质检但保存成功。
 	QualityStatusSkippedExpired = "skipped_subscription_expired"
 )
@@ -40,7 +41,7 @@ const (
 	// QualitySkipNoQuotaMessage 是历史文案（旧数据展示用），新代码不再写入。
 	QualitySkipNoQuotaMessage   = "质检额度已用完，本次保存未执行质检；续费后可恢复，请联系您的专属顾问"
 	QualitySkipNotOpenedMessage = "该产品未开通，本次保存未执行质检；开通后可恢复质检，请联系您的专属顾问"
-	QualitySkipPausedMessage    = "服务已暂停，本次保存未执行质检；恢复服务后可恢复质检，请联系您的专属顾问"
+	QualitySkipInactiveMessage  = "机构已停用，本次保存未执行质检；恢复后可恢复质检，请联系灵策运营或您的专属顾问"
 	QualitySkipExpiredMessage   = "服务已到期，本次保存未执行质检；续费后可恢复质检，请联系您的专属顾问"
 )
 
@@ -80,7 +81,7 @@ const qualityGateAction = "emr.quality"
 // qualityRoundSkip 判断本次提交能否真实执行一轮完成级质控。
 //
 // 返回 nil 表示照常执行质检（不再扣费）；返回非 nil 表示本次跳过质检（未开通 /
-// 服务暂停 / 到期），调用方必须继续保存病历。计费未接入、UNKNOWN（fail-open）
+// 机构停用 / 到期），调用方必须继续保存病历。计费未接入、UNKNOWN（fail-open）
 // 或计费自身故障时照常质检，不能因为计费不可用把医生的核心操作拖垮。
 func (s *Service) qualityRoundSkip(ctx context.Context, tenantID int64) *QualityDegradation {
 	if s == nil || s.billing == nil {
@@ -105,10 +106,10 @@ func (s *Service) qualityRoundSkip(ctx context.Context, tenantID int64) *Quality
 		degradation.Status = QualityStatusSkippedNotOpened
 		degradation.Message = QualitySkipNotOpenedMessage
 		degradation.Reason = billing.MessageProductNotOpened
-	case billing.GateReasonPaused:
-		degradation.Status = QualityStatusSkippedPaused
-		degradation.Message = QualitySkipPausedMessage
-		degradation.Reason = billing.MessageSubscriptionPaused
+	case billing.GateReasonInactive:
+		degradation.Status = QualityStatusSkippedInactive
+		degradation.Message = QualitySkipInactiveMessage
+		degradation.Reason = billing.MessageTenantInactive
 	case billing.GateReasonExpired:
 		degradation.Status = QualityStatusSkippedExpired
 		degradation.Message = QualitySkipExpiredMessage

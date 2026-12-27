@@ -215,7 +215,7 @@ WHERE tenant_id = $1 AND source = 'correction' AND idempotency_key LIKE 'switch:
 		t.Fatalf("折算后额度应满足恒等式，异常行: %+v", verify.UnbalancedRows)
 	}
 	if verify.NullPeriodRows != 0 {
-		t.Fatalf("不应存在 active/paused 且 period_id 为 NULL 的额度行: %+v", verify.NullPeriodSample)
+		t.Fatalf("不应存在 active 且 period_id 为 NULL 的额度行: %+v", verify.NullPeriodSample)
 	}
 	if verify.ProductActiveBad != 0 {
 		t.Fatalf("受影响 (tenant, product) 的 ProductActive 应全部为 true: %+v", verify.ProductActiveSample)

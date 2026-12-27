@@ -1,7 +1,8 @@
 package billing
 
 // 服务生命周期与更正动作的数据访问层：
-//   · 暂停/恢复：只写 tenants.paused_at / paused_reason；
+//   · 停用/恢复：只写 tenants.is_active（停用原因写 paused_reason 留档），
+//     paused_at 不再写入也不参与任何判定；
 //   · 作废订单：billing_orders.status='void'；
 //   · 调额度：锁额度行后改 granted/balance 并写 correction 流水。
 //
@@ -16,46 +17,73 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// PauseTenantTx 写入暂停标记。
+// tenantActivePredicate 是判断 tenants.is_active 为真的 SQL 片段，兼容 boolean 与历史 0/1 整数列。
+const tenantActivePredicate = `lower(COALESCE(is_active::text, 'true')) IN ('1','t','true','yes')`
+
+// DeactivateTenantTx 停用机构：tenants.is_active=false（停用原因写入 paused_reason 留档）。
 //
-// 幂等由 service 层先判 paused_at 保证；这里再用条件更新兜住并发：
-// 两个并发暂停请求只有一个能写成功，另一个 RowsAffected=0（调用方按已暂停处理即可）。
-func (s *Store) PauseTenantTx(ctx context.Context, tx pgx.Tx, tenantID int64, reason string) (bool, error) {
+// 幂等由 service 层先判 is_active 保证；这里再用条件更新兜住并发：
+// 两个并发停用请求只有一个能写成功，另一个 RowsAffected=0（调用方按已停用处理即可）。
+// is_active 列在不同环境可能是 boolean 或 0/1 整数，按实际类型拼 SET 值。
+func (s *Store) DeactivateTenantTx(ctx context.Context, tx pgx.Tx, tenantID int64, reason string) (bool, error) {
+	var dataType string
+	if err := tx.QueryRow(ctx, `
+SELECT data_type FROM information_schema.columns
+WHERE table_schema = current_schema() AND table_name = 'tenants' AND column_name = 'is_active'`).Scan(&dataType); err != nil {
+		return false, fmt.Errorf("inspect tenants.is_active type: %w", err)
+	}
+	inactiveValue := "false"
+	if strings.ToLower(dataType) != "boolean" {
+		inactiveValue = "0"
+	}
 	tag, err := tx.Exec(ctx, `
 UPDATE tenants
-SET paused_at = NOW(),
+SET is_active = `+inactiveValue+`,
     paused_reason = $2,
     updated_at = NOW()
 WHERE id = $1
-  AND paused_at IS NULL`, tenantID, reason)
+  AND `+tenantActivePredicate+`
+  AND deleted_at IS NULL`, tenantID, reason)
 	if err != nil {
-		return false, fmt.Errorf("pause tenant: %w", err)
+		return false, fmt.Errorf("deactivate tenant: %w", err)
 	}
 	if tag.RowsAffected() > 0 {
 		return true, nil
 	}
-	// 已经暂停或行锁竞争导致没写：都按幂等成功处理（不重复写）。
+	// 已经停用或行锁竞争导致没写：都按幂等成功处理（不重复写）。
 	var exists bool
-	if err := tx.QueryRow(ctx, `SELECT true FROM tenants WHERE id = $1`, tenantID).Scan(&exists); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT true FROM tenants WHERE id = $1 AND deleted_at IS NULL`, tenantID).Scan(&exists); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return false, ErrInstitutionNotFound
 		}
-		return false, fmt.Errorf("classify pause conflict: %w", err)
+		return false, fmt.Errorf("classify deactivate conflict: %w", err)
 	}
 	return false, nil
 }
 
-// ResumeTenantTx 清除暂停标记；未暂停时 RowsAffected=0，由 service 按幂等处理。
-func (s *Store) ResumeTenantTx(ctx context.Context, tx pgx.Tx, tenantID int64) (bool, error) {
+// RestoreTenantTx 恢复机构：tenants.is_active=true，并清空停用原因；
+// 未停用时 RowsAffected=0，由 service 按幂等处理。
+func (s *Store) RestoreTenantTx(ctx context.Context, tx pgx.Tx, tenantID int64) (bool, error) {
+	var dataType string
+	if err := tx.QueryRow(ctx, `
+SELECT data_type FROM information_schema.columns
+WHERE table_schema = current_schema() AND table_name = 'tenants' AND column_name = 'is_active'`).Scan(&dataType); err != nil {
+		return false, fmt.Errorf("inspect tenants.is_active type: %w", err)
+	}
+	activeValue := "true"
+	if strings.ToLower(dataType) != "boolean" {
+		activeValue = "1"
+	}
 	tag, err := tx.Exec(ctx, `
 UPDATE tenants
-SET paused_at = NULL,
+SET is_active = `+activeValue+`,
     paused_reason = '',
     updated_at = NOW()
 WHERE id = $1
-  AND paused_at IS NOT NULL`, tenantID)
+  AND NOT (`+tenantActivePredicate+`)
+  AND deleted_at IS NULL`, tenantID)
 	if err != nil {
-		return false, fmt.Errorf("resume tenant: %w", err)
+		return false, fmt.Errorf("activate tenant: %w", err)
 	}
 	return tag.RowsAffected() > 0, nil
 }

@@ -9,15 +9,15 @@ import (
 	"github.com/freeasyman/lingce-api/internal/billing"
 )
 
-// 服务暂停/到期/未开通必须阻断随访生成，并把客户口径文案写进 run。
-func TestEnsureFollowupQuotaBlocksPausedExpiredNotOpened(t *testing.T) {
+// 机构停用/到期/未开通必须阻断随访生成，并把客户口径文案写进 run。
+func TestEnsureFollowupQuotaBlocksInactiveExpiredNotOpened(t *testing.T) {
 	cases := []struct {
 		name    string
 		reason  billing.GateRejectReason
 		want    error
 		message string
 	}{
-		{name: "paused", reason: billing.GateReasonPaused, want: billing.ErrSubscriptionPaused, message: billing.MessageSubscriptionPaused},
+		{name: "inactive", reason: billing.GateReasonInactive, want: billing.ErrTenantInactive, message: billing.MessageTenantInactive},
 		{name: "expired", reason: billing.GateReasonExpired, want: billing.ErrSubscriptionExpired, message: billing.MessageSubscriptionExpired},
 		{name: "not opened", reason: billing.GateReasonNotOpened, want: billing.ErrProductNotOpened, message: billing.MessageProductNotOpened},
 	}
@@ -34,7 +34,7 @@ func TestEnsureFollowupQuotaBlocksPausedExpiredNotOpened(t *testing.T) {
 			if err.Error() != tc.message {
 				t.Fatalf("message = %q, want %q", err.Error(), tc.message)
 			}
-			if strings.Contains(err.Error(), "运营") {
+			if tc.reason != billing.GateReasonInactive && strings.Contains(err.Error(), "运营") {
 				t.Fatalf("客户口径出现内部称呼: %q", err.Error())
 			}
 			if fake.deductCount() != 0 {

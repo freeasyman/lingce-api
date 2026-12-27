@@ -4,7 +4,7 @@ package billing
 //
 // 背景：contract.ProductActive 用 `JOIN subscription_periods p ON p.id = e.period_id`
 // 判断产品是否开通（见 internal/contract/contract.go）。一笔额度行只要是
-// active/paused 且 period_id 为 NULL（或指向非 active、不覆盖今天的合同行），
+// active 且 period_id 为 NULL（或指向非 active、不覆盖今天的合同行），
 // 产品就会被判「未开通」，门户 token 调产品 API 全部 403。
 //
 // 订单开通（mode=grant）与续费（mode=renew）走的是旧 billing 链路：只写

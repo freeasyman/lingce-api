@@ -569,7 +569,7 @@ func (h *Handler) ReceiveInstitutionPayment(w http.ResponseWriter, r *http.Reque
 	httputil.WriteSuccess(w, item)
 }
 
-// SuspendInstitution 暂停服务（原因必填；重复暂停幂等）。
+// SuspendInstitution 停用机构（原因必填；重复停用幂等）。
 func (h *Handler) SuspendInstitution(w http.ResponseWriter, r *http.Request) {
 	tenantID, ok := requireInstitutionID(w, r)
 	if !ok {
@@ -1292,8 +1292,8 @@ func writeInstitutionError(w http.ResponseWriter, err error) {
 		httputil.WriteError(w, http.StatusBadRequest, "PERIOD_WINDOW_INVALID", "服务期到期日不能早于开始日", nil)
 	case errors.Is(err, ErrBundleMismatch):
 		httputil.WriteError(w, http.StatusBadRequest, "BUNDLE_MISMATCH", "套餐与勾选的产品不一致", nil)
-	case errors.Is(err, ErrSubscriptionPaused):
-		httputil.WriteError(w, http.StatusConflict, "SUBSCRIPTION_PAUSED", "该机构服务已暂停，请联系运营恢复", nil)
+	case errors.Is(err, ErrTenantInactive):
+		httputil.WriteError(w, http.StatusConflict, CodeTenantInactive, MessageTenantInactive, nil)
 	case errors.Is(err, ErrOrderNotVoidable):
 		httputil.WriteError(w, http.StatusConflict, "ORDER_NOT_VOIDABLE", "订单当前状态不允许作废", nil)
 	default:
@@ -1310,8 +1310,8 @@ func conflictCode(sentinel error) string {
 		return "ADMIN_PHONE_USED"
 	case errors.Is(sentinel, ErrInstitutionCodeConflict):
 		return "INSTITUTION_CODE_USED"
-	case errors.Is(sentinel, ErrSubscriptionPaused):
-		return "SUBSCRIPTION_PAUSED"
+	case errors.Is(sentinel, ErrTenantInactive):
+		return CodeTenantInactive
 	case errors.Is(sentinel, ErrOrderNotVoidable):
 		return "ORDER_NOT_VOIDABLE"
 	case errors.Is(sentinel, ErrInvoiceStatusInvalid):

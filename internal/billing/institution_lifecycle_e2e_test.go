@@ -1,7 +1,7 @@
 package billing_test
 
 // 第 2 批集成测试（真实 PostgreSQL）：
-//   · 暂停 → 扣量/预检被拒（SUBSCRIPTION_PAUSED）→ 恢复 → 扣量通过；
+//   · 停用（tenants.is_active=false）→ 扣量/预检被拒（TENANT_INACTIVE）→ 恢复 → 扣量通过；
 //   · 作废订单：只允许未收款未核销、幂等、写 system_action_logs；
 //   · 人工调额度：正向/负向、负数越界拒绝、审批人阈值、correction 流水与消耗明细。
 //
@@ -120,66 +120,72 @@ func TestInstitutionSuspendResumeAndDeductGate(t *testing.T) {
 
 	// 扣量通过，证明基线可用。
 	if err := lifecycleDeduct(env, tenantID, "batch2:suspend:before", 1); err != nil {
-		t.Fatalf("暂停前扣量应成功: %v", err)
+		t.Fatalf("停用前扣量应成功: %v", err)
 	}
 
-	// 暂停：原因必填 + 状态变 paused + 落库。
+	// 停用：原因必填 + tenants.is_active=false + 原因落库；paused_at 不再写入。
 	if _, err := env.svc.SuspendInstitution(env.ctx, tenantID, billing.SuspendRequest{}, env.adminID); err == nil {
-		t.Fatal("暂停原因为空应被拒绝")
+		t.Fatal("停用原因为空应被拒绝")
 	}
-	paused, err := env.svc.SuspendInstitution(env.ctx, tenantID,
+	inactive, err := env.svc.SuspendInstitution(env.ctx, tenantID,
 		billing.SuspendRequest{Reason: "机房租约纠纷"}, env.adminID)
 	if err != nil {
-		t.Fatalf("暂停失败: %v", err)
+		t.Fatalf("停用失败: %v", err)
 	}
-	if paused.Status != billing.InstitutionStatusPaused || !paused.Open {
-		t.Fatalf("暂停后 status/open 不对: %s/%v", paused.Status, paused.Open)
+	if inactive.Status != billing.InstitutionStatusInactive || !inactive.Open {
+		t.Fatalf("停用后 status/open 不对: %s/%v", inactive.Status, inactive.Open)
 	}
-	if paused.PausedReason != "机房租约纠纷" || paused.PausedAt == "" {
-		t.Fatalf("暂停原因/时间未返回: %+v", paused)
+	if inactive.InactiveReason != "机房租约纠纷" {
+		t.Fatalf("停用原因未返回: %+v", inactive)
 	}
-	if paused.End != endBefore {
-		t.Fatalf("暂停不应延长/改变到期日：%s -> %s", endBefore, paused.End)
+	if inactive.End != endBefore {
+		t.Fatalf("停用不应延长/改变到期日：%s -> %s", endBefore, inactive.End)
 	}
-	var dbPausedAt *time.Time
+	var dbActive bool
 	var dbReason string
+	var dbPausedAt *time.Time
 	if err := env.pool.QueryRow(env.ctx, `
-SELECT paused_at, paused_reason FROM tenants WHERE id = $1`, tenantID).Scan(&dbPausedAt, &dbReason); err != nil {
-		t.Fatalf("读取 tenants 暂停列失败: %v", err)
+SELECT CASE WHEN lower(COALESCE(is_active::text, 'true')) IN ('1','t','true','yes') THEN true ELSE false END,
+       paused_reason, paused_at
+FROM tenants WHERE id = $1`, tenantID).Scan(&dbActive, &dbReason, &dbPausedAt); err != nil {
+		t.Fatalf("读取 tenants 停用列失败: %v", err)
 	}
-	if dbPausedAt == nil || dbReason != "机房租约纠纷" {
-		t.Fatalf("暂停未落库: at=%v reason=%q", dbPausedAt, dbReason)
+	if dbActive || dbReason != "机房租约纠纷" {
+		t.Fatalf("停用未落库: active=%v reason=%q", dbActive, dbReason)
+	}
+	if dbPausedAt != nil {
+		t.Fatalf("停用不应再写 paused_at: %v", dbPausedAt)
 	}
 
-	// 暂停期间：扣量与预检都必须拒绝，且不写流水。
+	// 停用期间：扣量与预检都必须拒绝，且不写流水。
 	ledgerBefore := ledgerCount(t, env, tenantID)
 	err = lifecycleDeduct(env, tenantID, "batch2:suspend:blocked", 1)
-	if !errors.Is(err, billing.ErrSubscriptionPaused) {
-		t.Fatalf("暂停期间扣量应返回 ErrSubscriptionPaused，实际 %v", err)
+	if !errors.Is(err, billing.ErrTenantInactive) {
+		t.Fatalf("停用期间扣量应返回 ErrTenantInactive，实际 %v", err)
 	}
 	var checkErr error
 	if checkErr = lifecycleDeductService(env).CheckQuota(env.ctx, tenantID, "yingke",
-		[]billing.DeductItem{{Unit: "person", Amount: 1}}); !errors.Is(checkErr, billing.ErrSubscriptionPaused) {
-		t.Fatalf("暂停期间预检应返回 ErrSubscriptionPaused，实际 %v", checkErr)
+		[]billing.DeductItem{{Unit: "person", Amount: 1}}); !errors.Is(checkErr, billing.ErrTenantInactive) {
+		t.Fatalf("停用期间预检应返回 ErrTenantInactive，实际 %v", checkErr)
 	}
 	if after := ledgerCount(t, env, tenantID); after != ledgerBefore {
 		t.Fatalf("被拒绝的扣量不应写流水：%d -> %d", ledgerBefore, after)
 	}
 
-	// 通知函生成不受暂停影响。
+	// 通知函生成不受停用影响。
 	documents := billing.NewDocumentService(env.svc, billing.NewStore(env.pool))
 	if _, err := documents.Generate(env.ctx, tenantID, env.adminID, billing.GenerateDocumentRequest{Kind: "formal"}); err != nil {
-		t.Fatalf("暂停期间生成通知函不应失败: %v", err)
+		t.Fatalf("停用期间生成通知函不应失败: %v", err)
 	}
 
-	// 重复暂停：幂等、不报错、原因不变。
+	// 重复停用：幂等、不报错、原因不变。
 	again, err := env.svc.SuspendInstitution(env.ctx, tenantID,
 		billing.SuspendRequest{Reason: "另一个原因"}, env.adminID)
 	if err != nil {
-		t.Fatalf("重复暂停应幂等成功: %v", err)
+		t.Fatalf("重复停用应幂等成功: %v", err)
 	}
-	if again.PausedReason != "机房租约纠纷" {
-		t.Fatalf("重复暂停不应覆盖原原因: %q", again.PausedReason)
+	if again.InactiveReason != "机房租约纠纷" {
+		t.Fatalf("重复停用不应覆盖原原因: %q", again.InactiveReason)
 	}
 
 	// 恢复：状态回到 active、到期日不变、扣量恢复。
@@ -187,7 +193,7 @@ SELECT paused_at, paused_reason FROM tenants WHERE id = $1`, tenantID).Scan(&dbP
 	if err != nil {
 		t.Fatalf("恢复失败: %v", err)
 	}
-	if resumed.Status != billing.InstitutionStatusActive || resumed.PausedAt != "" {
+	if resumed.Status != billing.InstitutionStatusActive || resumed.InactiveReason != "" {
 		t.Fatalf("恢复后状态不对: %+v", resumed)
 	}
 	if resumed.End != endBefore {
@@ -201,7 +207,7 @@ SELECT paused_at, paused_reason FROM tenants WHERE id = $1`, tenantID).Scan(&dbP
 		t.Fatalf("重复恢复应幂等成功: %v", err)
 	}
 
-	// 审计日志：暂停 + 恢复各一条。
+	// 审计日志：停用 + 恢复各一条。
 	var logs int64
 	if err := env.pool.QueryRow(env.ctx, `
 SELECT count(*) FROM system_action_logs
@@ -210,7 +216,7 @@ WHERE tenant_id = $1 AND action_code IN ('institution.suspend', 'institution.res
 		t.Fatalf("读取审计日志失败: %v", err)
 	}
 	if logs < 2 {
-		t.Fatalf("暂停/恢复审计日志应各至少 1 条，实际 %d", logs)
+		t.Fatalf("停用/恢复审计日志应各至少 1 条，实际 %d", logs)
 	}
 }
 

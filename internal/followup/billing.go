@@ -33,9 +33,9 @@ const (
 	followupBillingReason = "随访顾问-随访分析"
 	// followupQuotaExhaustedCode 是 gate 拒绝时写进 run 的失败码。
 	followupQuotaExhaustedCode = "QUOTA_EXHAUSTED"
-	// followupSubscriptionPausedCode / followupSubscriptionExpiredCode 是服务闸门
+	// followupTenantInactiveCode / followupSubscriptionExpiredCode 是服务闸门
 	// 拒绝时写进 run 的失败码，与客户侧错误码保持一致。
-	followupSubscriptionPausedCode  = billing.CodeSubscriptionPaused
+	followupTenantInactiveCode      = billing.CodeTenantInactive
 	followupSubscriptionExpiredCode = billing.CodeSubscriptionExpired
 	// followupProductNotOpenedCode 是产品未开通时写进 run 的失败码（与额度不足区分）。
 	followupProductNotOpenedCode = billing.CodeProductNotOpened
@@ -44,7 +44,7 @@ const (
 // ErrFollowupQuotaExhausted 表示预检发现随访顾问额度不足，异步 run 据此终止。
 var ErrFollowupQuotaExhausted = errors.New(billing.MessageInsufficientEntitlement)
 
-// followupGateError 让服务暂停/到期/未开通的客户文案原样写进 run，同时保留对计费层
+// followupGateError 让机构停用/到期/未开通的客户文案原样写进 run，同时保留对计费层
 // 错误链的 errors.Is/As 能力，便于调用方区分具体拒绝原因。
 type followupGateError struct {
 	message string
@@ -150,8 +150,8 @@ func (s *Service) ensureFollowupQuota(ctx context.Context, tenantID int64) error
 		return decision.Err()
 	}
 	switch decision.Reason {
-	case billing.GateReasonPaused:
-		return &followupGateError{message: billing.MessageSubscriptionPaused, cause: billing.ErrSubscriptionPaused}
+	case billing.GateReasonInactive:
+		return &followupGateError{message: billing.MessageTenantInactive, cause: billing.ErrTenantInactive}
 	case billing.GateReasonExpired:
 		return &followupGateError{message: billing.MessageSubscriptionExpired, cause: billing.ErrSubscriptionExpired}
 	case billing.GateReasonNotOpened:

@@ -81,7 +81,7 @@ func TestInternalDeductEndpointReturnsLinesAndBalances(t *testing.T) {
 		t.Fatalf("unexpected lines: %+v", result.Lines)
 	}
 	if result.Paused {
-		t.Fatal("paused must be false when quota remains")
+		t.Fatal("exhausted flag must be false when quota remains")
 	}
 	if len(result.Balances) != 1 {
 		t.Fatalf("unexpected balances: %+v", result.Balances)

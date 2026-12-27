@@ -13,13 +13,13 @@ import (
 )
 
 // 服务暂停/到期/未开通必须阻断生成入口，不能 fail-open。
-func TestEnsureContentFormGateBlocksPausedExpiredNotOpened(t *testing.T) {
+func TestEnsureContentFormGateBlocksInactiveExpiredNotOpened(t *testing.T) {
 	cases := []struct {
 		name   string
 		reason billing.GateRejectReason
 		want   error
 	}{
-		{name: "paused", reason: billing.GateReasonPaused, want: billing.ErrSubscriptionPaused},
+		{name: "inactive", reason: billing.GateReasonInactive, want: billing.ErrTenantInactive},
 		{name: "expired", reason: billing.GateReasonExpired, want: billing.ErrSubscriptionExpired},
 		{name: "not opened", reason: billing.GateReasonNotOpened, want: billing.ErrProductNotOpened},
 	}
@@ -37,7 +37,7 @@ func TestEnsureContentFormGateBlocksPausedExpiredNotOpened(t *testing.T) {
 	}
 }
 
-// 生成入口的三种拒绝统一成客户口径；文案不能出现「运营」。
+// 生成入口的拒绝统一成客户口径；机构停用文案按创始人口径允许出现「灵策运营」。
 func TestWriteContentErrorUsesCustomerGate(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -51,8 +51,8 @@ func TestWriteContentErrorUsesCustomerGate(t *testing.T) {
 			status: http.StatusConflict, code: billing.CodeSubscriptionExpired, message: billing.MessageSubscriptionExpired,
 		},
 		{
-			name: "paused", err: billing.ErrSubscriptionPaused,
-			status: http.StatusConflict, code: billing.CodeSubscriptionPaused, message: billing.MessageSubscriptionPaused,
+			name: "inactive", err: billing.ErrTenantInactive,
+			status: http.StatusForbidden, code: billing.CodeTenantInactive, message: billing.MessageTenantInactive,
 		},
 		{
 			name: "not opened", err: billing.ErrProductNotOpened,
@@ -81,7 +81,7 @@ func TestWriteContentErrorUsesCustomerGate(t *testing.T) {
 			if body.Code != tc.code || body.Message != tc.message {
 				t.Fatalf("code/message = %q/%q, want %q/%q", body.Code, body.Message, tc.code, tc.message)
 			}
-			if strings.Contains(body.Message, "运营") {
+			if tc.code != billing.CodeTenantInactive && strings.Contains(body.Message, "运营") {
 				t.Fatalf("客户口径出现内部称呼: %q", body.Message)
 			}
 		})

@@ -3,17 +3,17 @@ package billing
 // 客户侧交付闸门的统一拒绝口径。
 //
 // 六产品的所有交付入口都可能在调模型/落库之前先过 CheckQuota（或内部扣量接口），
-// 计费层会把「服务暂停 / 服务到期 / 额度不足」三种情况返回给产品端。历史实现里
-// 各产品自己定义错误码与文案，既有「额度已用完，请及时联系客服，加购增量包」这种
-// 不一致的写法，也有把暂停/到期当成计费故障 fail-open 的漏洞。
+// 计费层会把「机构已停用 / 服务到期 / 产品未开通 / 额度不足」返回给产品端。
+// 机构停用已不是「暂停服务」，统一使用 TENANT_INACTIVE +「机构已停用，请联系灵策运营
+// 或您的专属顾问」；产品行不再有 paused 语义。
 //
-// 这里把三种拒绝收敛成唯一的 (HTTP 状态码, 错误码, 客户文案)：
+// 这里把拒绝收敛成唯一的 (HTTP 状态码, 错误码, 客户文案)：
+//   - 机构已停用：TENANT_INACTIVE + 「机构已停用，请联系灵策运营或您的专属顾问」
 //   - 服务到期：SUBSCRIPTION_EXPIRED + 「服务已到期，请联系您的专属顾问」
-//   - 服务暂停：SUBSCRIPTION_PAUSED  + 「服务已暂停，请联系您的专属顾问」
+//   - 产品未开通：PRODUCT_NOT_OPENED + 「该产品未开通，请联系顾问开通试用或正式」
 //   - 额度不足：INSUFFICIENT_ENTITLEMENT + 「当前额度已用完，请联系客服加购增量包」
 //
-// 运营端自己的错误提示（例如「该机构服务已暂停，请联系运营恢复」）不走这里，
-// 仍保留在 institution_handler 的内部口径中。
+// 运营端自己的错误提示不走这里，仍保留在 institution_handler 的内部口径中。
 
 import (
 	"errors"
@@ -25,8 +25,8 @@ const (
 	CodeProductNotOpened = "PRODUCT_NOT_OPENED"
 	// CodeSubscriptionExpired 表示服务期已到期，新的交付不再执行。
 	CodeSubscriptionExpired = "SUBSCRIPTION_EXPIRED"
-	// CodeSubscriptionPaused 表示机构服务被暂停，新的交付不再执行。
-	CodeSubscriptionPaused = "SUBSCRIPTION_PAUSED"
+	// CodeTenantInactive 表示机构已被停用，新的交付不再执行。
+	CodeTenantInactive = "TENANT_INACTIVE"
 	// CodeInsufficientEntitlement 表示额度不足以完成本次交付。
 	CodeInsufficientEntitlement = "INSUFFICIENT_ENTITLEMENT"
 
@@ -34,8 +34,8 @@ const (
 	MessageProductNotOpened = "该产品未开通，请联系顾问开通试用或正式"
 	// MessageSubscriptionExpired 是客户侧到期文案，不能出现「运营」等内部称呼。
 	MessageSubscriptionExpired = "服务已到期，请联系您的专属顾问"
-	// MessageSubscriptionPaused 是客户侧暂停文案。
-	MessageSubscriptionPaused = "服务已暂停，请联系您的专属顾问"
+	// MessageTenantInactive 是机构停用的统一文案（与登录/会话校验同口径）。
+	MessageTenantInactive = "机构已停用，请联系灵策运营或您的专属顾问"
 	// MessageInsufficientEntitlement 是客户侧额度不足文案。
 	MessageInsufficientEntitlement = "当前额度已用完，请联系客服加购增量包"
 )
@@ -54,7 +54,7 @@ var ErrProductNotOpened = errors.New("billing: product is not opened for tenant"
 
 // GateRejection 把交付闸门错误翻译成客户侧口径。
 //
-// 识别四种情况（未开通 / 到期 / 暂停 / 额度不足）；计费自身故障（连不上库、参数错误等）
+// 识别四种情况（未开通 / 到期 / 机构停用 / 额度不足）；计费自身故障（连不上库、参数错误等）
 // 返回 ok=false，调用方仍按各自既有策略 fail-open，不能因为计费故障拖垮业务。
 func GateRejection(err error) (*CustomerGate, bool) {
 	if err == nil {
@@ -73,11 +73,11 @@ func GateRejection(err error) (*CustomerGate, bool) {
 			Code:    CodeSubscriptionExpired,
 			Message: MessageSubscriptionExpired,
 		}, true
-	case errors.Is(err, ErrSubscriptionPaused):
+	case errors.Is(err, ErrTenantInactive):
 		return &CustomerGate{
-			Status:  http.StatusConflict,
-			Code:    CodeSubscriptionPaused,
-			Message: MessageSubscriptionPaused,
+			Status:  http.StatusForbidden,
+			Code:    CodeTenantInactive,
+			Message: MessageTenantInactive,
 		}, true
 	case errors.Is(err, ErrInsufficientEntitlement):
 		gate := &CustomerGate{
@@ -95,7 +95,7 @@ func GateRejection(err error) (*CustomerGate, bool) {
 	}
 }
 
-// IsGateRejection 判断错误是否属于三种客户侧交付拒绝之一。
+// IsGateRejection 判断错误是否属于客户侧交付拒绝之一。
 func IsGateRejection(err error) bool {
 	_, ok := GateRejection(err)
 	return ok

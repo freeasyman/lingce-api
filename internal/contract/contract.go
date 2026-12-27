@@ -108,6 +108,7 @@ SELECT EXISTS (SELECT 1 FROM subscription_periods WHERE tenant_id = $1)
 // 产品是否可用同时受「合同期」与「行级有效期」约束，两者取交集：
 //
 //	· 合同行必须覆盖今天；
+//	· 额度行必须是 active（余额为 0 也算已开通，余额不是「是否开通」的判断条件）；
 //	· 额度行必须已到 effective_from（NULL 视为立即生效）；
 //	· 额度行的 period_end 必须覆盖今天。
 //
@@ -115,28 +116,54 @@ SELECT EXISTS (SELECT 1 FROM subscription_periods WHERE tenant_id = $1)
 // 只有未生效行（下期新勾选产品）同样不会被判为已开通。
 func ProductActive(ctx context.Context, q Queryer, tenantID int64, productCode string, now time.Time) (bool, error) {
 	var ok bool
+	err := q.QueryRow(ctx, productActiveSQL, tenantID, productCode, now).Scan(&ok)
+	if err != nil {
+		return false, fmt.Errorf("contract: product active: %w", err)
+	}
+	return ok, nil
+}
+
+// AnyProductActive 判断租户当前是否至少有 1 个产品满足 ProductActive 的口径。
+//
+// 门户登录 gate 用它与 ProductActive 保持唯一口径：只要合同覆盖今天且存在一个
+// active 且行级有效期覆盖今天的额度行，就放行；否则由调用方给出明确错误码。
+func AnyProductActive(ctx context.Context, q Queryer, tenantID int64, now time.Time) (bool, error) {
+	var ok bool
 	err := q.QueryRow(ctx, `
 SELECT EXISTS (
     SELECT 1
     FROM product_entitlements e
     JOIN subscription_periods p ON p.id = e.period_id
     WHERE e.tenant_id = $1
+      AND e.product_code <> ''
+      AND e.status = 'active'
+      AND (e.effective_from IS NULL OR e.effective_from <= $2::date)
+      AND e.period_end >= $2::date
+      AND p.status = 'active'
+      AND p.started_on <= $2::date
+      AND p.expired_on >= $2::date
+)`, tenantID, now).Scan(&ok)
+	if err != nil {
+		return false, fmt.Errorf("contract: any product active: %w", err)
+	}
+	return ok, nil
+}
+
+// productActiveSQL 是 ProductActive 的唯一判定 SQL（AnyProductActive 复用同一口径）。
+const productActiveSQL = `
+SELECT EXISTS (
+    SELECT 1
+    FROM product_entitlements e
+    JOIN subscription_periods p ON p.id = e.period_id
+    WHERE e.tenant_id = $1
       AND e.product_code = $2
-      AND (
-        e.status = 'active'
-        OR (e.status = 'paused' AND e.granted > 0)
-      )
+      AND e.status = 'active'
       AND (e.effective_from IS NULL OR e.effective_from <= $3::date)
       AND e.period_end >= $3::date
       AND p.status = 'active'
       AND p.started_on <= $3::date
       AND p.expired_on >= $3::date
-)`, tenantID, productCode, now).Scan(&ok)
-	if err != nil {
-		return false, fmt.Errorf("contract: product active: %w", err)
-	}
-	return ok, nil
-}
+)`
 
 // Primary 返回主体合同（formal/trial 中覆盖今天的那条；没有则返回 nil）。
 func Primary(ctx context.Context, q Queryer, tenantID int64, now time.Time) (*Contract, error) {

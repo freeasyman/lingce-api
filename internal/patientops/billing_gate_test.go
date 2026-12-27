@@ -13,13 +13,13 @@ import (
 )
 
 // 服务暂停/到期必须阻断客户总监的生成入口，不能 fail-open。
-func TestEnsureQuotaBlocksPausedAndExpired(t *testing.T) {
+func TestEnsureQuotaBlocksInactiveAndExpired(t *testing.T) {
 	cases := []struct {
 		name string
 		err  error
 		want error
 	}{
-		{name: "paused", err: billing.ErrSubscriptionPaused, want: billing.ErrSubscriptionPaused},
+		{name: "inactive", err: billing.ErrTenantInactive, want: billing.ErrTenantInactive},
 		{name: "expired", err: billing.ErrSubscriptionExpired, want: billing.ErrSubscriptionExpired},
 	}
 	for _, tc := range cases {
@@ -48,7 +48,7 @@ func TestWriteQuotaExhaustedUsesCustomerGate(t *testing.T) {
 		message string
 	}{
 		{name: "expired", err: billing.ErrSubscriptionExpired, status: http.StatusConflict, code: billing.CodeSubscriptionExpired, message: billing.MessageSubscriptionExpired},
-		{name: "paused", err: billing.ErrSubscriptionPaused, status: http.StatusConflict, code: billing.CodeSubscriptionPaused, message: billing.MessageSubscriptionPaused},
+		{name: "inactive", err: billing.ErrTenantInactive, status: http.StatusForbidden, code: billing.CodeTenantInactive, message: billing.MessageTenantInactive},
 		{
 			name:    "insufficient",
 			err:     &quotaExhaustedError{insufficient: &billing.InsufficientEntitlementError{Unit: "shot", Current: 0, Required: 1, Shortfall: 1}},
@@ -74,7 +74,7 @@ func TestWriteQuotaExhaustedUsesCustomerGate(t *testing.T) {
 			if body.Code != tc.code || body.Message != tc.message {
 				t.Fatalf("code/message = %q/%q, want %q/%q", body.Code, body.Message, tc.code, tc.message)
 			}
-			if strings.Contains(body.Message, "运营") {
+			if tc.code != billing.CodeTenantInactive && strings.Contains(body.Message, "运营") {
 				t.Fatalf("客户口径出现内部称呼: %q", body.Message)
 			}
 		})

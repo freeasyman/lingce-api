@@ -230,7 +230,8 @@ func buildInstitution(base institutionBaseRow, departments []string, entitlement
 		Mode:    mode,
 		// 历史试用次数（含当前），列表/详情展示「已试用 N 次」。
 		TrialCount: base.TrialCount,
-		// 暂停仍然算「已开通」：服务期未结束，只是扣量与登录闸门被临时关上。
+		// 停用是独立于服务期的覆盖态，仍算「已开通」档案（服务期未结束）；
+		// 只是登录/扣量闸门被关上，恢复后立即可用。
 		Open:         status != InstitutionStatusUnopened,
 		Status:       status,
 		Products:     buildInstitutionProducts(entitlements, mode, today),
@@ -241,11 +242,8 @@ func buildInstitution(base institutionBaseRow, departments []string, entitlement
 		Logs:         []InstitutionLog{},
 		Documents:    []InstitutionDocument{},
 	}
-	if base.PausedAt != nil {
-		item.PausedAt = base.PausedAt.Format("2006-01-02 15:04")
-	}
-	if base.PausedAt != nil {
-		item.PausedReason = base.PausedReason
+	if !base.IsActive {
+		item.InactiveReason = base.InactiveReason
 	}
 	if item.Departments == nil {
 		item.Departments = []string{}
@@ -254,15 +252,15 @@ func buildInstitution(base institutionBaseRow, departments []string, entitlement
 }
 
 // institutionStatus 推导机构服务状态，优先级：
-// 已暂停 > 未开通 > 已过期 > 试用中 > 正式。
+// 已停用（is_active=false 的覆盖态）> 未开通 > 已过期 > 试用中 > 正式。
 //
 // 唯一口径：主体合同行（formal/trial）是否覆盖今天。体验行不参与状态推导。
 // 「已过期」覆盖两类：有 active 主体行但到期日已过，或仅有 expired 审计行。
 func institutionStatus(base institutionBaseRow, today time.Time) string {
-	// 暂停优先于到期：暂停期间即使跨过到期日，状态徽标仍显示「已暂停」，
-	// 扣量闸门返回 SUBSCRIPTION_PAUSED；恢复后自然落到「已到期」。
-	if base.PausedAt != nil {
-		return InstitutionStatusPaused
+	// 停用优先于到期：停用期间即使跨过到期日，状态徽标仍显示「已停用」，
+	// 扣量闸门返回 TENANT_INACTIVE；恢复后自然落到「已到期」。
+	if !base.IsActive {
+		return InstitutionStatusInactive
 	}
 	primary := primaryCoveringType(base, today)
 	if primary == "" {
