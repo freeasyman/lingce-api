@@ -321,10 +321,14 @@ func (s *Store) ListFollowupTaskFilterOptions(ctx context.Context, tenantID int6
 	}
 	executorRows.Close()
 
-	doctors := make([]string, 0)
+	// doctors 带所属科室，前端按“科室→医生”联动筛选。
+	doctors := make([]map[string]any, 0)
 	rows, err = s.pool.Query(ctx, `
-		SELECT DISTINCT trim(rt.doctor_name)
+		SELECT DISTINCT trim(rt.doctor_name), dep.id, COALESCE(dep.name, '')
 		FROM recording_tasks rt
+		JOIN recordings r ON r.id = rt.recording_id AND r.tenant_id = rt.tenant_id
+		JOIN employees e ON e.id = r.employee_id
+		JOIN departments dep ON dep.id = e.department_id
 		WHERE rt.tenant_id = $1
 		  AND rt.source_type IN ('follow_up', 'followup')
 		  AND NULLIF(trim(COALESCE(rt.doctor_name, '')), '') IS NOT NULL
@@ -334,11 +338,13 @@ func (s *Store) ListFollowupTaskFilterOptions(ctx context.Context, tenantID int6
 	}
 	for rows.Next() {
 		var name string
-		if err := rows.Scan(&name); err != nil {
+		var deptID int64
+		var deptName string
+		if err := rows.Scan(&name, &deptID, &deptName); err != nil {
 			rows.Close()
 			return nil, err
 		}
-		doctors = append(doctors, name)
+		doctors = append(doctors, map[string]any{"name": name, "department_id": deptID, "department_name": deptName})
 	}
 	rows.Close()
 	return map[string]any{"departments": departments, "doctors": doctors, "executors": executors}, nil

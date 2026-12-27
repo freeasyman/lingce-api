@@ -2666,6 +2666,10 @@ func (s *Store) ListRecordingTasks(ctx context.Context, req TaskListRequest) ([]
 			orderBy = "rt.due_at ASC NULLS LAST, rt.created_at DESC, rt.id DESC"
 		case "due_at_desc":
 			orderBy = "rt.due_at DESC NULLS LAST, rt.created_at DESC, rt.id DESC"
+		case "visit_at_desc":
+			orderBy = "COALESCE(rt.visit_at, r.recorded_at) DESC NULLS LAST, rt.created_at DESC, rt.id DESC"
+		case "visit_at_asc":
+			orderBy = "COALESCE(rt.visit_at, r.recorded_at) ASC NULLS LAST, rt.created_at DESC, rt.id DESC"
 		case "workspace_priority":
 			// 工作台「优先处理」的排序口径：逾期优先，其次按优先级，再按计划联系时间。
 			orderBy = `(rt.execution_status = 'to_execute' AND rt.due_at IS NOT NULL AND rt.due_at < NOW()) DESC,
@@ -2689,8 +2693,10 @@ func (s *Store) ListRecordingTasks(ctx context.Context, req TaskListRequest) ([]
 		       rt.assigned_to, NULL::bigint AS assigned_by, rt.assignment_status, rt.execution_status,
 		       rt.status, rt.due_at AS due_date, rt.completed_at, NULL::bigint AS completed_by,
 		       NULL::timestamp AS cancelled_at, NULL::text AS cancel_reason,
-		       rt.returned_at, rt.returned_by, rt.return_reason, rt.created_at, rt.updated_at
+		       rt.returned_at, rt.returned_by, rt.return_reason, rt.created_at, rt.updated_at,
+		       COALESCE(rt.visit_at, r.recorded_at) AS visit_at
 		FROM recording_tasks rt
+		LEFT JOIN recordings r ON r.id = rt.recording_id AND r.tenant_id = rt.tenant_id
 		LEFT JOIN customers c ON c.id = rt.customer_id AND c.tenant_id = rt.tenant_id
 		LEFT JOIN LATERAL (
 			SELECT COALESCE(d.name, '') AS name
@@ -2725,6 +2731,7 @@ func (s *Store) ListRecordingTasks(ctx context.Context, req TaskListRequest) ([]
 			&t.CustomerName, &t.RecordingCustomerName, &t.CustomerPhone, &t.Priority, &t.Script, &t.ContactReason, &t.Background, &t.Evidence, &t.ContactMethod, &t.DoctorName, &t.DepartmentName, &t.TaskCategory, &t.AnonymousPatient, &t.PatientAge, &t.PatientGender, &t.PhoneScript, &t.WechatContent, &t.ExecutionResult, &t.ExecutionDifficulty, &t.DoctorEscalation, &t.EscalationStatus, &t.EscalationResolution, &t.NextContactAt, &t.PatientReplied, &t.RevisitAttended, &t.IssueResolved, &t.PatientUnderstanding, &t.TimeBasis, &t.QuestionFocus, &t.EscalationHint, &t.RiskLevel, &t.RiskNotes, &t.ComplianceNotes, &t.SourceType, &t.SourceDetail,
 			&t.AssignedTo, &t.AssignedBy, &t.AssignmentStatus, &t.ExecutionStatus, &t.Status, &t.DueDate, &t.CompletedAt,
 			&t.CompletedBy, &t.CancelledAt, &t.CancelReason, &t.ReturnedAt, &t.ReturnedBy, &t.ReturnReason, &t.CreatedAt, &t.UpdatedAt,
+			&t.VisitAt,
 		); err != nil {
 			return nil, 0, fmt.Errorf("failed to scan task: %w", err)
 		}
