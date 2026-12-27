@@ -867,6 +867,52 @@ func normalizeGeneratedTargetDate(raw, recordedAt string) string {
 	return v
 }
 
+// normalizeDueAgainstTarget 对带复诊目标日的任务做“提醒日贴着目标日”的确定性校验：
+// 目标日为完整日期（YYYY-MM-DD）→ 直接作为 D；为年月（YYYY-MM）→ 按“就诊日 +
+// 月份差（同月同日）”推算 D；提醒日早于 D-3 天、或晚于 D，均归位到 D-3 天 10:00。
+// 差距 ≤10 天的保持模型原值（如“七副药次日确认、6 天后服完”）。空目标日不改。
+// 署名：Codex
+// 时间：2026-12-27
+func normalizeDueAgainstTarget(dueAt time.Time, rawTarget, recordedAt string) time.Time {
+	target := strings.TrimSpace(rawTarget)
+	if target == "" {
+		return dueAt
+	}
+	loc := hospitalLocalLocation()
+	if anchor, err := time.Parse(time.RFC3339, recordedAt); err == nil {
+		loc = anchor.Location()
+	}
+	var targetDay time.Time
+	switch len(target) {
+	case 10: // YYYY-MM-DD
+		t, err := time.ParseInLocation("2006-01-02", target, loc)
+		if err != nil {
+			return dueAt
+		}
+		targetDay = t
+	case 7: // YYYY-MM：目标月 = 就诊月 + 月差（同月同日）
+		t, err := time.ParseInLocation("2006-01", target, loc)
+		anchor, aerr := time.Parse(time.RFC3339, recordedAt)
+		if err != nil || aerr != nil {
+			return dueAt
+		}
+		monthDiff := (t.Year()-anchor.Year())*12 + int(t.Month()) - int(anchor.Month())
+		d := anchor.AddDate(0, monthDiff, 0)
+		if d.Day() != anchor.Day() { // 月末溢出（如 1月31日 +1 月）
+			last := time.Date(t.Year(), t.Month()+1, 0, 0, 0, 0, 0, loc)
+			d = time.Date(t.Year(), t.Month(), last.Day(), 0, 0, 0, 0, loc)
+		}
+		targetDay = d
+	default:
+		return dueAt
+	}
+	const maxGap = 10 * 24 * time.Hour
+	if dueAt.After(targetDay) || targetDay.Sub(dueAt) > maxGap {
+		return time.Date(targetDay.Year(), targetDay.Month(), targetDay.Day()-3, 10, 0, 0, 0, loc)
+	}
+	return dueAt
+}
+
 const maxGeneratedFollowupTasks = 2
 
 // saveGeneratedTasks 解析 LLM 生成结果，并把每条任务持久化到 recording_tasks。
@@ -1333,6 +1379,9 @@ func (s *Service) persistGeneratedTasks(ctx context.Context, req GenerateRequest
 		if anchor, aerr := time.Parse(time.RFC3339, req.RecordedAt); aerr == nil && dueAt.Before(anchor) {
 			dueAt = dueAt.AddDate(1, 0, 0)
 		}
+		// 确定性归位：提醒日必须贴着目标日。带复诊目标日的任务，若提醒日距目标日
+		// 超过 10 天（模型把“确认类”与远期复查合并、误排次日），归位到目标日前 3 天。
+		dueAt = normalizeDueAgainstTarget(dueAt, strings.TrimSpace(task.TargetDate), req.RecordedAt)
 		rawTask, err := json.Marshal(task)
 		if err != nil {
 			return fmt.Errorf("marshal generated task %d payload: %w", index, err)
