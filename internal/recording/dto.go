@@ -1208,6 +1208,7 @@ type TaskResponse struct {
 	ReturnedBy            *int64   `json:"returned_by,omitempty"`
 	ReturnReason          *string  `json:"return_reason,omitempty"`
 	VisitAt               *string  `json:"visit_at,omitempty"`
+	TargetDate            *string  `json:"target_date,omitempty"`
 	Diagnosis             *string  `json:"diagnosis,omitempty"`
 	TreatmentSummary      *string  `json:"treatment_summary,omitempty"`
 	DoctorOrders          *string  `json:"doctor_orders,omitempty"`

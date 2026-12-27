@@ -2693,7 +2693,7 @@ func (s *Store) ListRecordingTasks(ctx context.Context, req TaskListRequest) ([]
 		       rt.assigned_to, NULL::bigint AS assigned_by, rt.assignment_status, rt.execution_status,
 		       rt.status, rt.due_at AS due_date, rt.completed_at, NULL::bigint AS completed_by,
 		       NULL::timestamp AS cancelled_at, NULL::text AS cancel_reason,
-		       rt.returned_at, rt.returned_by, rt.return_reason, rt.created_at, rt.updated_at,
+		       rt.returned_at, rt.returned_by, rt.return_reason, rt.created_at, rt.updated_at, rt.target_date,
 		       COALESCE(rt.visit_at, r.recorded_at) AS visit_at
 		FROM recording_tasks rt
 		LEFT JOIN recordings r ON r.id = rt.recording_id AND r.tenant_id = rt.tenant_id
@@ -2731,7 +2731,7 @@ func (s *Store) ListRecordingTasks(ctx context.Context, req TaskListRequest) ([]
 			&t.CustomerName, &t.RecordingCustomerName, &t.CustomerPhone, &t.Priority, &t.Script, &t.ContactReason, &t.Background, &t.Evidence, &t.ContactMethod, &t.DoctorName, &t.DepartmentName, &t.TaskCategory, &t.AnonymousPatient, &t.PatientAge, &t.PatientGender, &t.PhoneScript, &t.WechatContent, &t.ExecutionResult, &t.ExecutionDifficulty, &t.DoctorEscalation, &t.EscalationStatus, &t.EscalationResolution, &t.NextContactAt, &t.PatientReplied, &t.RevisitAttended, &t.IssueResolved, &t.PatientUnderstanding, &t.TimeBasis, &t.QuestionFocus, &t.EscalationHint, &t.RiskLevel, &t.RiskNotes, &t.ComplianceNotes, &t.SourceType, &t.SourceDetail,
 			&t.AssignedTo, &t.AssignedBy, &t.AssignmentStatus, &t.ExecutionStatus, &t.Status, &t.DueDate, &t.CompletedAt,
 			&t.CompletedBy, &t.CancelledAt, &t.CancelReason, &t.ReturnedAt, &t.ReturnedBy, &t.ReturnReason, &t.CreatedAt, &t.UpdatedAt,
-			&t.VisitAt,
+			&t.TargetDate, &t.VisitAt,
 		); err != nil {
 			return nil, 0, fmt.Errorf("failed to scan task: %w", err)
 		}
@@ -2753,7 +2753,7 @@ func (s *Store) GetTaskByID(ctx context.Context, id int64, followupOnly bool) (*
 		       rt.assigned_to, NULL::bigint AS assigned_by, rt.assignment_status, rt.execution_status,
 		       rt.status, rt.due_at AS due_date, rt.completed_at, NULL::bigint AS completed_by,
 		       NULL::timestamp AS cancelled_at, NULL::text AS cancel_reason,
-		       rt.returned_at, rt.returned_by, rt.return_reason,
+		       rt.returned_at, rt.returned_by, rt.return_reason, rt.target_date,
 		       rt.reopened_from_round, rt.last_contact_round, rt.last_escalation_round,
 		       COALESCE(rt.visit_at, visit_recording.recorded_at) AS visit_at,
 		       rt.diagnosis, rt.treatment_summary, rt.doctor_orders, rt.medications, rt.doctor_employee_id, rt.intent_code, rt.signal_subset,
@@ -2782,7 +2782,7 @@ func (s *Store) GetTaskByID(ctx context.Context, id int64, followupOnly bool) (*
 		&t.ID, &t.TenantID, &t.RecordingID, &t.TaskType, &t.Title, &t.Description,
 		&t.CustomerName, &t.RecordingCustomerName, &t.CustomerPhone, &t.Priority, &t.Script, &t.ContactReason, &t.Background, &t.Evidence, &t.ContactMethod, &t.DoctorName, &t.DepartmentName, &t.TaskCategory, &t.AnonymousPatient, &t.PatientAge, &t.PatientGender, &t.PhoneScript, &t.WechatContent, &t.ExecutionResult, &t.ExecutionDifficulty, &t.DoctorEscalation, &t.EscalationStatus, &t.EscalationResolution, &t.NextContactAt, &t.PatientReplied, &t.RevisitAttended, &t.IssueResolved, &t.PatientUnderstanding, &t.TimeBasis, &t.QuestionFocus, &t.EscalationHint, &t.RiskLevel, &t.RiskNotes, &t.ComplianceNotes, &t.SourceType, &t.SourceDetail,
 		&t.AssignedTo, &t.AssignedBy, &t.AssignmentStatus, &t.ExecutionStatus, &t.Status, &t.DueDate, &t.CompletedAt,
-		&t.CompletedBy, &t.CancelledAt, &t.CancelReason, &t.ReturnedAt, &t.ReturnedBy, &t.ReturnReason,
+		&t.CompletedBy, &t.CancelledAt, &t.CancelReason, &t.ReturnedAt, &t.ReturnedBy, &t.ReturnReason, &t.TargetDate,
 		&t.ReopenedFromRound, &t.LastContactRound, &t.LastEscalationRound, &t.VisitAt,
 		&t.Diagnosis, &t.TreatmentSummary, &t.DoctorOrders, &t.Medications, &t.DoctorEmployeeID, &t.IntentCode, &signalSubsetJSON,
 		&t.CreatedAt, &t.UpdatedAt,

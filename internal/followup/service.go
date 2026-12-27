@@ -817,6 +817,7 @@ type generatedTask struct {
 	TimeBasis       string   `json:"time_basis"`
 	Title           string   `json:"title"`
 	ContactTime     string   `json:"contact_time"`
+	TargetDate      string   `json:"target_date"`
 	Purpose         string   `json:"purpose"`
 	Background      string   `json:"background"`
 	Script          string   `json:"script"`
@@ -1349,7 +1350,7 @@ func (s *Service) persistGeneratedTasks(ctx context.Context, req GenerateRequest
 			INSERT INTO recording_tasks (
 				tenant_id, recording_id, customer_id, customer_name, customer_phone,
 				title, description, script, status, priority, due_at,
-				source_type, source_detail, contact_reason, encounter_id,
+				source_type, source_detail, contact_reason, encounter_id, target_date,
 				purpose, background, evidence, contact_method, doctor_name,
 				assigned_to, assigned_by,
 				editable_fields, generation_source, generation_prompt_version,
@@ -1359,7 +1360,7 @@ func (s *Service) persistGeneratedTasks(ctx context.Context, req GenerateRequest
 			VALUES (
 				$1, $2, $3, $4,
 				$5, NULLIF($6, ''), $7, NULLIF($8, ''), 'to_execute', 'medium', $9,
-				'follow_up', 'followup.task-generation', NULLIF($10, ''), $11,
+				'follow_up', 'followup.task-generation', NULLIF($10, ''), $11, NULLIF($34, ''),
 				NULLIF($12, ''), NULLIF($13, ''), NULLIF($14, ''),
 				NULLIF($15, ''), NULLIF($16, ''),
 				$17::integer, CASE WHEN $17::integer IS NULL THEN NULL ELSE 'partnership' END,
@@ -1374,7 +1375,7 @@ func (s *Service) persistGeneratedTasks(ctx context.Context, req GenerateRequest
 			strings.TrimSpace(req.DoctorName), assignedTo, editableFieldsJSON, promptVersion,
 			response.ModelCode, rawTask, strings.TrimSpace(task.PhoneScript), strings.TrimSpace(task.WechatContent), category, patientAge, patientGender, anonymousPatient, strings.TrimSpace(task.TimeBasis),
 			strings.TrimSpace(task.QuestionFocus), strings.TrimSpace(task.EscalationHint),
-			strings.TrimSpace(task.RiskLevel), strings.TrimSpace(task.RiskNotes), strings.TrimSpace(task.ComplianceNotes),
+			strings.TrimSpace(task.RiskLevel), strings.TrimSpace(task.RiskNotes), strings.TrimSpace(task.ComplianceNotes), strings.TrimSpace(task.TargetDate),
 		)
 		intentCode := strings.TrimSpace(task.IntentCode)
 		if !isKnownGeneratedIntent(intentCode) {
