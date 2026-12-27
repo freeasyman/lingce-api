@@ -2673,6 +2673,10 @@ func (s *Store) ListRecordingTasks(ctx context.Context, req TaskListRequest) ([]
 			orderBy = "COALESCE(rt.visit_at, r.recorded_at) DESC NULLS LAST, rt.created_at DESC, rt.id DESC"
 		case "visit_at_asc":
 			orderBy = "COALESCE(rt.visit_at, r.recorded_at) ASC NULLS LAST, rt.created_at DESC, rt.id DESC"
+		case "target_asc":
+			orderBy = "NULLIF(TRIM(COALESCE(rt.target_date, '')), '') ASC NULLS LAST, rt.due_at ASC NULLS LAST, rt.id DESC"
+		case "target_desc":
+			orderBy = "NULLIF(TRIM(COALESCE(rt.target_date, '')), '') DESC NULLS LAST, rt.due_at ASC NULLS LAST, rt.id DESC"
 		case "workspace_priority":
 			// 工作台「优先处理」的排序口径：逾期优先，其次按优先级，再按计划联系时间。
 			orderBy = `(rt.execution_status = 'to_execute' AND rt.due_at IS NOT NULL AND rt.due_at < NOW()) DESC,
@@ -3065,6 +3069,40 @@ func (s *Store) GetTaskStats(ctx context.Context, tenantID int64, tenantIDs []in
 			FROM recording_tasks t WHERE %s`, whereClause)
 		if err := s.pool.QueryRow(ctx, openQuery, args...).Scan(&stats.OpenTasks, &stats.OpenOverdueTasks); err != nil {
 			return nil, fmt.Errorf("failed to get workspace task counts: %w", err)
+		}
+		// 复诊口径：未来 7 天应联系（按提醒日）、应复诊/已到诊（按目标日与到诊标记）。
+		revisitQuery := fmt.Sprintf(`SELECT
+			COUNT(*) FILTER (WHERE t.execution_status = 'to_execute' AND t.due_at IS NOT NULL
+				AND t.due_at >= date_trunc('day', NOW()) AND t.due_at < date_trunc('day', NOW()) + INTERVAL '7 day'),
+			COUNT(*) FILTER (WHERE NULLIF(trim(COALESCE(t.target_date, '')), '') IS NOT NULL
+				AND t.execution_status NOT IN ('cancelled', 'returned')),
+			COUNT(*) FILTER (WHERE t.revisit_attended = true)
+			FROM recording_tasks t WHERE %s`, whereClause)
+		if err := s.pool.QueryRow(ctx, revisitQuery, args...).Scan(&stats.UpcomingRevisitTasks, &stats.ExpectedRevisitTasks, &stats.AttendedRevisitTasks); err != nil {
+			return nil, fmt.Errorf("failed to get revisit stats: %w", err)
+		}
+		byDayQuery := fmt.Sprintf(`SELECT to_char(date_trunc('day', t.due_at), 'YYYY-MM-DD') AS day, COUNT(*)
+			FROM recording_tasks t
+			WHERE %s AND t.execution_status = 'to_execute' AND t.due_at IS NOT NULL
+			  AND t.due_at >= date_trunc('day', NOW()) AND t.due_at < date_trunc('day', NOW()) + INTERVAL '7 day'
+			GROUP BY 1 ORDER BY 1`, whereClause)
+		dayRows, err := s.pool.Query(ctx, byDayQuery, args...)
+		if err != nil {
+			return nil, fmt.Errorf("failed to get upcoming revisit by day: %w", err)
+		}
+		stats.UpcomingRevisitByDay = []TaskStatsDayCount{}
+		for dayRows.Next() {
+			var item TaskStatsDayCount
+			if err := dayRows.Scan(&item.Date, &item.Count); err != nil {
+				dayRows.Close()
+				return nil, err
+			}
+			stats.UpcomingRevisitByDay = append(stats.UpcomingRevisitByDay, item)
+		}
+		dayErr := dayRows.Err()
+		dayRows.Close()
+		if dayErr != nil {
+			return nil, dayErr
 		}
 		// 未读数：待执行且当前查看人还没点开过的任务（菜单角标用）。
 		if viewerEmployeeID != nil && *viewerEmployeeID > 0 {

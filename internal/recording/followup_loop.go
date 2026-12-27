@@ -1034,6 +1034,10 @@ type ExecutionSummary struct {
 	Achieved int `json:"achieved"`
 	// Incomplete：待补全（匿名 / 缺姓名）任务数；不计入应随访与完成率，补全后进入队列。
 	Incomplete int `json:"incomplete"`
+	// ExpectedRevisit / AttendedRevisit：应复诊（带目标日）与已到诊（revisit_attended=true），
+	// 到诊率 = AttendedRevisit ÷ ExpectedRevisit。复诊时间表的验收入口。
+	ExpectedRevisit int `json:"expected_revisit"`
+	AttendedRevisit int `json:"attended_revisit"`
 }
 
 type ExecutionDepartment struct {
@@ -1100,6 +1104,8 @@ func (h *Handler) GetExecutionStats(w http.ResponseWriter, r *http.Request) {
 		lastOutcome      string
 		lastReplyKind    string
 		lastEscRound     int
+		targetDate       *string
+		revisitAttended  bool
 	}
 
 	baseJoin := `
@@ -1147,7 +1153,8 @@ func (h *Handler) GetExecutionStats(w http.ResponseWriter, r *http.Request) {
 		       COALESCE(rt.doctor_name, ''), COALESCE(dept.name, ''), rt.status, rt.due_at, rt.returned_at, rt.return_reason,
 		       rt.next_contact_at, COALESCE(NULLIF(ae.full_name, ''), COALESCE(ae.name, ''), ''),
 		       rt.last_contact_round, COALESCE(lc.label, ''), COALESCE(lc.execution_result, ''), COALESCE(lc.outcome, ''),
-		       COALESCE(les.reply_kind, ''), COALESCE(les.round, 0)
+		       COALESCE(les.reply_kind, ''), COALESCE(les.round, 0),
+		       rt.target_date, COALESCE(rt.revisit_attended, false)
 	` + baseJoin + executableFilter + " ORDER BY rt.due_at ASC NULLS LAST LIMIT 5000"
 
 	rows, err := h.service.store.pool.Query(r.Context(), query, args...)
@@ -1160,7 +1167,8 @@ func (h *Handler) GetExecutionStats(w http.ResponseWriter, r *http.Request) {
 		var item statsTask
 		if err := rows.Scan(&item.id, &item.patientName, &item.age, &item.gender, &item.doctorName, &item.departmentName,
 			&item.status, &item.dueAt, &item.returnedAt, &item.returnReason, &item.nextContactAt, &item.executorName,
-			&item.lastContactRound, &item.lastLabel, &item.lastResult, &item.lastOutcome, &item.lastReplyKind, &item.lastEscRound); err != nil {
+			&item.lastContactRound, &item.lastLabel, &item.lastResult, &item.lastOutcome, &item.lastReplyKind, &item.lastEscRound,
+			&item.targetDate, &item.revisitAttended); err != nil {
 			rows.Close()
 			httputil.WriteInternalError(w, err.Error())
 			return
@@ -1242,6 +1250,14 @@ func (h *Handler) GetExecutionStats(w http.ResponseWriter, r *http.Request) {
 		if bucket == nil {
 			bucket = &ExecutionDepartment{Name: deptName}
 			deptMap[deptName] = bucket
+		}
+		if task.targetDate != nil && strings.TrimSpace(*task.targetDate) != "" {
+			summary.ExpectedRevisit++
+			bucket.ExpectedRevisit++
+			if task.revisitAttended {
+				summary.AttendedRevisit++
+				bucket.AttendedRevisit++
+			}
 		}
 		switch task.status {
 		case "completed":
