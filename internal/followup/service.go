@@ -1292,6 +1292,11 @@ func (s *Service) persistGeneratedTasks(ctx context.Context, req GenerateRequest
 		if err != nil {
 			return fmt.Errorf("parse generated task %d due_at: %w", index, err)
 		}
+		// 确定性归位：模型对跨年日期可能算错（12 月就诊说“1 月 22 日”却排到当年 1 月），
+		// 若推算出的联系时间早于就诊时间，自动归入下一年。理解靠模型，计算靠代码兜底。
+		if anchor, aerr := time.Parse(time.RFC3339, req.RecordedAt); aerr == nil && dueAt.Before(anchor) {
+			dueAt = dueAt.AddDate(1, 0, 0)
+		}
 		rawTask, err := json.Marshal(task)
 		if err != nil {
 			return fmt.Errorf("marshal generated task %d payload: %w", index, err)
