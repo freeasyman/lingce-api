@@ -1096,6 +1096,19 @@ func (h *Handler) ListRecordingTasks(w http.ResponseWriter, r *http.Request) {
 		req.IsOverdue = &parsed
 	}
 
+	// 科室与医生筛选（随访任务列表的科室/医生下拉）。
+	if deptStr := strings.TrimSpace(r.URL.Query().Get("department_id")); deptStr != "" {
+		deptID, err := strconv.ParseInt(deptStr, 10, 64)
+		if err != nil || deptID <= 0 {
+			httputil.WriteBadRequest(w, "department_id must be a positive integer")
+			return
+		}
+		req.DepartmentID = &deptID
+	}
+	if doctor := strings.TrimSpace(r.URL.Query().Get("doctor")); doctor != "" {
+		req.DoctorName = &doctor
+	}
+
 	if taskTypeStr := r.URL.Query().Get("task_type"); taskTypeStr != "" {
 		taskType := TaskType(taskTypeStr)
 		req.TaskType = &taskType
