@@ -108,7 +108,7 @@ func TestCheckGateDecisionErrMapping(t *testing.T) {
 	}{
 		{GateReasonNotOpened, ErrProductNotOpened},
 		{GateReasonExpired, ErrSubscriptionExpired},
-		{GateReasonPaused, ErrSubscriptionPaused},
+		{GateReasonInactive, ErrTenantInactive},
 		{GateReasonInsufficient, ErrInsufficientEntitlement},
 	}
 	for _, tc := range cases {

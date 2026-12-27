@@ -384,7 +384,7 @@ func (s *Store) institutionMetrics(ctx context.Context, startDate, endDate strin
 		classified AS (
 			SELECT t.id,
 			       CASE
-			         WHEN t.paused_at IS NOT NULL THEN 'paused'
+			         WHEN NOT (lower(COALESCE(t.is_active::text, 'true')) IN ('1','t','true','yes')) THEN 'inactive'
 			         WHEN cp.contract_type = 'trial' THEN 'trial'
 			         WHEN cp.contract_type = 'formal' THEN 'formal'
 			         WHEN EXISTS (

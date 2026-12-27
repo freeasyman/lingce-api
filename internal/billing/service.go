@@ -89,6 +89,26 @@ func (s *Service) ListEntitlements(ctx context.Context, tenantID int64, product 
 	return filtered, nil
 }
 
+// ListProductAccess 返回每产品的门户状态数据：Effective 调 contract.ProductActive
+// 保证与登录/产品闸门唯一口径；OpenedEver 只认正式额度行/非 trial 发放流水。
+func (s *Service) ListProductAccess(ctx context.Context, tenantID int64, product string, now time.Time) ([]ProductAccess, error) {
+	if tenantID <= 0 {
+		return nil, invalidf("tenant_id is required")
+	}
+	product = strings.TrimSpace(product)
+	if len(product) > 32 {
+		return nil, invalidf("product must be at most 32 characters")
+	}
+	items, err := s.repo.ListProductAccess(ctx, tenantID, product, now)
+	if err != nil {
+		return nil, fmt.Errorf("list product access: %w", err)
+	}
+	if items == nil {
+		items = []ProductAccess{}
+	}
+	return items, nil
+}
+
 // GetServicePeriod 返回租户服务期；没有订阅记录时返回 (nil, nil)，接口输出 service_period: null。
 func (s *Service) GetServicePeriod(ctx context.Context, tenantID int64) (*ServicePeriod, error) {
 	if tenantID <= 0 {

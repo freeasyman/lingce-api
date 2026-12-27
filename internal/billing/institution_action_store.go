@@ -117,7 +117,7 @@ const (
 // 注意：本函数不写 period_id（period 行可能在它之后才插入）。调用方必须在**同一事务内**
 // 要么随后调用 AttachEntitlementsTx(periodID)（新建合同行的流程），要么保证会命中
 // ON CONFLICT 的已有行、period_id 保持不变（加量/赠送走 attachTenantEntitlementsToActivePeriodTx 兜底）。
-// 提交时留下 active/paused + period_id IS NULL 的行，会让 contract.ProductActive JOIN 不上，
+// 提交时留下 active + period_id IS NULL 的行，会让 contract.ProductActive JOIN 不上，
 // 产品被判「未开通」→ 门户 403（见 entitlement_period_store.go 的说明）。
 func (s *Store) WriteEntitlementTx(ctx context.Context, tx pgx.Tx, mode entitlementWriteMode,
 	tenantID int64, productCode, unit, edition, quotaType string, amount Decimal, periodEnd string) error {
@@ -414,19 +414,76 @@ WHERE tenant_id = $1 AND status = 'active'`, tenantID, status); err != nil {
 	return nil
 }
 
-// DeactivateTrialProductsTx 暂停未选中的试用产品，保留额度/流水以备重新加回。
-func (s *Store) DeactivateTrialProductsTx(ctx context.Context, tx pgx.Tx, tenantID int64, keepCodes []string) error {
+// DeactivateTrialProductsTx 让未选中的试用产品不再有效：试用行清零并置 cleared，
+// 保留行与 grant 流水作为审计与重新加回的载体（不删除历史）。
+//
+// 与「试用转正式」的试用额度作废同口径：先锁行、写 usage/expired 流水记录作废前余额，
+// 再清零额度。cleared 的试用行不参与 ProductActive；门户 openedEver 只认 official 行/
+// 正式发放，所以移除试用产品后该产品显示「未开通」，重新加回时由 WriteEntitlementTx
+// 把同一行重新置为 active（不新增重复行）。
+func (s *Store) DeactivateTrialProductsTx(ctx context.Context, tx pgx.Tx, tenantID int64, keepCodes []string, operator string) error {
 	if len(keepCodes) == 0 {
 		return nil
 	}
-	_, err := tx.Exec(ctx, `
-UPDATE product_entitlements
-SET status = 'paused', updated_at = NOW()
+	rows, err := tx.Query(ctx, `
+SELECT product_code, unit, balance::text
+FROM product_entitlements
 WHERE tenant_id = $1
   AND quota_type = 'trial'
   AND NOT (product_code = ANY($2))
-`, tenantID, keepCodes)
+  AND status IN ('active', 'paused')
+FOR UPDATE`, tenantID, keepCodes)
 	if err != nil {
+		return fmt.Errorf("lock unselected trial products: %w", err)
+	}
+	type trialRow struct {
+		productCode string
+		unit        string
+		balance     string
+	}
+	var cleared []trialRow
+	for rows.Next() {
+		var r trialRow
+		if err := rows.Scan(&r.productCode, &r.unit, &r.balance); err != nil {
+			rows.Close()
+			return fmt.Errorf("scan unselected trial product: %w", err)
+		}
+		cleared = append(cleared, r)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("iterate unselected trial products: %w", err)
+	}
+	if len(cleared) == 0 {
+		return nil
+	}
+
+	for _, r := range cleared {
+		cents, err := parseEntitlementCents("balance", Decimal(r.balance))
+		if err != nil {
+			return fmt.Errorf("parse trial balance %s/%s: %w", r.productCode, r.unit, err)
+		}
+		if cents <= 0 {
+			continue
+		}
+		if err := s.InsertUsageLedgerTx(ctx, tx, tenantID, r.productCode, r.unit,
+			Decimal(centsToDecimal(-cents)), ledgerSourceExpired, "移除试用产品：试用额度作废", operator); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(ctx, `
+UPDATE product_entitlements
+SET granted = 0,
+    used = 0,
+    rollover_bal = 0,
+    balance = 0,
+    status = 'cleared',
+    updated_at = NOW()
+WHERE tenant_id = $1
+  AND quota_type = 'trial'
+  AND NOT (product_code = ANY($2))
+  AND status IN ('active', 'paused')
+`, tenantID, keepCodes); err != nil {
 		return fmt.Errorf("deactivate unselected trial products: %w", err)
 	}
 	return nil

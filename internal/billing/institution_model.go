@@ -56,13 +56,14 @@ const (
 
 // 机构服务状态（GET /ops/billing/institutions/{id} 的 status）。
 //
-// 判定优先级见 institutionStatus：paused > unopened > expired > trial > active。
-// 前端「已暂停」徽标直接读这个字段，不再自己按日期猜。
+// 判定优先级见 institutionStatus：inactive（停用开关）> unopened > expired > trial > active。
+// 「停用」不是与开通/试用/有效/已到期并列的业务态，而是 tenants.is_active=false 的覆盖态；
+// 前端「已停用」徽标直接读这个字段，不再自己按日期猜。
 const (
 	InstitutionStatusUnopened = "unopened"
 	InstitutionStatusTrial    = "trial"
 	InstitutionStatusActive   = "active"
-	InstitutionStatusPaused   = "paused"
+	InstitutionStatusInactive = "inactive"
 	InstitutionStatusExpired  = "expired"
 )
 
@@ -151,8 +152,8 @@ var (
 	ErrPeriodWindowInvalid = errors.New("billing: subscription period window is invalid")
 	// ErrBundleMismatch 表示套餐与勾选产品不一致（400）。
 	ErrBundleMismatch = errors.New("billing: bundle does not match selected products")
-	// ErrSubscriptionPaused 表示机构服务已被暂停，扣量/预检拒绝执行（409）。
-	ErrSubscriptionPaused = errors.New("billing: subscription is paused")
+	// ErrTenantInactive 表示机构已被停用（tenants.is_active=false），扣量/预检/开通动作拒绝。
+	ErrTenantInactive = errors.New("billing: tenant is inactive")
 	// ErrSubscriptionExpired 表示机构服务期已到期，扣量/预检拒绝执行。
 	ErrSubscriptionExpired = errors.New("billing: subscription is expired")
 	// ErrOrderNotVoidable 表示订单已收款/已核销/状态不允许作废（409）。
@@ -271,34 +272,33 @@ type InstitutionDocument struct {
 // Institution 是机构档案，字段与 billingMock.ts 的 Institution 一致。
 // products 是 产品代码 -> 单位 -> {granted, used, balance} 的两层对象。
 type Institution struct {
-	ID           int64                                  `json:"id"`
-	Name         string                                 `json:"name"`
-	Legal        string                                 `json:"legal"`
-	Code         string                                 `json:"code"`
-	Industry     string                                 `json:"industry"`
-	Departments  []string                               `json:"departments"`
-	Region       InstitutionRegion                      `json:"region"`
-	Contact      string                                 `json:"contact"`
-	Title        string                                 `json:"title"`
-	Phone        string                                 `json:"phone"`
-	Email        string                                 `json:"email"`
-	Address      string                                 `json:"address"`
-	Channel      string                                 `json:"channel"`
-	Sales        string                                 `json:"sales"`
-	Start        string                                 `json:"start"`
-	End          string                                 `json:"end"`
-	Mode         string                                 `json:"mode"`
-	Open         bool                                   `json:"open"`
-	Status       string                                 `json:"status"`
-	PausedAt     string                                 `json:"pausedAt,omitempty"`
-	PausedReason string                                 `json:"pausedReason,omitempty"`
-	Products     map[string]map[string]InstitutionQuota `json:"products"`
-	Admins       []InstitutionAdmin                     `json:"admins"`
-	Receivables  []InstitutionReceivable                `json:"receivables"`
-	PayLogs      []InstitutionPayLog                    `json:"payLogs"`
-	Consumptions []InstitutionConsumption               `json:"consumptions"`
-	Logs         []InstitutionLog                       `json:"logs"`
-	Documents    []InstitutionDocument                  `json:"documents"`
+	ID             int64                                  `json:"id"`
+	Name           string                                 `json:"name"`
+	Legal          string                                 `json:"legal"`
+	Code           string                                 `json:"code"`
+	Industry       string                                 `json:"industry"`
+	Departments    []string                               `json:"departments"`
+	Region         InstitutionRegion                      `json:"region"`
+	Contact        string                                 `json:"contact"`
+	Title          string                                 `json:"title"`
+	Phone          string                                 `json:"phone"`
+	Email          string                                 `json:"email"`
+	Address        string                                 `json:"address"`
+	Channel        string                                 `json:"channel"`
+	Sales          string                                 `json:"sales"`
+	Start          string                                 `json:"start"`
+	End            string                                 `json:"end"`
+	Mode           string                                 `json:"mode"`
+	Open           bool                                   `json:"open"`
+	Status         string                                 `json:"status"`
+	InactiveReason string                                 `json:"inactiveReason,omitempty"`
+	Products       map[string]map[string]InstitutionQuota `json:"products"`
+	Admins         []InstitutionAdmin                     `json:"admins"`
+	Receivables    []InstitutionReceivable                `json:"receivables"`
+	PayLogs        []InstitutionPayLog                    `json:"payLogs"`
+	Consumptions   []InstitutionConsumption               `json:"consumptions"`
+	Logs           []InstitutionLog                       `json:"logs"`
+	Documents      []InstitutionDocument                  `json:"documents"`
 	// Contracts 是该机构的全部合同行（服务期 Tab 展示用，含历史/未来）。
 	Contracts []InstitutionContract `json:"contracts,omitempty"`
 	// TrialCount 历史试用次数（含当前），前端展示「已试用 N 次」。

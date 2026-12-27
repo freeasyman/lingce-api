@@ -15,7 +15,8 @@ import (
 //	· 合同行 expired_on < today：整份合同到期，仍要关闭合同行；
 //	· 额度行 period_end < today：即使合同已被续费延长，未勾选产品的旧行也要按行清零。
 //
-// 只纳入 active/paused 的额度行：已经 cleared/expired 的行不重复处理，避免每天重复写清零流水。
+// 只纳入 active 的额度行：已经 cleared/expired 的行不重复处理，避免每天重复写清零流水。
+// 历史遗留的 paused 行不再参与任何判定，由一次性清理脚本处理（生产为 0）。
 // expired_on 为 NULL 的历史合同行不参与（NULL < date 不成立）。
 const listExpiringTenantIDsSQL = `
 SELECT tenant_id
@@ -28,7 +29,7 @@ FROM (
     SELECT tenant_id
     FROM product_entitlements
     WHERE period_end < $1::date
-      AND status IN ('active', 'paused')
+      AND status = 'active'
 ) candidates
 ORDER BY tenant_id`
 
@@ -71,7 +72,7 @@ SELECT product_code,
 FROM product_entitlements
 WHERE tenant_id = $1
   AND period_end < $2::date
-  AND status IN ('active', 'paused')
+  AND status = 'active'
 ORDER BY product_code, unit, edition, quota_type
 FOR UPDATE`
 
@@ -86,7 +87,7 @@ SET granted = 0,
     updated_at = NOW()
 WHERE tenant_id = $1
   AND period_end < $2::date
-  AND status IN ('active', 'paused')`
+  AND status = 'active'`
 
 // insertExpiredLedgerSQL 写到期清零流水（usage/expired，不关联订单）。
 const insertExpiredLedgerSQL = `
@@ -119,7 +120,7 @@ func lockExpiringEntitlements(ctx context.Context, tx pgx.Tx, tenantID int64, to
 //
 //  1. 锁租户行（与开通/续费同一把锁），锁不到说明租户已删除，直接跳过；
 //  2. 把 active 且已过期的合同行关闭为 expired（续费已延长的合同行不动）；
-//  3. 只锁住「period_end < today 且 active/paused」的额度行，按行生成 usage/expired 流水；
+//  3. 只锁住「period_end < today 且 active」的额度行，按行生成 usage/expired 流水；
 //  4. 只清零这些到期行，其他仍在有效期内的行（如续费勾选的产品）完全不动；
 //  5. 提交。
 //

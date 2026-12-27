@@ -1,7 +1,7 @@
 package billing_test
 
 // 第 3 批 C12/C13 的真实 PostgreSQL e2e：
-//   - 人次型四产品的 person 软计量：余额为负不 paused、不报错、流水照记；
+//   - 人次型四产品的 person 软计量：余额为负不置 paused、不报错、流水照记；
 //   - 台账导出：unit_label / unit_generation 两列对 hour 与 person 分代。
 
 import (
@@ -18,7 +18,7 @@ func TestStrictMeteringPersonE2E(t *testing.T) {
 	ctx := context.Background()
 	env.SeedEntitlement("tingxie", billing.UnitPerson, "1")
 
-	// 1) 余额 1 扣 1：允许扣到 0，单位置 paused（与获客交付单位同一规则）。
+	// 1) 余额 1 扣 1：允许扣到 0，额度行保持 active（余额 0 = 额度用完）。
 	first, err := env.Service.Deduct(ctx, billing.DeductInput{
 		TenantID:       env.TenantID,
 		ProductCode:    "tingxie",
@@ -30,7 +30,7 @@ func TestStrictMeteringPersonE2E(t *testing.T) {
 		t.Fatalf("deduct within balance: %v", err)
 	}
 	if !first.Paused {
-		t.Fatal("balance reached 0: Paused must be true (strict metering, no soft overdraft)")
+		t.Fatal("balance reached 0: exhausted flag must be true (strict metering, no soft overdraft)")
 	}
 	if got := env.Balance("tingxie", billing.UnitPerson); got != "0.00" {
 		t.Fatalf("balance = %s, want 0.00", got)
@@ -41,8 +41,8 @@ SELECT status FROM product_entitlements WHERE tenant_id = $1 AND product_code = 
 		env.TenantID).Scan(&status); err != nil {
 		t.Fatalf("read status: %v", err)
 	}
-	if status != "paused" {
-		t.Fatalf("status = %s, want paused (exhausted unit is paused)", status)
+	if status != "active" {
+		t.Fatalf("status = %s, want active (exhausted row keeps active)", status)
 	}
 
 	// 2) 余额 0 再扣：一律 INSUFFICIENT，不允许负余额、不允许继续记账。
@@ -63,7 +63,7 @@ SELECT status FROM product_entitlements WHERE tenant_id = $1 AND product_code = 
 		t.Fatalf("rejected deduct wrote %d usage rows, want 1", got)
 	}
 
-	// 3) gate 同样严格：余额 0 → REJECTED{insufficient}（不是 paused，不是放行）。
+	// 3) gate 同样严格：余额 0 → REJECTED{insufficient}（不是放行）。
 	decision, err := env.Service.CheckGate(ctx, billing.GateRequest{
 		TenantID:   env.TenantID,
 		ActionCode: "emr.visit",

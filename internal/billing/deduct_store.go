@@ -26,30 +26,30 @@ func (s *Store) BeginDeduct(ctx context.Context) (DeductTx, error) {
 	return &deductTx{tx: tx}, nil
 }
 
-// GetSubscriptionState 返回机构的服务闸门状态：暂停优先，其次到期，其余返回空串。
+// GetSubscriptionState 返回机构的服务闸门状态：停用优先，其次到期，其余返回空串。
 //
 // 判定顺序（唯一出口，产品交付的 CheckQuota / Deduct 都走这里）：
-//  1. 暂停：tenants.paused_at 非空；
+//  1. 停用：tenants.is_active=false（tenants.paused_at 不再参与任何判定）；
 //  2. 有合同行（subscription_periods，排除 terminated）→ 交给 contract.CanAccess，
 //     与登录/中间件/产品闸门用的是同一段合同判定，覆盖今天即有效，否则到期；
 //  3. 没有任何合同行 → 回退旧的 tenant_subscriptions（未迁移的老产品客户）。
 //
 // 两套栈迁移后这里曾只读旧表，导致有试用合同的老客户被判「已到期」。
 func (s *Store) GetSubscriptionState(ctx context.Context, tenantID int64) (string, error) {
-	var paused bool
+	var inactive bool
 	err := s.pool.QueryRow(ctx, `
-SELECT (t.paused_at IS NOT NULL)
+SELECT NOT (lower(COALESCE(t.is_active::text, 'true')) IN ('1','t','true','yes'))
 FROM tenants t
 WHERE t.id = $1
-  AND t.deleted_at IS NULL`, tenantID).Scan(&paused)
+  AND t.deleted_at IS NULL`, tenantID).Scan(&inactive)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", nil
 	}
 	if err != nil {
 		return "", fmt.Errorf("query subscription state: %w", err)
 	}
-	if paused {
-		return InstitutionStatusPaused, nil
+	if inactive {
+		return InstitutionStatusInactive, nil
 	}
 
 	var contractCount int64
@@ -101,12 +101,12 @@ WHERE t.id = $1
 
 // subscriptionGuard 把服务闸门状态映射成扣量/预检的错误；正常状态返回 nil。
 //
-// 到期与暂停都必须拒绝：暂停优先（恢复后自然落到到期）。这两种错误不是
+// 停用与到期都必须拒绝：停用优先（恢复后自然落到到期）。这两种错误不是
 // 「计费故障」，产品端不能 fail-open，必须按客户口径拒绝本次交付。
 func subscriptionGuard(state string) error {
 	switch state {
-	case InstitutionStatusPaused:
-		return ErrSubscriptionPaused
+	case InstitutionStatusInactive:
+		return ErrTenantInactive
 	case InstitutionStatusExpired:
 		return ErrSubscriptionExpired
 	default:
@@ -233,8 +233,8 @@ const applyEntitlementChangeSQL = `
 UPDATE product_entitlements
 SET rollover_bal = $6::numeric,
     used = $7::numeric,
-    -- paused/active 互相切换；expired/cleared 属于人工/到期状态，扣量不复活它们。
-    status = CASE WHEN status IN ('active', 'paused') THEN $8 ELSE status END,
+    -- 只有 active 行可以更新；expired/cleared 属于人工/到期状态，扣量不复活它们。
+    status = CASE WHEN status = 'active' THEN $8 ELSE status END,
     updated_at = NOW()
 WHERE tenant_id = $1
   AND product_code = $2

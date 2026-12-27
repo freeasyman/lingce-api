@@ -14,7 +14,7 @@ func TestPlanExpiryLedgerWritesOneRowPerEntitlement(t *testing.T) {
 		renewalRow(renewTestProduct, "record", QuotaTypeOfficial, "2500", "2379.5", "0", "120.5", entitlementStatusActive),
 		renewalRow(renewTestProduct, "round", QuotaTypeOfficial, "5000", "5000", "0", "0", entitlementStatusActive),
 		// 超扣成负数的行也要冲销：amount = -old_balance = +3.00。
-		renewalRow(renewTestProduct, "hour", QuotaTypeOfficial, "400", "403", "0", "-3", entitlementStatusPaused),
+		renewalRow(renewTestProduct, "hour", QuotaTypeOfficial, "400", "403", "0", "-3", entitlementStatusActive),
 	}
 	entries, err := planExpiryLedger(rows)
 	if err != nil {

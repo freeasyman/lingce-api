@@ -3,7 +3,7 @@ package billing_test
 // 第 2 批 gate 的数据库集成测试（真实 PostgreSQL）：
 //   · 六产品 × 三态（OPENED / REJECTED / UNKNOWN）；
 //   · 白送动作（洞察/诊断）只查开通 + 有效期；
-//   · 未开通 / 过期 / 暂停 / 额度不足 四种拒绝原因，且「未开通」不会被报成「额度不足」；
+//   · 未开通 / 过期 / 机构停用 / 额度不足 四种拒绝原因，且「未开通」不会被报成「额度不足」；
 //   · UNKNOWN fail-open + 写审计；
 //   · gate 只读：并发调用不改余额、不写扣量流水。
 //
@@ -12,6 +12,7 @@ package billing_test
 
 import (
 	"context"
+	"net/http"
 	"os"
 	"strings"
 	"sync"
@@ -221,14 +222,15 @@ WHERE tenant_id = $1`, institution.ID); err != nil {
 	}
 }
 
-// TestGatePaused 覆盖暂停：暂停优先于到期，且不能因为「有余额」就放行。
-func TestGatePaused(t *testing.T) {
+// TestGateInactive 覆盖机构停用（tenants.is_active=false）：停用优先于到期，
+// 且不能因为「有余额」就放行；paused_at 不再参与任何判定。
+func TestGateInactive(t *testing.T) {
 	env := newBillingTestEnv(t)
-	institution := activateGateInstitution(t, env, "闸门-暂停")
-	if _, err := env.pool.Exec(env.ctx, `UPDATE tenants SET paused_at = NOW() WHERE id = $1`, institution.ID); err != nil {
-		t.Fatalf("暂停机构失败: %v", err)
+	institution := activateGateInstitution(t, env, "闸门-停用")
+	if _, err := env.pool.Exec(env.ctx, `UPDATE tenants SET is_active = 0 WHERE id = $1`, institution.ID); err != nil {
+		t.Fatalf("停用机构失败: %v", err)
 	}
-	// 同时把服务期改成过期：暂停的优先级更高（恢复后自然落到到期）。
+	// 同时把服务期改成过期：停用的优先级更高（恢复后自然落到到期）。
 	if _, err := env.pool.Exec(env.ctx, `
 UPDATE subscription_periods
 SET started_on = CURRENT_DATE - 30, expired_on = CURRENT_DATE - 1
@@ -242,11 +244,14 @@ WHERE tenant_id = $1`, institution.ID); err != nil {
 				ActionCode: action.Code,
 				Items:      gateItemsForAction(action),
 			})
-			if decision.State != billing.GateRejected || decision.Reason != billing.GateReasonPaused {
-				t.Fatalf("%s 暂停应报 paused，实际 %+v", action.Code, decision)
+			if decision.State != billing.GateRejected || decision.Reason != billing.GateReasonInactive {
+				t.Fatalf("%s 停用应报 inactive，实际 %+v", action.Code, decision)
 			}
-			if decision.Code != billing.CodeSubscriptionPaused || decision.HTTPStatus != 409 {
-				t.Fatalf("%s 暂停的错误码不对: %+v", action.Code, decision)
+			if decision.Code != billing.CodeTenantInactive || decision.HTTPStatus != http.StatusForbidden {
+				t.Fatalf("%s 停用的错误码不对: %+v", action.Code, decision)
+			}
+			if decision.Message != billing.MessageTenantInactive {
+				t.Fatalf("%s 停用文案不对: %q", action.Code, decision.Message)
 			}
 		}
 	}

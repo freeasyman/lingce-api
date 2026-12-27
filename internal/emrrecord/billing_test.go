@@ -203,7 +203,7 @@ func TestQualitySkipsWhenGateRejects(t *testing.T) {
 		status string
 	}{
 		{billing.GateReasonNotOpened, QualityStatusSkippedNotOpened},
-		{billing.GateReasonPaused, QualityStatusSkippedPaused},
+		{billing.GateReasonInactive, QualityStatusSkippedInactive},
 		{billing.GateReasonExpired, QualityStatusSkippedExpired},
 	}
 	for _, tc := range cases {

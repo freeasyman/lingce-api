@@ -272,10 +272,25 @@ type ServicePeriod struct {
 	ExpiredOn *string `json:"expired_on"`
 }
 
+// ProductAccess 是门户视角的「每个产品当前状态」最小数据。
+//
+// Effective 与 contract.ProductActive 完全同口径（合同覆盖今天 + active 行 +
+// 行级有效期覆盖今天）；OpenedEver 只认正式（official）额度行/非 trial 的发放流水，
+// 用于区分「已到期」与「未开通」；余额与是否开通无关（余额 0 仍是已开通）。
+type ProductAccess struct {
+	ProductCode          string  `json:"product_code"`
+	Effective            bool    `json:"effective"`
+	OpenedEver           bool    `json:"opened_ever"`
+	Balance              Decimal `json:"balance"`
+	PendingEffectiveFrom string  `json:"pending_effective_from,omitempty"`
+}
+
 // EntitlementListResponse 是 GET /api/v1/tenants/{id}/entitlements 的响应体。
 type EntitlementListResponse struct {
 	Items         []Entitlement  `json:"items"`
 	ServicePeriod *ServicePeriod `json:"service_period"`
+	// Products 是每产品状态（与 Items 同接口返回，不新增多个接口）。
+	Products []ProductAccess `json:"products"`
 }
 
 // LedgerEntry 是一条额度流水（发放或扣减）。

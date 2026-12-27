@@ -37,6 +37,7 @@ CREATE TABLE tenants (
     id BIGINT PRIMARY KEY,
     name TEXT,
     deleted_at TIMESTAMP,
+    is_active INTEGER NOT NULL DEFAULT 1,
     paused_at TIMESTAMPTZ,
     paused_reason TEXT NOT NULL DEFAULT ''
 );

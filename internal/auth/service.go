@@ -155,7 +155,7 @@ func (s *Service) LoginEmployee(ctx context.Context, username, password string, 
 		}
 
 		if len(activeOptions) == 0 {
-			return nil, newUnauthorizedError("TENANT_INACTIVE", "tenant is inactive")
+			return nil, newUnauthorizedError("TENANT_INACTIVE", "机构已停用，请联系灵策运营或您的专属顾问")
 		}
 		if len(activeOptions) > 1 {
 			return nil, newTenantSelectionRequiredError(activeOptions)
@@ -171,7 +171,7 @@ func (s *Service) LoginEmployee(ctx context.Context, username, password string, 
 	}
 
 	if !tenant.IsActive {
-		return nil, newUnauthorizedError("TENANT_INACTIVE", "tenant is inactive")
+		return nil, newUnauthorizedError("TENANT_INACTIVE", "机构已停用，请联系灵策运营或您的专属顾问")
 	}
 
 	if authErr := s.checkEntryAccess(ctx, tenant, time.Now(), entry); authErr != nil {
@@ -285,7 +285,7 @@ func (s *Service) LoginMobile(ctx context.Context, username, password string, te
 		}
 
 		if len(activeOptions) == 0 {
-			return nil, newUnauthorizedError("TENANT_INACTIVE", "tenant is inactive")
+			return nil, newUnauthorizedError("TENANT_INACTIVE", "机构已停用，请联系灵策运营或您的专属顾问")
 		}
 		if len(activeOptions) > 1 {
 			return nil, newTenantSelectionRequiredError(activeOptions)
@@ -300,7 +300,7 @@ func (s *Service) LoginMobile(ctx context.Context, username, password string, te
 	}
 
 	if !tenant.IsActive {
-		return nil, newUnauthorizedError("TENANT_INACTIVE", "tenant is inactive")
+		return nil, newUnauthorizedError("TENANT_INACTIVE", "机构已停用，请联系灵策运营或您的专属顾问")
 	}
 
 	if authErr := s.checkEntryAccess(ctx, tenant, time.Now(), auth.EntryMobile); authErr != nil {
@@ -466,11 +466,12 @@ func (s *Service) GetMe(ctx context.Context, userID int64, userType auth.UserTyp
 }
 
 // checkEntryAccess 按登录入口判断机构可用性：
-// 门户（新产品）看合同行；机构端/移动端（老产品）看 tenants 老有效期，与旧版一致。
+// 门户（新产品）要求 is_active、合同覆盖今天且至少 1 个产品 ProductActive；
+// 机构端/移动端（老产品）看 tenants 老有效期，与旧版一致。
 func (s *Service) checkEntryAccess(ctx context.Context, tenant *Tenant, now time.Time, entry string) *AuthError {
-	// 暂停中的机构一律拒绝（与计费闸门/中间件同口径）。
-	if tenant.PausedAt != nil {
-		return newUnauthorizedError("SUBSCRIPTION_PAUSED", "该机构服务已暂停，请联系运营恢复")
+	// 停用机构一律拒绝（与计费闸门/中间件同口径；paused_at 不再参与判定）。
+	if !tenant.IsActive {
+		return newUnauthorizedError("TENANT_INACTIVE", "机构已停用，请联系灵策运营或您的专属顾问")
 	}
 	if entry == auth.EntryPortal {
 		ok, err := contract.CanAccess(ctx, s.store.pool, tenant.ID, now)
@@ -478,7 +479,23 @@ func (s *Service) checkEntryAccess(ctx context.Context, tenant *Tenant, now time
 			return newAuthError(500, "TENANT_CHECK_FAILED", "tenant validity check failed", nil)
 		}
 		if !ok {
+			hasPeriods, err := contract.HasPeriods(ctx, s.store.pool, tenant.ID)
+			if err != nil {
+				return newAuthError(500, "TENANT_CHECK_FAILED", "tenant validity check failed", nil)
+			}
+			if hasPeriods {
+				return newUnauthorizedError("SUBSCRIPTION_EXPIRED", "服务已到期，请联系您的专属顾问续费")
+			}
 			return newUnauthorizedError("NEW_PRODUCT_NOT_OPENED", "机构未开通新产品，请联系顾问开通试用")
+		}
+		// 合同覆盖今天还不够：必须有至少 1 个产品满足 contract.ProductActive（唯一口径），
+		// 否则门户没有任何可进入的产品，直接拒绝登录并给出明确引导。
+		hasProduct, err := contract.AnyProductActive(ctx, s.store.pool, tenant.ID, now)
+		if err != nil {
+			return newAuthError(500, "TENANT_CHECK_FAILED", "tenant validity check failed", nil)
+		}
+		if !hasProduct {
+			return newUnauthorizedError("NO_ACTIVE_PRODUCT", "当前没有可用产品，请联系顾问开通或续费")
 		}
 		return nil
 	}
@@ -613,7 +630,7 @@ func (s *Service) LoginSMS(ctx context.Context, phone, code string) (*LoginRespo
 	}
 
 	if !tenant.IsActive {
-		return nil, fmt.Errorf("tenant is inactive")
+		return nil, fmt.Errorf("机构已停用，请联系灵策运营或您的专属顾问")
 	}
 
 	if authErr := s.checkEntryAccess(ctx, tenant, time.Now(), auth.EntryMobile); authErr != nil {

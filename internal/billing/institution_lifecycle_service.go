@@ -1,11 +1,11 @@
 package billing
 
-// 计费运营端第 2 批：暂停服务 / 恢复服务 / 作废订单 / 人工调额度。
+// 计费运营端第 2 批：停用机构 / 恢复服务 / 作废订单 / 人工调额度。
 //
 // 业务口径（MVP）：
-//   · 暂停 = 临时停用，服务期不延长、额度不变；客户仍可登录查看数据，
-//     但扣量/预检返回 SUBSCRIPTION_PAUSED（生成与消耗被拒绝）。
-//   · 恢复 = 清除暂停标记，其余字段不动（到期日不会因暂停顺延）。
+//   · 停用 = tenants.is_active=false，服务期不延长、额度不变；客户无法登录门户，
+//     扣量/预检返回 TENANT_INACTIVE（生成与消耗被拒绝）。
+//   · 恢复 = tenants.is_active=true，其余字段不动（到期日不会因停用顺延）。
 //   · 作废订单 = 只允许作废未收款且未核销的订单；已作废再作废幂等返回 200。
 //   · 人工调额度 = granted/balance 同步加减（used 不动），负向不能把余额减成负数；
 //     写 source=correction 流水，审批人口径与赠送一致（1 个增量包起需要审批人）。
@@ -21,7 +21,7 @@ import (
 	"github.com/freeasyman/lingce-api/internal/contract"
 )
 
-// SuspendInstitution 暂停服务。重复暂停幂等返回当前档案。
+// SuspendInstitution 停用机构（tenants.is_active=false）。重复停用幂等返回当前档案。
 func (s *InstitutionService) SuspendInstitution(ctx context.Context, tenantID int64, req SuspendRequest, adminID int64) (*Institution, error) {
 	if err := s.requireTenantAccess(ctx, tenantID, adminID); err != nil {
 		return nil, err
@@ -35,10 +35,10 @@ func (s *InstitutionService) SuspendInstitution(ctx context.Context, tenantID in
 		return nil, err
 	}
 	if base.PeriodID == nil {
-		return nil, &ConflictError{Sentinel: ErrInstitutionNotOpened, Message: "机构尚未开通，不能暂停"}
+		return nil, &ConflictError{Sentinel: ErrInstitutionNotOpened, Message: "机构尚未开通，不能停用"}
 	}
-	if base.PausedAt != nil {
-		// 重复暂停：不报错、不改数据，直接返回当前档案。
+	if !base.IsActive {
+		// 重复停用：不报错、不改数据，直接返回当前档案。
 		return s.GetInstitution(ctx, tenantID)
 	}
 
@@ -50,31 +50,32 @@ func (s *InstitutionService) SuspendInstitution(ctx context.Context, tenantID in
 	if err := lockTenantRow(ctx, tx, tenantID); err != nil {
 		return nil, err
 	}
-	paused, err := s.store.PauseTenantTx(ctx, tx, tenantID, req.Reason)
+	deactivated, err := s.store.DeactivateTenantTx(ctx, tx, tenantID, req.Reason)
 	if err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return nil, fmt.Errorf("commit suspend transaction: %w", err)
+		return nil, fmt.Errorf("commit deactivate transaction: %w", err)
 	}
 
+	beforeStatus := institutionStatus(base, s.today())
 	item, err := s.GetInstitution(ctx, tenantID)
 	if err != nil {
 		return nil, err
 	}
-	if paused {
+	if deactivated {
 		s.recordLifecycleLog(ctx, institutionLifecycleLogInput{
 			TenantID: tenantID, TenantName: item.Name, ActorID: adminID,
-			ActionCode: "institution.suspend", ActionName: "暂停服务",
+			ActionCode: "institution.suspend", ActionName: "停用机构",
 			ObjectType: "institution", ObjectID: strconv.FormatInt(tenantID, 10), ObjectName: item.Name,
-			Before: map[string]any{"status": InstitutionStatusActive, "pausedAt": ""},
-			After:  map[string]any{"status": InstitutionStatusPaused, "reason": req.Reason},
+			Before: map[string]any{"status": beforeStatus, "isActive": true},
+			After:  map[string]any{"status": InstitutionStatusInactive, "isActive": false, "reason": req.Reason},
 		})
 	}
 	return item, nil
 }
 
-// ResumeInstitution 恢复服务。重复恢复幂等返回当前档案。
+// ResumeInstitution 恢复服务（tenants.is_active=true）。重复恢复幂等返回当前档案。
 func (s *InstitutionService) ResumeInstitution(ctx context.Context, tenantID int64, adminID int64) (*Institution, error) {
 	if err := s.requireTenantAccess(ctx, tenantID, adminID); err != nil {
 		return nil, err
@@ -83,11 +84,11 @@ func (s *InstitutionService) ResumeInstitution(ctx context.Context, tenantID int
 	if err != nil {
 		return nil, err
 	}
-	if base.PausedAt == nil {
+	if base.IsActive {
 		// 重复恢复：不报错、不改数据。
 		return s.GetInstitution(ctx, tenantID)
 	}
-	pausedReason := base.PausedReason
+	inactiveReason := base.InactiveReason
 
 	tx, err := s.store.pool.Begin(ctx)
 	if err != nil {
@@ -97,7 +98,7 @@ func (s *InstitutionService) ResumeInstitution(ctx context.Context, tenantID int
 	if err := lockTenantRow(ctx, tx, tenantID); err != nil {
 		return nil, err
 	}
-	resumed, err := s.store.ResumeTenantTx(ctx, tx, tenantID)
+	restored, err := s.store.RestoreTenantTx(ctx, tx, tenantID)
 	if err != nil {
 		return nil, err
 	}
@@ -109,13 +110,13 @@ func (s *InstitutionService) ResumeInstitution(ctx context.Context, tenantID int
 	if err != nil {
 		return nil, err
 	}
-	if resumed {
+	if restored {
 		s.recordLifecycleLog(ctx, institutionLifecycleLogInput{
 			TenantID: tenantID, TenantName: item.Name, ActorID: adminID,
 			ActionCode: "institution.resume", ActionName: "恢复服务",
 			ObjectType: "institution", ObjectID: strconv.FormatInt(tenantID, 10), ObjectName: item.Name,
-			Before: map[string]any{"status": InstitutionStatusPaused, "reason": pausedReason},
-			After:  map[string]any{"status": item.Status},
+			Before: map[string]any{"status": InstitutionStatusInactive, "reason": inactiveReason},
+			After:  map[string]any{"status": item.Status, "isActive": true},
 		})
 	}
 	return item, nil
@@ -377,7 +378,7 @@ func pickCorrectionEntitlement(rows []Entitlement, productCode, unit, accountMod
 	return candidates[0], nil
 }
 
-// institutionLifecycleLogInput 是暂停/恢复/作废/调额度的审计日志入参。
+// institutionLifecycleLogInput 是停用/恢复/作废/调额度的审计日志入参。
 type institutionLifecycleLogInput struct {
 	TenantID   int64
 	TenantName string

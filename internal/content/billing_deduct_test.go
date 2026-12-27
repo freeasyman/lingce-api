@@ -259,10 +259,10 @@ func TestEnsureFreeContentAction(t *testing.T) {
 
 	// 白送也查开通/有效期：暂停时入口拒绝。
 	fake := newFakeContentBilling()
-	fake.gateDecision = billing.GateDecision{State: billing.GateRejected, Reason: billing.GateReasonPaused}
+	fake.gateDecision = billing.GateDecision{State: billing.GateRejected, Reason: billing.GateReasonInactive}
 	svc := newContentTestService(fake)
-	if err := svc.ensureFreeContentAction(context.Background(), 7, "content.ai_visibility"); !errors.Is(err, billing.ErrSubscriptionPaused) {
-		t.Fatalf("paused free action = %v, want ErrSubscriptionPaused", err)
+	if err := svc.ensureFreeContentAction(context.Background(), 7, "content.ai_visibility"); !errors.Is(err, billing.ErrTenantInactive) {
+		t.Fatalf("inactive free action = %v, want ErrTenantInactive", err)
 	}
 }
 

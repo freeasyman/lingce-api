@@ -16,7 +16,7 @@ package billing_test
 // 断言口径：
 //  1. 额度行 period_id 非空，且等于本次开通/续费创建或复用的 subscription_periods.id；
 //  2. 提交后 contract.ProductActive = true；
-//  3. 租户内不存在 active/paused + period_id IS NULL 的行，也不存在指向不存在合同期的行。
+//  3. 租户内不存在 active + period_id IS NULL 的行，也不存在指向不存在合同期的行。
 
 import (
 	"context"
@@ -236,7 +236,7 @@ SELECT count(*),
 FROM product_entitlements e
 LEFT JOIN subscription_periods p ON p.id = $2
 WHERE e.tenant_id = $1
-  AND (e.status = 'active' OR (e.status = 'paused' AND e.granted > 0))`,
+  AND e.status = 'active'`,
 		tenantID, periodID).Scan(&rows, &wrongRows, &nullRows, &endMismatch); err != nil {
 		t.Fatalf("检查额度行 period_id 失败: %v", err)
 	}
@@ -244,7 +244,7 @@ WHERE e.tenant_id = $1
 		t.Fatalf("租户 %d 没有可判定准入的额度行，回归用例没有覆盖到写额度路径", tenantID)
 	}
 	if nullRows != 0 {
-		t.Fatalf("租户 %d 有 %d 行 active/paused 额度 period_id 为 NULL（应为 0）", tenantID, nullRows)
+		t.Fatalf("租户 %d 有 %d 行 active 额度 period_id 为 NULL（应为 0）", tenantID, nullRows)
 	}
 	if wrongRows != 0 {
 		t.Fatalf("租户 %d 有 %d 行额度 period_id 不等于合同行 %d（应为 0）", tenantID, wrongRows, periodID)
@@ -267,19 +267,19 @@ WHERE e.tenant_id = $1 AND e.period_id IS NOT NULL AND p.id IS NULL`, tenantID).
 	}
 }
 
-// assertNoNullPeriodEntitlements 断言不存在 active/paused + period_id IS NULL 的额度行。
+// assertNoNullPeriodEntitlements 断言不存在 active + period_id IS NULL 的额度行。
 func assertNoNullPeriodEntitlements(t *testing.T, ctx context.Context, pool *pgxpool.Pool, tenantID int64) {
 	t.Helper()
 	var count int
 	if err := pool.QueryRow(ctx, `
 SELECT count(*) FROM product_entitlements
 WHERE tenant_id = $1
-  AND status IN ('active', 'paused')
+  AND status = 'active'
   AND period_id IS NULL`, tenantID).Scan(&count); err != nil {
 		t.Fatalf("检查 NULL period 行失败: %v", err)
 	}
 	if count != 0 {
-		t.Fatalf("租户 %d 存在 %d 行 active/paused 且 period_id 为 NULL", tenantID, count)
+		t.Fatalf("租户 %d 存在 %d 行 active 且 period_id 为 NULL", tenantID, count)
 	}
 }
 

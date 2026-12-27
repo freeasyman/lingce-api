@@ -16,16 +16,19 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// GateProductState 是 gate 需要知道的产品开通/暂停状态。
+// GateProductState 是 gate 需要知道的产品开通状态。
 type GateProductState struct {
-	// OpenedEver 表示该租户曾给这个产品发过额度。
-	// 判据 = 额度行三值任一 > 0，或 entitlement_ledger 里存在 type='grant' 流水。
-	// 只看额度行会漏掉「负向调额度把 granted/balance 清零」的边角（D-3）：额度行
-	// 三值全 0 但流水里有发放记录，说明产品确实开通过，应报 insufficient 而非 not_opened。
-	// false = 从未开通（没有额度行也没有任何发放流水）→ REJECTED{not_opened}。
+	// OpenedEver 表示该租户曾正式给这个产品发过额度，或当前有 active 的试用行。
+	//
+	// 判据：
+	//   · 存在 official 额度行（曾正式开通；后续到期/清零仍保留行）；或
+	//   · 存在 status=active 的额度行（当前试用中的产品也能按产品开通放行，交给额度判断）；
+	//   · 或 entitlement_ledger 里存在非 trial 的发放流水（兜底负向调额度把行清零的边角 D-3，
+	//     以及历史迁移只留流水的情况）。
+	//
+	// 试用移除只 cleared 行、保留 trial grant 流水，因此不会再被当成「已开通」；门户/ gate
+	// 对「移除试用产品后=未开通」的口径一致。false → REJECTED{not_opened}。
 	OpenedEver bool
-	// Paused 表示产品被人工暂停（存在 paused 行，且不是「额度耗尽触发的自动暂停」）。
-	Paused bool
 }
 
 const gateProductStateSQL = `
@@ -33,40 +36,25 @@ SELECT
     (EXISTS (
         SELECT 1 FROM product_entitlements
         WHERE tenant_id = $1 AND product_code = $2
-          AND (granted > 0 OR used > 0 OR balance > 0)
+          AND (quota_type = 'official' OR status = 'active')
     ) OR EXISTS (
         -- 发放流水兜底：负向调额度（source=correction 的 usage）会把 granted/balance
-        -- 减到 0，额度行三值全 0；但曾发过额度（type='grant'）就是已开通（D-3）。
+        -- 减到 0，额度行三值全 0；但曾正式发过额度（非 trial 的 type='grant'）就是已开通（D-3）。
         SELECT 1 FROM entitlement_ledger
-        WHERE tenant_id = $1 AND product_code = $2 AND type = 'grant'
-    )) AS opened_ever,
-    COALESCE((
-        SELECT bool_and(unit_balance > 0)
-        FROM (
-            SELECT SUM(balance) AS unit_balance
-            FROM product_entitlements
-            WHERE tenant_id = $1 AND product_code = $2 AND status = 'paused'
-              -- 产品级暂停只看今天仍然有效的行：未生效/已过期的行不再代表当前产品状态。
-              AND (effective_from IS NULL OR effective_from <= CURRENT_DATE)
-              AND period_end >= CURRENT_DATE
-            GROUP BY unit
-        ) paused_units
-    ), FALSE) AS paused_by_operator
+        WHERE tenant_id = $1 AND product_code = $2
+          AND type = 'grant' AND source <> 'trial'
+    )) AS opened_ever
 FROM tenants
 WHERE id = $1 AND deleted_at IS NULL`
 
 // GetGateProductState 读产品开通状态（单次往返，不加锁）。
 //
-// paused 的判定刻意区分「人工暂停」与「额度耗尽自动暂停」（deduct.go 的 unitsPaused 会把
-// 余额扣到 <= 0 的单位整组置 paused）：后者在 gate 里应报 insufficient，而不是 paused。
-// 判据：存在 paused 行，且每个 paused 单位的总余额都 > 0（耗尽自动暂停的余额一定 <= 0；
-// 人工暂停时额度还没来得及扣，余额为正）。此前用「没有任何单位余额为负数」会把
-// 「刚好扣到 0」误判成人工暂停，多单位产品（获客）一个单位用完就整产品 409。
+// 产品行已取消 paused 语义：这里不再查询/返回产品级暂停；额度耗尽由 gate 第 4 步报
+// insufficient。机构级停用由 GetSubscriptionState 用 tenants.is_active 判断。
 func (s *Store) GetGateProductState(ctx context.Context, tenantID int64, productCode string) (GateProductState, error) {
 	var state GateProductState
-	var pausedByOperator bool
 	err := s.pool.QueryRow(ctx, gateProductStateSQL, tenantID, normalizeEnum(productCode)).
-		Scan(&state.OpenedEver, &pausedByOperator)
+		Scan(&state.OpenedEver)
 	if errors.Is(err, pgx.ErrNoRows) {
 		// 租户不存在（或已删除）：按「未开通」处理，gate 拒绝而不是放行。
 		return GateProductState{}, nil
@@ -74,7 +62,6 @@ func (s *Store) GetGateProductState(ctx context.Context, tenantID int64, product
 	if err != nil {
 		return GateProductState{}, fmt.Errorf("query gate product state: %w", err)
 	}
-	state.Paused = pausedByOperator
 	return state, nil
 }
 

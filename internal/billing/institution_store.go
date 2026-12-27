@@ -49,10 +49,10 @@ type institutionBaseRow struct {
 	// TrialCount 历史试用合同条数（含当前），用于「已试用 N 次」与重开权限。
 	TrialCount int
 
-	// 服务生命周期标记（migration 20261112_012）：暂停只改这两列，
-	// 不改服务期、不改额度。
-	PausedAt     *time.Time
-	PausedReason string
+	// 停用开关：tenants.is_active=false 的覆盖态（独立于服务期），
+	// 停用原因保存在历史 paused_reason 列，仅作展示与审计，不再参与任何判定。
+	IsActive       bool
+	InactiveReason string
 
 	OrgID        *int64
 	OrgName      string
@@ -85,7 +85,7 @@ SELECT t.id,
        to_char(pc.started_on, 'YYYY-MM-DD'),
        to_char(pc.expired_on, 'YYYY-MM-DD'),
        COALESCE(pc.status, ''),
-       t.paused_at,
+       CASE WHEN lower(COALESCE(t.is_active::text, 'true')) IN ('1','t','true','yes') THEN TRUE ELSE FALSE END,
        COALESCE(t.paused_reason, ''),
        ow.org_id,
        COALESCE(org.name, ''),
@@ -365,8 +365,8 @@ func scanInstitutionBase(scan func(dest ...any) error) (institutionBaseRow, erro
 		&item.PrimaryStartedOn,
 		&item.PrimaryExpiredOn,
 		&item.PrimaryStatus,
-		&item.PausedAt,
-		&item.PausedReason,
+		&item.IsActive,
+		&item.InactiveReason,
 		&item.OrgID,
 		&item.OrgName,
 		&item.SalesAdminID,

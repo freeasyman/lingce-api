@@ -16,10 +16,10 @@ import (
 
 func TestNormalizeLifecycleRequests(t *testing.T) {
 	if _, err := (SuspendRequest{}).normalize(); err == nil {
-		t.Fatal("暂停原因为空应报错")
+		t.Fatal("停用原因为空应报错")
 	}
 	if _, err := (SuspendRequest{Reason: "  机房租约纠纷  "}).normalize(); err != nil {
-		t.Fatalf("合法暂停原因被拒：%v", err)
+		t.Fatalf("合法停用原因被拒：%v", err)
 	}
 
 	if _, err := (VoidOrderRequest{}).normalize(); err == nil {
@@ -94,7 +94,6 @@ func TestInstitutionStatusPriority(t *testing.T) {
 	today := time.Date(2026, 11, 12, 0, 0, 0, 0, time.UTC)
 	yesterday := today.AddDate(0, 0, -1)
 	tomorrow := today.AddDate(0, 0, 1)
-	pausedAt := today.Add(-time.Hour)
 	periodID := int64(7)
 	active := PeriodStatusActive
 	expired := PeriodStatusExpired
@@ -109,43 +108,43 @@ func TestInstitutionStatusPriority(t *testing.T) {
 		want string
 	}{
 		{
-			name: "paused wins over expired",
-			base: institutionBaseRow{PausedAt: &pausedAt, PeriodID: &periodID,
+			name: "inactive wins over expired",
+			base: institutionBaseRow{IsActive: false, PeriodID: &periodID,
 				PeriodStatus: active, ExpiredOn: &endPast},
-			want: InstitutionStatusPaused,
+			want: InstitutionStatusInactive,
 		},
 		{
 			name: "no period is unopened",
-			base: institutionBaseRow{},
+			base: institutionBaseRow{IsActive: true},
 			want: InstitutionStatusUnopened,
 		},
 		{
 			name: "terminated period is unopened",
-			base: institutionBaseRow{PeriodID: &periodID, PeriodStatus: terminated, ExpiredOn: &endPast,
+			base: institutionBaseRow{IsActive: true, PeriodID: &periodID, PeriodStatus: terminated, ExpiredOn: &endPast,
 				PrimaryType: string(contract.Formal), PrimaryStatus: terminated, PrimaryStartedOn: &startPast, PrimaryExpiredOn: &endPast},
 			want: InstitutionStatusUnopened,
 		},
 		{
 			name: "period status expired",
-			base: institutionBaseRow{PeriodID: &periodID, PeriodStatus: expired, ExpiredOn: &endFuture,
+			base: institutionBaseRow{IsActive: true, PeriodID: &periodID, PeriodStatus: expired, ExpiredOn: &endFuture,
 				PrimaryType: string(contract.Formal), PrimaryStatus: expired, PrimaryStartedOn: &startPast, PrimaryExpiredOn: &endFuture},
 			want: InstitutionStatusExpired,
 		},
 		{
 			name: "active but end date passed",
-			base: institutionBaseRow{PeriodID: &periodID, PeriodStatus: active, ExpiredOn: &endPast,
+			base: institutionBaseRow{IsActive: true, PeriodID: &periodID, PeriodStatus: active, ExpiredOn: &endPast,
 				PrimaryType: string(contract.Formal), PrimaryStatus: active, PrimaryStartedOn: &startPast, PrimaryExpiredOn: &endPast},
 			want: InstitutionStatusExpired,
 		},
 		{
 			name: "trial not expired",
-			base: institutionBaseRow{PeriodID: &periodID, PeriodStatus: active, ExpiredOn: &endFuture,
+			base: institutionBaseRow{IsActive: true, PeriodID: &periodID, PeriodStatus: active, ExpiredOn: &endFuture,
 				PrimaryType: string(contract.Trial), PrimaryStatus: active, PrimaryStartedOn: &startPast, PrimaryExpiredOn: &endFuture},
 			want: InstitutionStatusTrial,
 		},
 		{
 			name: "formal active",
-			base: institutionBaseRow{PeriodID: &periodID, PeriodStatus: active, ExpiredOn: &endFuture,
+			base: institutionBaseRow{IsActive: true, PeriodID: &periodID, PeriodStatus: active, ExpiredOn: &endFuture,
 				PrimaryType: string(contract.Formal), PrimaryStatus: active, PrimaryStartedOn: &startPast, PrimaryExpiredOn: &endFuture},
 			want: InstitutionStatusActive,
 		},
@@ -175,21 +174,21 @@ func TestVoidableOrderGuard(t *testing.T) {
 	}
 }
 
-func TestDeductRejectedWhenPaused(t *testing.T) {
-	t.Run("paused", func(t *testing.T) {
+func TestDeductRejectedWhenTenantInactive(t *testing.T) {
+	t.Run("inactive", func(t *testing.T) {
 		service, repo := newDeductTestService(9, officialRow("hour", "400", "0", "0", "400"))
-		repo.subscriptionState = InstitutionStatusPaused
+		repo.subscriptionState = InstitutionStatusInactive
 		_, err := service.Deduct(context.Background(), deductInput(9, "emr:record:1:draft",
 			DeductItem{Unit: "hour", Amount: 1}))
-		if !errors.Is(err, ErrSubscriptionPaused) {
-			t.Fatalf("暂停机构扣量应返回 ErrSubscriptionPaused，实际 %v", err)
+		if !errors.Is(err, ErrTenantInactive) {
+			t.Fatalf("停用机构扣量应返回 ErrTenantInactive，实际 %v", err)
 		}
 		if repo.beginDeductCalls != 0 || len(repo.usageLedger) != 0 {
 			t.Fatalf("被闸门拒绝的扣量不应开启事务/写流水：begin=%d ledger=%d",
 				repo.beginDeductCalls, len(repo.usageLedger))
 		}
-		if err := service.CheckQuota(context.Background(), 9, "yingke", []DeductItem{{Unit: "hour", Amount: 1}}); !errors.Is(err, ErrSubscriptionPaused) {
-			t.Fatalf("暂停机构预检应返回 ErrSubscriptionPaused，实际 %v", err)
+		if err := service.CheckQuota(context.Background(), 9, "yingke", []DeductItem{{Unit: "hour", Amount: 1}}); !errors.Is(err, ErrTenantInactive) {
+			t.Fatalf("停用机构预检应返回 ErrTenantInactive，实际 %v", err)
 		}
 	})
 
@@ -209,7 +208,7 @@ func TestLifecycleHTTPErrorMapping(t *testing.T) {
 		status int
 		code   string
 	}{
-		{"paused", ErrSubscriptionPaused, http.StatusConflict, "SUBSCRIPTION_PAUSED"},
+		{"inactive", ErrTenantInactive, http.StatusConflict, "TENANT_INACTIVE"},
 		{"order not voidable", &ConflictError{Sentinel: ErrOrderNotVoidable, Message: "订单已收款，不能作废；请先完成退款流程"},
 			http.StatusConflict, "ORDER_NOT_VOIDABLE"},
 	}
@@ -233,24 +232,24 @@ func TestLifecycleHTTPErrorMapping(t *testing.T) {
 		})
 	}
 
-	// 内部扣量接口：暂停必须是 409 + 固定错误码，且文案是客户口径（不能出现「联系运营」）。
+	// 内部扣量接口：机构停用必须是 403 + 固定错误码，且文案使用统一口径。
 	for _, item := range []struct {
 		err  error
 		code string
 	}{
-		{ErrSubscriptionPaused, "SUBSCRIPTION_PAUSED"},
+		{ErrTenantInactive, "TENANT_INACTIVE"},
 	} {
 		recorder := httptest.NewRecorder()
 		writeInternalBillingError(recorder, item.err)
-		if recorder.Code != http.StatusConflict {
-			t.Fatalf("internal status = %d, want 409", recorder.Code)
+		if recorder.Code != http.StatusForbidden {
+			t.Fatalf("internal status = %d, want 403", recorder.Code)
 		}
 		body := recorder.Body.String()
 		if !strings.Contains(body, item.code) {
 			t.Fatalf("internal body = %s, want code %s", body, item.code)
 		}
-		if !strings.Contains(body, "专属顾问") || strings.Contains(body, "运营") {
-			t.Fatalf("内部扣量暂停文案应为客户口径，实际 %s", body)
+		if !strings.Contains(body, "机构已停用") || !strings.Contains(body, "专属顾问") {
+			t.Fatalf("内部扣量停用文案应使用统一口径，实际 %s", body)
 		}
 	}
 }

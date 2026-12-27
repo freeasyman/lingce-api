@@ -10,16 +10,16 @@ import (
 	"testing"
 )
 
-// 服务闸门：暂停优先于到期；两种状态都必须拒绝，不能当成计费故障放行。
-func TestSubscriptionGuardMapsPausedAndExpired(t *testing.T) {
+// 服务闸门：停用优先于到期；两种状态都必须拒绝，不能当成计费故障放行。
+func TestSubscriptionGuardMapsInactiveAndExpired(t *testing.T) {
 	cases := []struct {
 		name  string
 		state string
 		want  error
 	}{
-		{name: "paused", state: InstitutionStatusPaused, want: ErrSubscriptionPaused},
+		{name: "inactive", state: InstitutionStatusInactive, want: ErrTenantInactive},
 		{name: "expired", state: InstitutionStatusExpired, want: ErrSubscriptionExpired},
-		{name: "paused wins over expired", state: InstitutionStatusPaused, want: ErrSubscriptionPaused},
+		{name: "inactive wins over expired", state: InstitutionStatusInactive, want: ErrTenantInactive},
 		{name: "active", state: "", want: nil},
 		{name: "trial is readable", state: "", want: nil},
 	}
@@ -58,8 +58,8 @@ func TestGateRejectionCustomerMessages(t *testing.T) {
 			status: http.StatusConflict, code: CodeSubscriptionExpired, message: MessageSubscriptionExpired,
 		},
 		{
-			name: "paused", err: fmt.Errorf("deduct: %w", ErrSubscriptionPaused),
-			status: http.StatusConflict, code: CodeSubscriptionPaused, message: MessageSubscriptionPaused,
+			name: "inactive", err: fmt.Errorf("deduct: %w", ErrTenantInactive),
+			status: http.StatusForbidden, code: CodeTenantInactive, message: MessageTenantInactive,
 		},
 		{
 			name: "insufficient", err: fmt.Errorf("check quota: %w", insufficient),
@@ -91,17 +91,21 @@ func TestGateRejectionCustomerMessages(t *testing.T) {
 	}
 }
 
-// 客户口径文案不能出现「运营」这类内部称呼；三种拒绝都必须带对客可执行的指引。
+// 客户口径文案必须带对客可执行的指引；机构停用按创始人口径统一为
+// 「机构已停用，请联系灵策运营或您的专属顾问」（允许出现「灵策运营」）。
 func TestCustomerGateMessagesAreCustomerFacing(t *testing.T) {
 	messages := map[string]string{
 		"not_opened":   MessageProductNotOpened,
 		"expired":      MessageSubscriptionExpired,
-		"paused":       MessageSubscriptionPaused,
+		"inactive":     MessageTenantInactive,
 		"insufficient": MessageInsufficientEntitlement,
 	}
 	for name, message := range messages {
-		if strings.Contains(message, "运营") {
+		if name != "inactive" && strings.Contains(message, "运营") {
 			t.Fatalf("%s 文案含内部称呼: %q", name, message)
+		}
+		if name == "inactive" && !strings.Contains(message, "机构已停用") {
+			t.Fatalf("停用文案应写明机构已停用: %q", message)
 		}
 		if name == "not_opened" {
 			if !strings.Contains(message, "顾问") {
@@ -121,7 +125,7 @@ func TestCustomerGateMessagesAreCustomerFacing(t *testing.T) {
 	}
 }
 
-// 内部扣量/预检接口虽然叫 internal，但错误会透传给客户：三种拒绝必须统一成客户口径。
+// 内部扣量/预检接口虽然叫 internal，但错误会透传给客户：拒绝必须统一成客户口径。
 func TestInternalBillingErrorUsesCustomerGate(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -132,7 +136,7 @@ func TestInternalBillingErrorUsesCustomerGate(t *testing.T) {
 	}{
 		{name: "not_opened", err: ErrProductNotOpened, status: http.StatusForbidden, code: CodeProductNotOpened, message: MessageProductNotOpened},
 		{name: "expired", err: ErrSubscriptionExpired, status: http.StatusConflict, code: CodeSubscriptionExpired, message: MessageSubscriptionExpired},
-		{name: "paused", err: ErrSubscriptionPaused, status: http.StatusConflict, code: CodeSubscriptionPaused, message: MessageSubscriptionPaused},
+		{name: "inactive", err: ErrTenantInactive, status: http.StatusForbidden, code: CodeTenantInactive, message: MessageTenantInactive},
 		{
 			name:    "insufficient",
 			err:     &InsufficientEntitlementError{Unit: "record", Current: 0, Required: 1, Shortfall: 1},
@@ -158,7 +162,7 @@ func TestInternalBillingErrorUsesCustomerGate(t *testing.T) {
 			if body.Code != tc.code || body.Message != tc.message {
 				t.Fatalf("code/message = %q/%q, want %q/%q", body.Code, body.Message, tc.code, tc.message)
 			}
-			if strings.Contains(body.Message, "运营") {
+			if tc.code != CodeTenantInactive && strings.Contains(body.Message, "运营") {
 				t.Fatalf("客户口径出现内部称呼: %q", body.Message)
 			}
 		})

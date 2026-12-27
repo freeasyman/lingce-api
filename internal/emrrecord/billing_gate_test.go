@@ -13,13 +13,13 @@ import (
 )
 
 // 服务暂停/到期/未开通不是「计费故障」：预检必须阻断，不能 fail-open 让客户继续白嫖模型。
-func TestDraftQuotaGateBlocksPausedExpiredNotOpened(t *testing.T) {
+func TestDraftQuotaGateBlocksInactiveExpiredNotOpened(t *testing.T) {
 	cases := []struct {
 		name   string
 		reason billing.GateRejectReason
 		want   error
 	}{
-		{name: "paused", reason: billing.GateReasonPaused, want: billing.ErrSubscriptionPaused},
+		{name: "inactive", reason: billing.GateReasonInactive, want: billing.ErrTenantInactive},
 		{name: "expired", reason: billing.GateReasonExpired, want: billing.ErrSubscriptionExpired},
 		{name: "not opened", reason: billing.GateReasonNotOpened, want: billing.ErrProductNotOpened},
 	}
@@ -35,7 +35,7 @@ func TestDraftQuotaGateBlocksPausedExpiredNotOpened(t *testing.T) {
 	}
 }
 
-// 暂停/到期/未开通时 HTTP 响应必须是统一的客户口径，且不能出现「运营」。
+// 停用/到期/未开通时 HTTP 响应必须是统一的客户口径；机构停用文案允许出现「灵策运营」。
 func TestDraftQuotaRejectionUsesUnifiedCustomerMessage(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -44,7 +44,7 @@ func TestDraftQuotaRejectionUsesUnifiedCustomerMessage(t *testing.T) {
 		code    string
 		message string
 	}{
-		{name: "paused", err: billing.ErrSubscriptionPaused, status: http.StatusConflict, code: billing.CodeSubscriptionPaused, message: billing.MessageSubscriptionPaused},
+		{name: "inactive", err: billing.ErrTenantInactive, status: http.StatusForbidden, code: billing.CodeTenantInactive, message: billing.MessageTenantInactive},
 		{name: "expired", err: billing.ErrSubscriptionExpired, status: http.StatusConflict, code: billing.CodeSubscriptionExpired, message: billing.MessageSubscriptionExpired},
 		{name: "not opened", err: billing.ErrProductNotOpened, status: http.StatusForbidden, code: billing.CodeProductNotOpened, message: billing.MessageProductNotOpened},
 	}
@@ -67,7 +67,7 @@ func TestDraftQuotaRejectionUsesUnifiedCustomerMessage(t *testing.T) {
 			if payload.Code != tc.code || payload.Message != tc.message {
 				t.Fatalf("code/message = %q/%q, want %q/%q", payload.Code, payload.Message, tc.code, tc.message)
 			}
-			if strings.Contains(payload.Message, "运营") {
+			if tc.code != billing.CodeTenantInactive && strings.Contains(payload.Message, "运营") {
 				t.Fatalf("客户口径出现内部称呼: %q", payload.Message)
 			}
 		})
@@ -116,7 +116,7 @@ func TestQualityFreeGateDegradesInsteadOfBlocking(t *testing.T) {
 		status string
 	}{
 		{name: "not opened", reason: billing.GateReasonNotOpened, status: QualityStatusSkippedNotOpened},
-		{name: "paused", reason: billing.GateReasonPaused, status: QualityStatusSkippedPaused},
+		{name: "inactive", reason: billing.GateReasonInactive, status: QualityStatusSkippedInactive},
 		{name: "expired", reason: billing.GateReasonExpired, status: QualityStatusSkippedExpired},
 	}
 	for _, tc := range cases {

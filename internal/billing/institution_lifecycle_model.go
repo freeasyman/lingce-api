@@ -13,19 +13,19 @@ import (
 // maxLifecycleReasonLength 是暂停/作废/调额度原因的长度上限（与赠送保持一致）。
 const maxLifecycleReasonLength = 500
 
-// SuspendRequest 是 POST /institutions/{id}/suspend 的请求体。
+// SuspendRequest 是 POST /institutions/{id}/suspend 的请求体（停用机构）。
 type SuspendRequest struct {
 	Reason string `json:"reason"`
 }
 
-// normalize 校验暂停原因必填。
+// normalize 校验停用原因必填。
 func (r SuspendRequest) normalize() (SuspendRequest, error) {
 	r.Reason = strings.TrimSpace(r.Reason)
 	if r.Reason == "" {
-		return SuspendRequest{}, invalidf("请填暂停原因")
+		return SuspendRequest{}, invalidf("请填停用原因")
 	}
 	if len([]rune(r.Reason)) > maxLifecycleReasonLength {
-		return SuspendRequest{}, invalidf("暂停原因过长")
+		return SuspendRequest{}, invalidf("停用原因过长")
 	}
 	return r, nil
 }

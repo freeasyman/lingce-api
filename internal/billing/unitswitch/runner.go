@@ -572,12 +572,9 @@ DO UPDATE SET granted = product_entitlements.granted + EXCLUDED.granted,
                      - (product_entitlements.balance + EXCLUDED.balance),
               period_end = GREATEST(product_entitlements.period_end, EXCLUDED.period_end),
               -- 已存在的行只在它自己 period_id 为 NULL 时补写（顺手修历史 NULL 行），
-              -- 不覆盖运营后续挂上的合同归属。
+              -- 不覆盖运营后续挂上的合同归属。产品行 paused 语义已删除，目标行统一为 active。
               period_id = COALESCE(product_entitlements.period_id, EXCLUDED.period_id),
-              status = CASE
-                         WHEN product_entitlements.status = 'paused' OR EXCLUDED.status = 'paused' THEN 'paused'
-                         ELSE 'active'
-                       END,
+              status = 'active',
               updated_at = NOW()`,
 		group.TenantID, group.ProductCode, group.TargetUnit, group.Edition, group.QuotaType,
 		billing.FormatQuotaCents(group.Granted).String(),
@@ -1256,7 +1253,7 @@ LIMIT 20`)
 		return nil, fmt.Errorf("iterate invariant rows: %w", err)
 	}
 
-	// 断言 1（发布阻断）：迁移后不允许存在 active/paused 且 period_id IS NULL 的额度行。
+	// 断言 1（发布阻断）：迁移后不允许存在 active 且 period_id IS NULL 的额度行。
 	// 这类行会让 contract.ProductActive 的 JOIN 失败 → 产品被判「未开通」→ 门户 403。
 	//
 	// 口径：
@@ -1267,7 +1264,7 @@ LIMIT 20`)
 SELECT count(*) OVER (),
        tenant_id, product_code, unit, edition, quota_type, status, granted::text, balance::text
 FROM product_entitlements
-WHERE status IN ('active', 'paused')
+WHERE status = 'active'
   AND period_id IS NULL`
 	nullArgs := make([]any, 0, 1)
 	if len(r.tenants) > 0 {
@@ -1306,10 +1303,10 @@ LIMIT 20`
 
 	// 断言 2（发布阻断）：本批受影响的每个 (tenant, product)，其 contract.ProductActive
 	// 等价 SQL 必须为 true。等价口径与 internal/contract/contract.go ProductActive 一致：
-	//   e.status='active' OR (e.status='paused' AND e.granted>0)
+	//   e.status='active'
 	//   AND e 行级生效日已到（effective_from 为空或 <= 今天）且 e.period_end >= 今天
 	//   AND p.status='active' AND p.started_on <= 今天 <= p.expired_on
-	// 受影响 = 本批存档行对应的目标额度行仍然「参与准入判定」（active，或 paused 且有发放）。
+	// 受影响 = 本批存档行对应的目标额度行仍然「参与准入判定」（active）。
 	gateRows, err := r.pool.Query(ctx, `
 WITH affected AS (
     SELECT DISTINCT a.tenant_id, a.product_code
@@ -1322,7 +1319,7 @@ WITH affected AS (
      AND e.quota_type = a.quota_type
     WHERE a.batch = $1
       AND a.reverted_at IS NULL
-      AND (e.status = 'active' OR (e.status = 'paused' AND e.granted > 0))
+      AND e.status = 'active'
 ),
 gated AS (
     SELECT a.tenant_id, a.product_code,
@@ -1332,7 +1329,7 @@ gated AS (
                JOIN subscription_periods p ON p.id = e.period_id
                WHERE e.tenant_id = a.tenant_id
                  AND e.product_code = a.product_code
-                 AND (e.status = 'active' OR (e.status = 'paused' AND e.granted > 0))
+                 AND e.status = 'active'
                  AND (e.effective_from IS NULL OR e.effective_from <= CURRENT_DATE)
                  AND e.period_end >= CURRENT_DATE
                  AND p.status = 'active'
@@ -1377,7 +1374,7 @@ func (r *VerifyReport) Validate() error {
 	problems := make([]string, 0, 2)
 	if r.NullPeriodRows > 0 {
 		problems = append(problems, fmt.Sprintf(
-			"%d 行 active/paused 额度 period_id 为 NULL（示例：%s）",
+			"%d 行 active 额度 period_id 为 NULL（示例：%s）",
 			r.NullPeriodRows, strings.Join(r.NullPeriodSample, " | ")))
 	}
 	if r.ProductActiveBad > 0 {

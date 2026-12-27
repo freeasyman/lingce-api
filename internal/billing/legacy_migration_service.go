@@ -129,8 +129,8 @@ func (s *InstitutionService) MigrateLegacy(ctx context.Context, tenantID int64, 
 	}
 
 	today := s.today()
-	if base.PausedAt != nil {
-		return nil, &ConflictError{Sentinel: ErrPeerConflict, Message: "暂停中的机构请先恢复"}
+	if err := requireTenantActive(base); err != nil {
+		return nil, err
 	}
 	switch primaryCoveringType(base, today) {
 	case string(contract.Trial):

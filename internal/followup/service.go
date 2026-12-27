@@ -460,8 +460,8 @@ func (s *Service) processRun(parent context.Context, runID int64) {
 				failureCancel()
 				return
 			}
-			if errors.Is(err, billing.ErrSubscriptionPaused) {
-				_ = s.markRunFailure(failureCtx, run, prompt.Version, cfg.ModelCode, nil, nil, followupSubscriptionPausedCode, err, false)
+			if errors.Is(err, billing.ErrTenantInactive) {
+				_ = s.markRunFailure(failureCtx, run, prompt.Version, cfg.ModelCode, nil, nil, followupTenantInactiveCode, err, false)
 				failureCancel()
 				return
 			}

@@ -353,6 +353,26 @@ func (s *InstitutionService) insertOrderWithRetryTx(ctx context.Context, tx pgx.
 	return Order{}, fmt.Errorf("generate unique order number: %w", ErrOrderNoExists)
 }
 
+// requireTenantActive 校验机构未被停用（tenants.is_active=true）。
+// 停用是覆盖态：恢复前不允许再开通/续费/加产品/加量等改变服务期的动作。
+func requireTenantActive(base institutionBaseRow) error {
+	if !base.IsActive {
+		return &ConflictError{Sentinel: ErrTenantInactive, Message: MessageTenantInactive}
+	}
+	return nil
+}
+
+// rowActive 判断额度行是否仍处于「已开通/可用」状态（历史空值按 active 处理）。
+// cleared/expired/voided 属于失效行，允许重新加产品时复用同一唯一键的行。
+func rowActive(status string) bool {
+	switch normalizeEnum(status) {
+	case "", entitlementStatusActive:
+		return true
+	default:
+		return false
+	}
+}
+
 // requireOpenInstitution 校验机构已开通（有 active 服务期）。
 // requireOpenInstitution 校验机构当前有生效中的主体合同（formal/trial 覆盖今天）。
 // 唯一口径：合同行；不再读 PeriodID/status 与 account_mode。
@@ -417,6 +437,9 @@ func (s *InstitutionService) ActivateFormal(ctx context.Context, tenantID int64,
 	}
 	base, err := s.store.GetInstitutionBase(ctx, tenantID)
 	if err != nil {
+		return nil, err
+	}
+	if err := requireTenantActive(base); err != nil {
 		return nil, err
 	}
 	// 防呆（调研 R1）：已有生效中的正式合同时禁止再走「开通正式」，
@@ -821,8 +844,8 @@ func (s *InstitutionService) ActivateTrial(ctx context.Context, tenantID int64, 
 	}
 	// 试用重开规则：当前没有「生效中的主体合同」即可开通（未开通/已过期均可），
 	// 到期日一律从今天起算；生效中的机构请走延长试用或体验，不覆盖生效合同。
-	if base.PausedAt != nil {
-		return nil, &ConflictError{Sentinel: ErrInstitutionNotOpened, Message: "机构已暂停，请先恢复服务"}
+	if !base.IsActive {
+		return nil, &ConflictError{Sentinel: ErrTenantInactive, Message: MessageTenantInactive}
 	}
 	if primaryCoveringType(base, s.today()) != "" {
 		return nil, &ConflictError{
@@ -1049,7 +1072,7 @@ func (s *InstitutionService) SetTrialProducts(ctx context.Context, tenantID int6
 			}
 		}
 	}
-	if err := s.store.DeactivateTrialProductsTx(ctx, tx, tenantID, req.ProductCodes); err != nil {
+	if err := s.store.DeactivateTrialProductsTx(ctx, tx, tenantID, req.ProductCodes, operator); err != nil {
 		return nil, err
 	}
 	if base.PeriodID != nil {
@@ -1071,6 +1094,9 @@ func (s *InstitutionService) MigrateTrial(ctx context.Context, tenantID int64, r
 	}
 	base, err := s.store.GetInstitutionBase(ctx, tenantID)
 	if err != nil {
+		return nil, err
+	}
+	if err := requireTenantActive(base); err != nil {
 		return nil, err
 	}
 	if normalizeEnum(base.PrimaryType) == string(contract.Formal) {
@@ -1394,6 +1420,9 @@ func (s *InstitutionService) RenewInstitution(ctx context.Context, tenantID int6
 	if base.PeriodID == nil {
 		return nil, ErrInstitutionNotOpened
 	}
+	if err := requireTenantActive(base); err != nil {
+		return nil, err
+	}
 	if err := requireFormalInstitution(base); err != nil {
 		return nil, err
 	}
@@ -1614,12 +1643,7 @@ func renewalOfficialRowUsable(row Entitlement) bool {
 	if normalizeEnum(row.QuotaType) != QuotaTypeOfficial {
 		return false
 	}
-	switch normalizeEnum(row.Status) {
-	case "", entitlementStatusActive, entitlementStatusPaused:
-		return true
-	default:
-		return false
-	}
+	return normalizeEnum(row.Status) == "" || normalizeEnum(row.Status) == entitlementStatusActive
 }
 
 // renewalStandardGrantCents 返回某产品某单位在续期时发放的标准额度（分）：
@@ -1713,7 +1737,8 @@ func (s *InstitutionService) applyRenewalEntitlementsTx(ctx context.Context, tx 
 		case newGranted > 0:
 			status = entitlementStatusActive
 		case entitlementRenewableStatus(row.Status):
-			status = entitlementStatusPaused
+			// 已勾选的产品即使本期发放量为 0，也保持 active（额度用完，仍可进入产品）。
+			status = entitlementStatusActive
 		default:
 			status = row.Status
 		}
@@ -1850,7 +1875,9 @@ func (s *InstitutionService) AddProduct(ctx context.Context, tenantID int64, req
 		return nil, err
 	}
 	for _, row := range rows {
-		if normalizeEnum(row.ProductCode) == product.Code && normalizeEnum(row.QuotaType) == QuotaTypeOfficial {
+		if normalizeEnum(row.ProductCode) == product.Code &&
+			normalizeEnum(row.QuotaType) == QuotaTypeOfficial &&
+			(rowActive(row.Status)) {
 			return nil, ErrProductAlreadyActive
 		}
 	}
@@ -1940,7 +1967,9 @@ func (s *InstitutionService) addTrialProduct(ctx context.Context, tenantID int64
 		return nil, err
 	}
 	for _, row := range rows {
-		if normalizeEnum(row.ProductCode) == product.Code && normalizeEnum(row.QuotaType) == QuotaTypeTrial {
+		if normalizeEnum(row.ProductCode) == product.Code &&
+			normalizeEnum(row.QuotaType) == QuotaTypeTrial &&
+			rowActive(row.Status) {
 			return nil, ErrProductAlreadyActive
 		}
 	}

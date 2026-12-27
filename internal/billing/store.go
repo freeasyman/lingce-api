@@ -22,6 +22,9 @@ type Repository interface {
 	// ListCatalogUnits 读取按单位的价目（product_catalog_units）；旧价目无按单位行时返回空。
 	ListCatalogUnits(ctx context.Context, filter CatalogUnitFilter) ([]CatalogUnit, error)
 	ListEntitlements(ctx context.Context, tenantID int64, product string, includeZero bool) ([]Entitlement, error)
+	// ListProductAccess 返回每产品的 effective（ProductActive 同口径）/openedEver/余额/待生效日。
+	// 门户与产品入口用同一份数据，不再由前端自行用「有没有额度行」判断开通。
+	ListProductAccess(ctx context.Context, tenantID int64, product string, now time.Time) ([]ProductAccess, error)
 	// ListEffectiveEntitlements 只返回「今天可用」的额度行：行级生效日已到且未过期。
 	// gate / CheckQuota 用它与扣量口径保持一致；展示接口仍走 ListEntitlements（含未生效行）。
 	ListEffectiveEntitlements(ctx context.Context, tenantID int64, product string) ([]Entitlement, error)
@@ -44,10 +47,10 @@ type Repository interface {
 	// IsDeducted 只读查询某幂等键是否已经扣过（流水已落账），不开启事务、不加锁。
 	// 供交付入口在预检前判断"这笔交付已经付过费"，避免余额为 0 时误拦重复触发。
 	IsDeducted(ctx context.Context, tenantID int64, idempotencyKey string) (bool, error)
-	// GetSubscriptionState 返回机构的服务闸门状态："" / "paused"。
-	// 扣量与预检在进入额度计算前先过这道闸门（暂停的机构一律拒绝）。
+	// GetSubscriptionState 返回机构的服务闸门状态："" / "inactive" / "expired"。
+	// 扣量与预检在进入额度计算前先过这道闸门（停用的机构一律拒绝）。
 	GetSubscriptionState(ctx context.Context, tenantID int64) (string, error)
-	// GetGateProductState 读产品开通/暂停状态（gate 只读，不开事务、不加锁）。
+	// GetGateProductState 读产品开通状态（gate 只读，不开事务、不加锁）。
 	GetGateProductState(ctx context.Context, tenantID int64, productCode string) (GateProductState, error)
 	// InsertGateAudit 写 gate UNKNOWN（fail-open）的审计日志，best-effort。
 	InsertGateAudit(ctx context.Context, input GateAuditInput) error

@@ -13,13 +13,13 @@ import (
 )
 
 // 服务暂停/到期/未开通必须阻断赢客专家分析，不能 fail-open。
-func TestEnsureAnalysisQuotaBlocksPausedExpiredNotOpened(t *testing.T) {
+func TestEnsureAnalysisQuotaBlocksInactiveExpiredNotOpened(t *testing.T) {
 	cases := []struct {
 		name   string
 		reason billing.GateRejectReason
 		want   error
 	}{
-		{name: "paused", reason: billing.GateReasonPaused, want: billing.ErrSubscriptionPaused},
+		{name: "inactive", reason: billing.GateReasonInactive, want: billing.ErrTenantInactive},
 		{name: "expired", reason: billing.GateReasonExpired, want: billing.ErrSubscriptionExpired},
 		{name: "not opened", reason: billing.GateReasonNotOpened, want: billing.ErrProductNotOpened},
 	}
@@ -40,7 +40,7 @@ func TestEnsureAnalysisQuotaBlocksPausedExpiredNotOpened(t *testing.T) {
 	}
 }
 
-// 用户侧分析入口的三种拒绝统一成客户口径，文案不含「运营」。
+// 用户侧分析入口的拒绝统一成客户口径；机构停用文案按创始人口径允许出现「灵策运营」。
 func TestWriteDealGateErrorUsesCustomerGate(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -50,7 +50,7 @@ func TestWriteDealGateErrorUsesCustomerGate(t *testing.T) {
 		message string
 	}{
 		{name: "expired", err: billing.ErrSubscriptionExpired, status: http.StatusConflict, code: billing.CodeSubscriptionExpired, message: billing.MessageSubscriptionExpired},
-		{name: "paused", err: billing.ErrSubscriptionPaused, status: http.StatusConflict, code: billing.CodeSubscriptionPaused, message: billing.MessageSubscriptionPaused},
+		{name: "inactive", err: billing.ErrTenantInactive, status: http.StatusForbidden, code: billing.CodeTenantInactive, message: billing.MessageTenantInactive},
 		{name: "not opened", err: billing.ErrProductNotOpened, status: http.StatusForbidden, code: billing.CodeProductNotOpened, message: billing.MessageProductNotOpened},
 		{
 			name:    "insufficient",
@@ -79,7 +79,7 @@ func TestWriteDealGateErrorUsesCustomerGate(t *testing.T) {
 			if body.Code != tc.code || body.Message != tc.message {
 				t.Fatalf("code/message = %q/%q, want %q/%q", body.Code, body.Message, tc.code, tc.message)
 			}
-			if strings.Contains(body.Message, "运营") {
+			if tc.code != billing.CodeTenantInactive && strings.Contains(body.Message, "运营") {
 				t.Fatalf("客户口径出现内部称呼: %q", body.Message)
 			}
 		})

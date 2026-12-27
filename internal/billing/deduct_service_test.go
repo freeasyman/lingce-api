@@ -272,7 +272,7 @@ func TestDeductFromOfficialOnly(t *testing.T) {
 		t.Fatalf("unexpected line: %+v", line)
 	}
 	if result.Paused {
-		t.Fatal("balance left 387.5, paused must be false")
+		t.Fatal("balance left 387.5, exhausted flag must be false")
 	}
 	if len(result.Balances) != 1 {
 		t.Fatalf("expected 1 balance, got %+v", result.Balances)
@@ -356,7 +356,7 @@ func TestDeductCrossesRolloverThenTrialThenOfficial(t *testing.T) {
 	}
 }
 
-func TestDeductAllowsNegativeBalanceAndPauses(t *testing.T) {
+func TestDeductAllowsNegativeBalanceKeepsRowActive(t *testing.T) {
 	service, repo := newDeductTestService(9, officialRow("hour", "5", "0", "0", "5"))
 
 	result, err := service.Deduct(context.Background(), deductInput(9, "deal:recording:789:analysis",
@@ -365,15 +365,15 @@ func TestDeductAllowsNegativeBalanceAndPauses(t *testing.T) {
 		t.Fatalf("Deduct returned error: %v", err)
 	}
 	if !result.Paused {
-		t.Fatal("balance went to -7.5, paused must be true")
+		t.Fatal("balance went to -7.5, exhausted flag must be true")
 	}
 	line := result.Lines[0]
 	if line.Official != 12.5 || line.Amount != 12.5 {
 		t.Fatalf("unexpected line: %+v", line)
 	}
 	balance := result.Balances[0]
-	if balance.Balance != Decimal("-7.50") || balance.Used != Decimal("12.50") || balance.Status != entitlementStatusPaused {
-		t.Fatalf("unexpected paused balance: %+v", balance)
+	if balance.Balance != Decimal("-7.50") || balance.Used != Decimal("12.50") || balance.Status != entitlementStatusActive {
+		t.Fatalf("exhausted row must stay active: %+v", balance)
 	}
 	assertBalanceInvariant(t, balance)
 
@@ -389,7 +389,7 @@ func TestDeductAllowsNegativeBalanceAndPauses(t *testing.T) {
 	}
 }
 
-func TestDeductMarksPausedOnlyForExhaustedUnit(t *testing.T) {
+func TestDeductKeepsExhaustedUnitActive(t *testing.T) {
 	service, _ := newDeductTestService(9,
 		officialRow("hour", "5", "0", "0", "5"),
 		officialRow("record", "100", "0", "0", "100"),
@@ -403,11 +403,11 @@ func TestDeductMarksPausedOnlyForExhaustedUnit(t *testing.T) {
 		t.Fatalf("Deduct returned error: %v", err)
 	}
 	if !result.Paused {
-		t.Fatal("hour unit is exhausted, paused must be true")
+		t.Fatal("hour unit is exhausted, exhausted flag must be true")
 	}
 	hour := findEntitlement(t, result.Balances, "hour", QuotaTypeOfficial)
-	if hour.Status != entitlementStatusPaused || hour.Balance != Decimal("-1.00") {
-		t.Fatalf("hour row should be paused: %+v", hour)
+	if hour.Status != entitlementStatusActive || hour.Balance != Decimal("-1.00") {
+		t.Fatalf("hour row must stay active when quota is exhausted: %+v", hour)
 	}
 	record := findEntitlement(t, result.Balances, "record", QuotaTypeOfficial)
 	if record.Status != entitlementStatusActive || record.Balance != Decimal("99.00") {

@@ -85,7 +85,8 @@ func (h *Handler) ListEntitlements(w http.ResponseWriter, r *http.Request) {
 		includeZero = parsed
 	}
 
-	items, err := h.service.ListEntitlements(r.Context(), tenantID, r.URL.Query().Get("product"), includeZero)
+	product := r.URL.Query().Get("product")
+	items, err := h.service.ListEntitlements(r.Context(), tenantID, product, includeZero)
 	if err != nil {
 		writeBillingError(w, err)
 		return
@@ -95,7 +96,13 @@ func (h *Handler) ListEntitlements(w http.ResponseWriter, r *http.Request) {
 		writeBillingError(w, err)
 		return
 	}
-	httputil.WriteSuccess(w, EntitlementListResponse{Items: items, ServicePeriod: period})
+	// 与 Items 同接口返回每产品有效/曾开通状态，门户不再自行用「有没有额度行」判断开通。
+	products, err := h.service.ListProductAccess(r.Context(), tenantID, product, h.service.now())
+	if err != nil {
+		writeBillingError(w, err)
+		return
+	}
+	httputil.WriteSuccess(w, EntitlementListResponse{Items: items, ServicePeriod: period, Products: products})
 }
 
 // ListLedger 分页查询租户额度流水。

@@ -5,17 +5,18 @@ package billing
 // 三态（第 2 批 G01-G12 的对外契约，产品端只认这三个值）：
 //
 //	OPENED    放行
-//	REJECTED  拒绝，reason ∈ not_opened / expired / paused / insufficient
+//	REJECTED  拒绝，reason ∈ not_opened / expired / inactive / insufficient
 //	UNKNOWN   计费系统异常 → fail-open 放行 + 写审计（含错误详情）
 //
 // 判定顺序（必须先开通、再有效期、最后额度；顺序错了会把「未开通」显示成「已到期」）：
 //
 //	1. 产品是否开通过（曾发过额度）          → REJECTED{not_opened}
-//	2. 服务期：暂停                          → REJECTED{paused}
+//	2. 机构是否被停用（is_active=false）      → REJECTED{inactive}
 //	3. 服务期：到期                          → REJECTED{expired}
-//	4. 产品被人工暂停（非额度耗尽触发）        → REJECTED{paused}
-//	5. 额度（六产品都查；白送动作跳过）        → REJECTED{insufficient}
-//	6. 全部通过                              → OPENED
+//	4. 额度（六产品都查；白送动作跳过）        → REJECTED{insufficient}
+//	5. 全部通过                              → OPENED
+//
+// 产品行已取消 paused 语义：余额耗尽只报 insufficient，不再有产品级暂停分支。
 //
 // 硬约束：本文件只读。不开始写事务、不加锁、不调用 Deduct；并发安全由「什么都不改」保证。
 // 唯一的写操作是 UNKNOWN 时 best-effort 写一条 system_action_logs 审计（见 gate_store.go）。
@@ -47,8 +48,8 @@ const (
 	GateReasonNotOpened GateRejectReason = "not_opened"
 	// GateReasonExpired 服务期已到期。
 	GateReasonExpired GateRejectReason = "expired"
-	// GateReasonPaused 服务被暂停（机构级或产品级）。
-	GateReasonPaused GateRejectReason = "paused"
+	// GateReasonInactive 机构已被停用（tenants.is_active=false）。
+	GateReasonInactive GateRejectReason = "inactive"
 	// GateReasonInsufficient 额度不足。
 	GateReasonInsufficient GateRejectReason = "insufficient"
 )
@@ -131,8 +132,8 @@ func (d GateDecision) Err() error {
 		return ErrProductNotOpened
 	case GateReasonExpired:
 		return ErrSubscriptionExpired
-	case GateReasonPaused:
-		return ErrSubscriptionPaused
+	case GateReasonInactive:
+		return ErrTenantInactive
 	case GateReasonInsufficient:
 		if d.Insufficient != nil {
 			return &InsufficientEntitlementError{
@@ -228,24 +229,20 @@ func (s *Service) evaluateGate(ctx context.Context, req GateRequest) (GateDecisi
 		return rejectGateDecision(decision, GateReasonNotOpened, CodeProductNotOpened, MessageProductNotOpened, 403), nil
 	}
 
-	// 步骤 2/3：租户级暂停优先于到期（与 deduct_store.subscriptionGuard 同一口径）。
+	// 步骤 2/3：机构停用优先于到期（与 deduct_store.subscriptionGuard 同一口径）。
+	// 停用 = tenants.is_active=false；产品行不再有 paused 状态，额度耗尽在第 4 步报 insufficient。
 	subState, err := s.repo.GetSubscriptionState(ctx, req.TenantID)
 	if err != nil {
 		return unknownGateDecision(decision, fmt.Sprintf("读取服务期状态失败：%v", err)), nil
 	}
 	switch subState {
-	case InstitutionStatusPaused:
-		return rejectGateDecision(decision, GateReasonPaused, CodeSubscriptionPaused, MessageSubscriptionPaused, 409), nil
+	case InstitutionStatusInactive:
+		return rejectGateDecision(decision, GateReasonInactive, CodeTenantInactive, MessageTenantInactive, 403), nil
 	case InstitutionStatusExpired:
 		return rejectGateDecision(decision, GateReasonExpired, CodeSubscriptionExpired, MessageSubscriptionExpired, 409), nil
 	}
 
-	// 步骤 4：产品级人工暂停。
-	if state.Paused {
-		return rejectGateDecision(decision, GateReasonPaused, CodeSubscriptionPaused, MessageSubscriptionPaused, 409), nil
-	}
-
-	// 步骤 5：额度。六产品都查；白送动作（demand 为空）跳过。
+	// 步骤 4：额度。六产品都查；白送动作（demand 为空）跳过。
 	if len(demand) > 0 {
 		// 只取今天可用的额度行：未到行级生效日、或已过行级到期日的行都不参与判断。
 		rows, err := s.repo.ListEffectiveEntitlements(ctx, req.TenantID, action.ProductCode)
