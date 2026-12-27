@@ -1034,10 +1034,13 @@ type ExecutionSummary struct {
 	Achieved int `json:"achieved"`
 	// Incomplete：待补全（匿名 / 缺姓名）任务数；不计入应随访与完成率，补全后进入队列。
 	Incomplete int `json:"incomplete"`
-	// ExpectedRevisit / AttendedRevisit：应复诊（带目标日）与已到诊（revisit_attended=true），
-	// 到诊率 = AttendedRevisit ÷ ExpectedRevisit。复诊时间表的验收入口。
+	// ExpectedRevisit / FollowedRevisit / OverdueRevisit：复诊跟进口径——
+	// 应复诊 = 带复诊目标日且未取消/未退回的任务；已随访 = 其中已执行完成；
+	// 逾期未随访 = 其中待执行且提醒日已过。不连通 HIS，不统计“到诊”。
+	// 跟进率 = FollowedRevisit ÷ ExpectedRevisit。
 	ExpectedRevisit int `json:"expected_revisit"`
-	AttendedRevisit int `json:"attended_revisit"`
+	FollowedRevisit int `json:"followed_revisit"`
+	OverdueRevisit  int `json:"overdue_revisit"`
 }
 
 type ExecutionDepartment struct {
@@ -1252,11 +1255,20 @@ func (h *Handler) GetExecutionStats(w http.ResponseWriter, r *http.Request) {
 			deptMap[deptName] = bucket
 		}
 		if task.targetDate != nil && strings.TrimSpace(*task.targetDate) != "" {
-			summary.ExpectedRevisit++
-			bucket.ExpectedRevisit++
-			if task.revisitAttended {
-				summary.AttendedRevisit++
-				bucket.AttendedRevisit++
+			switch task.status {
+			case "completed":
+				summary.ExpectedRevisit++
+				summary.FollowedRevisit++
+				bucket.ExpectedRevisit++
+				bucket.FollowedRevisit++
+			case "returned", "cancelled":
+			default:
+				summary.ExpectedRevisit++
+				bucket.ExpectedRevisit++
+				if task.dueAt != nil && hospitalLocalDueTime(*task.dueAt).Before(now) {
+					summary.OverdueRevisit++
+					bucket.OverdueRevisit++
+				}
 			}
 		}
 		switch task.status {
