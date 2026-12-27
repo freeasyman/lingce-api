@@ -817,6 +817,7 @@ type generatedTask struct {
 	TimeBasis       string   `json:"time_basis"`
 	Title           string   `json:"title"`
 	ContactTime     string   `json:"contact_time"`
+	TargetDate      string   `json:"target_date"`
 	Purpose         string   `json:"purpose"`
 	Background      string   `json:"background"`
 	Script          string   `json:"script"`
@@ -829,6 +830,87 @@ type generatedTask struct {
 	ContactMethod   string   `json:"contact_method"`
 	Executor        string   `json:"executor"`
 	EditableFields  []string `json:"editable_fields"`
+}
+
+// normalizeGeneratedTargetDate 对模型输出的复诊目标日做确定性归位：
+// 完整日期（YYYY-MM-DD）或年月（YYYY-MM）若早于就诊时间，自动 +1 年，
+// 与 contact_time 的跨年兜底保持一致；空串与非日期格式原样返回。
+// 署名：Codex
+// 时间：2026-12-27
+func normalizeGeneratedTargetDate(raw, recordedAt string) string {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return ""
+	}
+	loc := time.UTC
+	if anchor, err := time.Parse(time.RFC3339, recordedAt); err == nil {
+		loc = anchor.Location()
+	}
+	tryParse := func(layout, value string) (time.Time, bool) {
+		t, err := time.ParseInLocation(layout, value, loc)
+		return t, err == nil
+	}
+	anchor, anchorErr := time.Parse(time.RFC3339, recordedAt)
+	anchorOK := anchorErr == nil
+	if len(v) == 10 {
+		if t, ok := tryParse("2006-01-02", v); ok && anchorOK && t.Before(anchor) {
+			return t.AddDate(1, 0, 0).Format("2006-01-02")
+		}
+		return v
+	}
+	if len(v) == 7 {
+		if t, ok := tryParse("2006-01", v); ok && anchorOK && t.Before(anchor.AddDate(0, -1, 0)) {
+			return t.AddDate(1, 0, 0).Format("2006-01")
+		}
+		return v
+	}
+	return v
+}
+
+// normalizeDueAgainstTarget 对带复诊目标日的任务做“提醒日贴着目标日”的确定性校验：
+// 目标日为完整日期（YYYY-MM-DD）→ 直接作为 D；为年月（YYYY-MM）→ 按“就诊日 +
+// 月份差（同月同日）”推算 D；提醒日早于 D-3 天、或晚于 D，均归位到 D-3 天 10:00。
+// 差距 ≤10 天的保持模型原值（如“七副药次日确认、6 天后服完”）。空目标日不改。
+// 署名：Codex
+// 时间：2026-12-27
+func normalizeDueAgainstTarget(dueAt time.Time, rawTarget, recordedAt string) time.Time {
+	target := strings.TrimSpace(rawTarget)
+	if target == "" {
+		return dueAt
+	}
+	loc := hospitalLocalLocation()
+	if anchor, err := time.Parse(time.RFC3339, recordedAt); err == nil {
+		loc = anchor.Location()
+	}
+	var targetDay time.Time
+	switch len(target) {
+	case 10: // YYYY-MM-DD
+		t, err := time.ParseInLocation("2006-01-02", target, loc)
+		if err != nil {
+			return dueAt
+		}
+		targetDay = t
+	case 7: // YYYY-MM：目标月 = 就诊月 + 月差（同月同日）
+		t, err := time.ParseInLocation("2006-01", target, loc)
+		anchor, aerr := time.Parse(time.RFC3339, recordedAt)
+		if err != nil || aerr != nil {
+			return dueAt
+		}
+		monthDiff := (t.Year()-anchor.Year())*12 + int(t.Month()) - int(anchor.Month())
+		d := anchor.AddDate(0, monthDiff, 0)
+		if d.Day() != anchor.Day() { // 月末溢出（如 1月31日 +1 月）
+			last := time.Date(t.Year(), t.Month()+1, 0, 0, 0, 0, 0, loc)
+			d = time.Date(t.Year(), t.Month(), last.Day(), 0, 0, 0, 0, loc)
+		}
+		targetDay = d
+	default:
+		return dueAt
+	}
+	const maxGap = 10 * 24 * time.Hour
+	if dueAt.After(targetDay) || targetDay.Sub(dueAt) > maxGap {
+		return time.Date(targetDay.Year(), targetDay.Month(), targetDay.Day()-3, 10, 0, 0, 0, loc)
+	}
+	return dueAt
 }
 
 const maxGeneratedFollowupTasks = 2
@@ -1297,6 +1379,9 @@ func (s *Service) persistGeneratedTasks(ctx context.Context, req GenerateRequest
 		if anchor, aerr := time.Parse(time.RFC3339, req.RecordedAt); aerr == nil && dueAt.Before(anchor) {
 			dueAt = dueAt.AddDate(1, 0, 0)
 		}
+		// 确定性归位：提醒日必须贴着目标日。带复诊目标日的任务，若提醒日距目标日
+		// 超过 10 天（模型把“确认类”与远期复查合并、误排次日），归位到目标日前 3 天。
+		dueAt = normalizeDueAgainstTarget(dueAt, strings.TrimSpace(task.TargetDate), req.RecordedAt)
 		rawTask, err := json.Marshal(task)
 		if err != nil {
 			return fmt.Errorf("marshal generated task %d payload: %w", index, err)
@@ -1349,7 +1434,7 @@ func (s *Service) persistGeneratedTasks(ctx context.Context, req GenerateRequest
 			INSERT INTO recording_tasks (
 				tenant_id, recording_id, customer_id, customer_name, customer_phone,
 				title, description, script, status, priority, due_at,
-				source_type, source_detail, contact_reason, encounter_id,
+				source_type, source_detail, contact_reason, encounter_id, target_date,
 				purpose, background, evidence, contact_method, doctor_name,
 				assigned_to, assigned_by,
 				editable_fields, generation_source, generation_prompt_version,
@@ -1359,7 +1444,7 @@ func (s *Service) persistGeneratedTasks(ctx context.Context, req GenerateRequest
 			VALUES (
 				$1, $2, $3, $4,
 				$5, NULLIF($6, ''), $7, NULLIF($8, ''), 'to_execute', 'medium', $9,
-				'follow_up', 'followup.task-generation', NULLIF($10, ''), $11,
+				'follow_up', 'followup.task-generation', NULLIF($10, ''), $11, NULLIF($34, ''),
 				NULLIF($12, ''), NULLIF($13, ''), NULLIF($14, ''),
 				NULLIF($15, ''), NULLIF($16, ''),
 				$17::integer, CASE WHEN $17::integer IS NULL THEN NULL ELSE 'partnership' END,
@@ -1374,7 +1459,7 @@ func (s *Service) persistGeneratedTasks(ctx context.Context, req GenerateRequest
 			strings.TrimSpace(req.DoctorName), assignedTo, editableFieldsJSON, promptVersion,
 			response.ModelCode, rawTask, strings.TrimSpace(task.PhoneScript), strings.TrimSpace(task.WechatContent), category, patientAge, patientGender, anonymousPatient, strings.TrimSpace(task.TimeBasis),
 			strings.TrimSpace(task.QuestionFocus), strings.TrimSpace(task.EscalationHint),
-			strings.TrimSpace(task.RiskLevel), strings.TrimSpace(task.RiskNotes), strings.TrimSpace(task.ComplianceNotes),
+			strings.TrimSpace(task.RiskLevel), strings.TrimSpace(task.RiskNotes), strings.TrimSpace(task.ComplianceNotes), normalizeGeneratedTargetDate(strings.TrimSpace(task.TargetDate), req.RecordedAt),
 		)
 		intentCode := strings.TrimSpace(task.IntentCode)
 		if !isKnownGeneratedIntent(intentCode) {

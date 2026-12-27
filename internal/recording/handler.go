@@ -1108,6 +1108,10 @@ func (h *Handler) ListRecordingTasks(w http.ResponseWriter, r *http.Request) {
 	if doctor := strings.TrimSpace(r.URL.Query().Get("doctor")); doctor != "" {
 		req.DoctorName = &doctor
 	}
+	// 只看复诊提醒（有复诊目标日的任务）。
+	if strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("has_target_date")), "true") {
+		req.HasTargetDate = true
+	}
 
 	if taskTypeStr := r.URL.Query().Get("task_type"); taskTypeStr != "" {
 		taskType := TaskType(taskTypeStr)

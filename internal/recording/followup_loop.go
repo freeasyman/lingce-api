@@ -355,6 +355,7 @@ type DoctorEscalationItem struct {
 	DoctorOrders   *string `json:"doctor_orders,omitempty"`
 	Medications    *string `json:"medications,omitempty"`
 	DueAt          *string `json:"due_at,omitempty"`
+	TargetDate     *string `json:"target_date,omitempty"`
 	// 本轮联系里医助新加的信号（老字段，保留兼容）。
 	Candidates []SignalCandidateItem `json:"candidates,omitempty"`
 	// 医生交代（任务背景，原文）。
@@ -390,7 +391,7 @@ func (h *Handler) ListDoctorEscalations(w http.ResponseWriter, r *http.Request) 
 		       COALESCE(NULLIF(c.name, ''), COALESCE(rt.customer_name, ''), ''),
 		       rt.patient_age, rt.patient_gender, rt.customer_phone,
 		       COALESCE(rt.doctor_name, ''), COALESCE(dept.name, ''),
-		       COALESCE(rt.visit_at, r.recorded_at), rt.diagnosis, rt.treatment_summary, rt.doctor_orders, rt.medications, rt.due_at, COALESCE(rt.background, '')
+		       COALESCE(rt.visit_at, r.recorded_at), rt.diagnosis, rt.treatment_summary, rt.doctor_orders, rt.medications, rt.due_at, COALESCE(rt.target_date, ''), COALESCE(rt.background, '')
 		FROM followup_task_escalations e
 		JOIN recording_tasks rt ON rt.id = e.task_id AND rt.tenant_id = e.tenant_id
 		LEFT JOIN customers c ON c.id = rt.customer_id AND c.tenant_id = rt.tenant_id
@@ -429,7 +430,7 @@ func (h *Handler) ListDoctorEscalations(w http.ResponseWriter, r *http.Request) 
 		if err := rows.Scan(&item.ID, &item.TaskID, &item.Round, &item.Severity, &item.IssueSummary, &item.ReportText, &item.ReportedBy,
 			&item.ReportedByName, &reportedAt, &viewedAt, &item.Reply, &item.ReplyKind, &repliedAt, &closedAt,
 			&item.PatientName, &item.PatientAge, &item.PatientGender, &item.CustomerPhone,
-			&item.DoctorName, &item.DepartmentName, &visitAt, &item.Diagnosis, &item.Treatment, &item.DoctorOrders, &item.Medications, &dueAt, &item.Background); err != nil {
+			&item.DoctorName, &item.DepartmentName, &visitAt, &item.Diagnosis, &item.Treatment, &item.DoctorOrders, &item.Medications, &dueAt, &item.TargetDate, &item.Background); err != nil {
 			httputil.WriteInternalError(w, err.Error())
 			return
 		}
@@ -795,6 +796,7 @@ type DoctorPatientItem struct {
 	DoctorOrders     *string `json:"doctor_orders,omitempty"`
 	Medications      *string `json:"medications,omitempty"`
 	DueAt            *string `json:"due_at,omitempty"`
+	TargetDate       *string `json:"target_date,omitempty"`
 	CompletedAt      *string `json:"completed_at,omitempty"`
 	ReturnedAt       *string `json:"returned_at,omitempty"`
 	ReturnReason     *string `json:"return_reason,omitempty"`
@@ -848,7 +850,7 @@ func (h *Handler) ListDoctorPatients(w http.ResponseWriter, r *http.Request) {
 		       rt.patient_age, rt.patient_gender, rt.customer_phone, rt.anonymous_patient,
 		       COALESCE(rt.doctor_name, ''), COALESCE(dept.name, ''),
 		       COALESCE(rt.visit_at, r.recorded_at), rt.diagnosis, rt.treatment_summary, rt.doctor_orders, rt.medications,
-		       rt.due_at, rt.completed_at, rt.returned_at, rt.return_reason,
+		       rt.due_at, rt.target_date, rt.completed_at, rt.returned_at, rt.return_reason,
 		       ` + followupStatusSQL("rt") + `,
 		       COALESCE(lc.label, ''), COALESCE(lc.execution_result, ''), lc.contacted_at,
 		       COALESCE(NULLIF(le.full_name, ''), COALESCE(le.name, ''), COALESCE(NULLIF(ae.full_name, ''), COALESCE(ae.name, ''), '')),
@@ -899,7 +901,21 @@ func (h *Handler) ListDoctorPatients(w http.ResponseWriter, r *http.Request) {
 		args = append(args, status)
 		argIndex++
 	}
-	query += fmt.Sprintf(" ORDER BY rt.due_at DESC NULLS LAST, rt.id DESC LIMIT $%d OFFSET $%d", argIndex, argIndex+1)
+	// 排序：复诊目标日（默认升序，最近复诊在前）/ 提醒日 / 就诊日期，支持升降序。
+	orderBy := "NULLIF(TRIM(COALESCE(rt.target_date, '')), '') ASC NULLS LAST, rt.due_at ASC NULLS LAST, rt.id DESC"
+	switch strings.TrimSpace(r.URL.Query().Get("sort")) {
+	case "target_desc":
+		orderBy = "NULLIF(TRIM(COALESCE(rt.target_date, '')), '') DESC NULLS LAST, rt.due_at ASC NULLS LAST, rt.id DESC"
+	case "due_asc":
+		orderBy = "rt.due_at ASC NULLS LAST, rt.id DESC"
+	case "due_desc":
+		orderBy = "rt.due_at DESC NULLS LAST, rt.id DESC"
+	case "visit_asc":
+		orderBy = "COALESCE(rt.visit_at, r.recorded_at) ASC NULLS LAST, rt.id DESC"
+	case "visit_desc":
+		orderBy = "COALESCE(rt.visit_at, r.recorded_at) DESC NULLS LAST, rt.id DESC"
+	}
+	query += fmt.Sprintf(" ORDER BY %s LIMIT $%d OFFSET $%d", orderBy, argIndex, argIndex+1)
 	args = append(args, pageSize, (page-1)*pageSize)
 
 	rows, err := h.service.store.pool.Query(r.Context(), query, args...)
@@ -916,7 +932,7 @@ func (h *Handler) ListDoctorPatients(w http.ResponseWriter, r *http.Request) {
 		var rowTotal int64
 		if err := rows.Scan(&item.ID, &item.Title, &item.PatientName, &item.PatientAge, &item.PatientGender, &item.CustomerPhone, &item.AnonymousPatient,
 			&item.DoctorName, &item.DepartmentName, &visitAt, &item.Diagnosis, &item.Treatment, &item.DoctorOrders, &item.Medications,
-			&dueAt, &completedAt, &returnedAt, &item.ReturnReason, &item.Status,
+			&dueAt, &item.TargetDate, &completedAt, &returnedAt, &item.ReturnReason, &item.Status,
 			&item.FollowLabel, &item.ExecutionResult, &contactedAt, &item.ExecutorName,
 			&item.EscalationCount, &item.OpenEscalation, &rowTotal); err != nil {
 			httputil.WriteInternalError(w, err.Error())
@@ -1034,6 +1050,13 @@ type ExecutionSummary struct {
 	Achieved int `json:"achieved"`
 	// Incomplete：待补全（匿名 / 缺姓名）任务数；不计入应随访与完成率，补全后进入队列。
 	Incomplete int `json:"incomplete"`
+	// ExpectedRevisit / FollowedRevisit / OverdueRevisit：复诊跟进口径——
+	// 应复诊 = 带复诊目标日且未取消/未退回的任务；已随访 = 其中已执行完成；
+	// 逾期未随访 = 其中待执行且提醒日已过。不连通 HIS，不统计“到诊”。
+	// 跟进率 = FollowedRevisit ÷ ExpectedRevisit。
+	ExpectedRevisit int `json:"expected_revisit"`
+	FollowedRevisit int `json:"followed_revisit"`
+	OverdueRevisit  int `json:"overdue_revisit"`
 }
 
 type ExecutionDepartment struct {
@@ -1100,6 +1123,8 @@ func (h *Handler) GetExecutionStats(w http.ResponseWriter, r *http.Request) {
 		lastOutcome      string
 		lastReplyKind    string
 		lastEscRound     int
+		targetDate       *string
+		revisitAttended  bool
 	}
 
 	baseJoin := `
@@ -1147,7 +1172,8 @@ func (h *Handler) GetExecutionStats(w http.ResponseWriter, r *http.Request) {
 		       COALESCE(rt.doctor_name, ''), COALESCE(dept.name, ''), rt.status, rt.due_at, rt.returned_at, rt.return_reason,
 		       rt.next_contact_at, COALESCE(NULLIF(ae.full_name, ''), COALESCE(ae.name, ''), ''),
 		       rt.last_contact_round, COALESCE(lc.label, ''), COALESCE(lc.execution_result, ''), COALESCE(lc.outcome, ''),
-		       COALESCE(les.reply_kind, ''), COALESCE(les.round, 0)
+		       COALESCE(les.reply_kind, ''), COALESCE(les.round, 0),
+		       rt.target_date, COALESCE(rt.revisit_attended, false)
 	` + baseJoin + executableFilter + " ORDER BY rt.due_at ASC NULLS LAST LIMIT 5000"
 
 	rows, err := h.service.store.pool.Query(r.Context(), query, args...)
@@ -1160,7 +1186,8 @@ func (h *Handler) GetExecutionStats(w http.ResponseWriter, r *http.Request) {
 		var item statsTask
 		if err := rows.Scan(&item.id, &item.patientName, &item.age, &item.gender, &item.doctorName, &item.departmentName,
 			&item.status, &item.dueAt, &item.returnedAt, &item.returnReason, &item.nextContactAt, &item.executorName,
-			&item.lastContactRound, &item.lastLabel, &item.lastResult, &item.lastOutcome, &item.lastReplyKind, &item.lastEscRound); err != nil {
+			&item.lastContactRound, &item.lastLabel, &item.lastResult, &item.lastOutcome, &item.lastReplyKind, &item.lastEscRound,
+			&item.targetDate, &item.revisitAttended); err != nil {
 			rows.Close()
 			httputil.WriteInternalError(w, err.Error())
 			return
@@ -1242,6 +1269,23 @@ func (h *Handler) GetExecutionStats(w http.ResponseWriter, r *http.Request) {
 		if bucket == nil {
 			bucket = &ExecutionDepartment{Name: deptName}
 			deptMap[deptName] = bucket
+		}
+		if task.targetDate != nil && strings.TrimSpace(*task.targetDate) != "" {
+			switch task.status {
+			case "completed":
+				summary.ExpectedRevisit++
+				summary.FollowedRevisit++
+				bucket.ExpectedRevisit++
+				bucket.FollowedRevisit++
+			case "returned", "cancelled":
+			default:
+				summary.ExpectedRevisit++
+				bucket.ExpectedRevisit++
+				if task.dueAt != nil && hospitalLocalDueTime(*task.dueAt).Before(now) {
+					summary.OverdueRevisit++
+					bucket.OverdueRevisit++
+				}
+			}
 		}
 		switch task.status {
 		case "completed":

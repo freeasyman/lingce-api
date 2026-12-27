@@ -11095,6 +11095,10 @@ func toTaskResponse(t *RecordingTask) *TaskResponse {
 		formatted := hospitalLocalDueTime(*t.VisitAt).Format("2006-01-02T15:04:05+08:00")
 		resp.VisitAt = &formatted
 	}
+	if t.TargetDate != nil {
+		v := *t.TargetDate
+		resp.TargetDate = &v
+	}
 
 	if t.ExecutionStatus != nil {
 		resp.Status = ""

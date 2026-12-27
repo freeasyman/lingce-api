@@ -1061,33 +1061,43 @@ type RecordingAnalysisSettingsResponse struct {
 
 // Recording Task DTOs
 
+// TaskStatsDayCount 工作台“近 7 天复诊”单日计数。
+type TaskStatsDayCount struct {
+	Date  string `json:"date"`
+	Count int64  `json:"count"`
+}
+
 // RecordingTaskStatsResponse represents task statistics
 type RecordingTaskStatsResponse struct {
-	PendingTasks            int64            `json:"pending_tasks,omitempty"`
-	AssignedTasks           int64            `json:"assigned_tasks,omitempty"`
-	TotalTasks              int64            `json:"total_tasks"`
-	ExecutorUnassignedTasks int64            `json:"executor_unassigned_tasks"`
-	ExecutorAssignedTasks   int64            `json:"executor_assigned_tasks"`
-	CompletedTasks          int64            `json:"completed_tasks"`
-	CancelledTasks          int64            `json:"cancelled_tasks"`
-	ReturnedTasks           int64            `json:"returned_tasks"`
-	OverdueTasks            int64            `json:"overdue_tasks"`
-	ConnectedTasks          int64            `json:"connected_tasks"`
-	HelpNeededTasks         int64            `json:"help_needed_tasks"`
-	EscalatedTasks          int64            `json:"escalated_tasks"`
-	PendingEscalations      int64            `json:"pending_escalations"`
-	CompletionRate          float64          `json:"completion_rate"`
-	ContactableTasks        int64            `json:"contactable_tasks"`
-	ConnectionRate          float64          `json:"connection_rate"`
-	HelpRate                float64          `json:"help_rate"`
-	EscalationResolveRate   float64          `json:"escalation_resolve_rate"`
-	PatientReplyRate        float64          `json:"patient_reply_rate"`
-	RevisitAttendanceRate   float64          `json:"revisit_attendance_rate"`
-	IssueResolutionRate     float64          `json:"issue_resolution_rate"`
-	ByTaskCategory          map[string]int64 `json:"by_task_category,omitempty"`
-	AnonymousTasks          int64            `json:"anonymous_tasks"`
-	ByPriority              map[string]int64 `json:"by_priority,omitempty"`
-	ByRecordingRole         map[string]int64 `json:"by_recording_role,omitempty"`
+	PendingTasks            int64               `json:"pending_tasks,omitempty"`
+	AssignedTasks           int64               `json:"assigned_tasks,omitempty"`
+	TotalTasks              int64               `json:"total_tasks"`
+	ExecutorUnassignedTasks int64               `json:"executor_unassigned_tasks"`
+	ExecutorAssignedTasks   int64               `json:"executor_assigned_tasks"`
+	CompletedTasks          int64               `json:"completed_tasks"`
+	CancelledTasks          int64               `json:"cancelled_tasks"`
+	ReturnedTasks           int64               `json:"returned_tasks"`
+	OverdueTasks            int64               `json:"overdue_tasks"`
+	ConnectedTasks          int64               `json:"connected_tasks"`
+	HelpNeededTasks         int64               `json:"help_needed_tasks"`
+	EscalatedTasks          int64               `json:"escalated_tasks"`
+	PendingEscalations      int64               `json:"pending_escalations"`
+	CompletionRate          float64             `json:"completion_rate"`
+	ContactableTasks        int64               `json:"contactable_tasks"`
+	ConnectionRate          float64             `json:"connection_rate"`
+	HelpRate                float64             `json:"help_rate"`
+	EscalationResolveRate   float64             `json:"escalation_resolve_rate"`
+	PatientReplyRate        float64             `json:"patient_reply_rate"`
+	RevisitAttendanceRate   float64             `json:"revisit_attendance_rate"`
+	IssueResolutionRate     float64             `json:"issue_resolution_rate"`
+	ByTaskCategory          map[string]int64    `json:"by_task_category,omitempty"`
+	AnonymousTasks          int64               `json:"anonymous_tasks"`
+	ByPriority              map[string]int64    `json:"by_priority,omitempty"`
+	ByRecordingRole         map[string]int64    `json:"by_recording_role,omitempty"`
+	UpcomingRevisitTasks    int64               `json:"upcoming_revisit_tasks,omitempty"`
+	UpcomingRevisitByDay    []TaskStatsDayCount `json:"upcoming_revisit_by_day,omitempty"`
+	ExpectedRevisitTasks    int64               `json:"expected_revisit_tasks,omitempty"`
+	AttendedRevisitTasks    int64               `json:"attended_revisit_tasks,omitempty"`
 	// 工作台口径：待执行任务数、其中逾期数，以及按执行人的分布。
 	// 之前这些数字是前端把全部待办翻页拉回来自己数的。
 	OpenTasks        int64           `json:"open_tasks"`
@@ -1134,6 +1144,7 @@ type TaskListRequest struct {
 	Keyword          *string     `json:"keyword,omitempty"`
 	DepartmentID     *int64      `json:"department_id,omitempty"`
 	DoctorName       *string     `json:"doctor_name,omitempty"`
+	HasTargetDate    bool        `json:"has_target_date,omitempty"`
 	Priority         *string     `json:"priority,omitempty"`
 	DueBucket        *string     `json:"due_bucket,omitempty"`
 	Sort             *string     `json:"sort,omitempty"`
@@ -1208,6 +1219,7 @@ type TaskResponse struct {
 	ReturnedBy            *int64   `json:"returned_by,omitempty"`
 	ReturnReason          *string  `json:"return_reason,omitempty"`
 	VisitAt               *string  `json:"visit_at,omitempty"`
+	TargetDate            *string  `json:"target_date,omitempty"`
 	Diagnosis             *string  `json:"diagnosis,omitempty"`
 	TreatmentSummary      *string  `json:"treatment_summary,omitempty"`
 	DoctorOrders          *string  `json:"doctor_orders,omitempty"`
