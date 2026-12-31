@@ -2971,6 +2971,9 @@ func (s *Service) GetRecording(ctx context.Context, id int64) (*RecordingRespons
 	if err := s.rebuildRecordingAnalysisPayload(ctx, id, resp); err != nil {
 		return nil, err
 	}
+	if status, statusErr := s.store.GetDoctorPatientAnalysisJobStatus(ctx, id); statusErr == nil {
+		resp.DoctorPatientAnalysisStatus = status
+	}
 	return resp, nil
 }
 

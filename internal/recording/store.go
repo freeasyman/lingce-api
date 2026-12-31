@@ -4559,3 +4559,30 @@ func firstNonEmptyString(v interface{}, fallback string) string {
 	}
 	return text
 }
+
+// GetDoctorPatientAnalysisJobStatus 读取某条录音的医生-患者沟通分析任务最新状态。
+// 表不存在或没有任务时返回空字符串（兼容旧库/旧数据）。
+func (s *Store) GetDoctorPatientAnalysisJobStatus(ctx context.Context, recordingID int64) (string, error) {
+	var table *string
+	if err := s.pool.QueryRow(ctx, `SELECT to_regclass('emr_doctor_patient_jobs')::text`).Scan(&table); err != nil {
+		return "", err
+	}
+	if table == nil || strings.TrimSpace(*table) == "" {
+		return "", nil
+	}
+	var status string
+	err := s.pool.QueryRow(ctx, `
+		SELECT COALESCE(status, '')
+		FROM emr_doctor_patient_jobs
+		WHERE recording_id = $1
+		ORDER BY updated_at DESC NULLS LAST, created_at DESC
+		LIMIT 1
+	`, recordingID).Scan(&status)
+	if err == pgx.ErrNoRows {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(status), nil
+}

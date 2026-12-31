@@ -211,10 +211,13 @@ type RecordingResponse struct {
 	CreatedAt             string                   `json:"created_at"`
 	UpdatedAt             string                   `json:"updated_at"`
 	// 赢客专家读取的成交事实字段：接待引用、人工确认结果、成交与退款金额。
-	EncounterID         *int64   `json:"encounter_id,omitempty"`
-	ConfirmedDealStatus *string  `json:"confirmed_deal_status,omitempty"`
-	ConvertedAmount     *float64 `json:"converted_amount,omitempty"`
-	RefundAmount        *float64 `json:"refund_amount,omitempty"`
+	EncounterID *int64 `json:"encounter_id,omitempty"`
+	// DoctorPatientAnalysisStatus 是 emr_doctor_patient_jobs 的最新状态（pending/running/completed/failed）。
+	// 新版主链路在分析完成后，由 API 侧异步生成医生-患者沟通分析；该字段供前端区分“尚未生成”与“没有结果”。
+	DoctorPatientAnalysisStatus string   `json:"doctor_patient_analysis_status,omitempty"`
+	ConfirmedDealStatus         *string  `json:"confirmed_deal_status,omitempty"`
+	ConvertedAmount             *float64 `json:"converted_amount,omitempty"`
+	RefundAmount                *float64 `json:"refund_amount,omitempty"`
 	// HiddenFromInstitution 为 true 时，客户端和机构端不可见；平台运营后台仍可见。
 	HiddenFromInstitution       bool    `json:"hidden_from_institution"`
 	HiddenFromInstitutionReason *string `json:"hidden_from_institution_reason,omitempty"`
