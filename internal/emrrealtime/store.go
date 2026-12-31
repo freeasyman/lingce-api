@@ -830,3 +830,22 @@ func patientSnapshot(patient *patientInfo) map[string]any {
 	}
 	return snapshot
 }
+
+// GetEncounterIDByRecordingID 按录音取就诊 ID（入库响应可能不含刚补建的 encounter）。
+func (s *Store) GetEncounterIDByRecordingID(ctx context.Context, tenantID, recordingID int64) (int64, error) {
+	var encounterID *int64
+	err := s.pool.QueryRow(ctx, `
+		SELECT encounter_id FROM recordings WHERE tenant_id=$1 AND id=$2
+	`, tenantID, recordingID).Scan(&encounterID)
+	if err == nil && encounterID != nil && *encounterID > 0 {
+		return *encounterID, nil
+	}
+	var id int64
+	err = s.pool.QueryRow(ctx, `
+		SELECT id FROM encounters WHERE tenant_id=$1 AND source_type='recording' AND source_id=$2
+	`, tenantID, recordingID).Scan(&id)
+	if err != nil {
+		return 0, fmt.Errorf("load encounter for recording %d: %w", recordingID, err)
+	}
+	return id, nil
+}
